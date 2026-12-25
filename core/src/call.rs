@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -24,14 +25,17 @@ const MAX_HANDSHAKES: usize = 16;
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 const VOICE_PACKET: usize = TOR_CELL_SIZE - TLS_OVERHEAD;
 const VIDEO_PACKET: usize = 4 * TOR_CELL_SIZE - TLS_OVERHEAD;
-const PACKET_OVERHEAD: usize = 16;
-const AUDIO_QUEUE: usize = 10;
+const PACKET_OVERHEAD: usize = 20;
+const VOICE_PACKETS_UNDERWAY: u32 = 30;
+const VIDEO_PACKETS_UNDERWAY: u32 = 12;
+const AUDIO_QUEUE: usize = 25;
 const VIDEO_QUEUE: usize = 4;
 const MAX_AUDIO_FRAME: usize = 200;
 const MAX_VIDEO_FRAME: usize = 256 * 1024;
 
 #[derive(Default, Deserialize, Serialize)]
 struct Packet {
+    received: u32,
     audio: Vec<Vec<u8>>,
     video: Vec<u8>,
     ends_video_frame: bool,
@@ -173,20 +177,33 @@ pub async fn talk(
     mut outgoing: Outgoing,
     listener: Arc<dyn Listener>,
 ) -> Result<()> {
-    let (size, pace) = if has_video {
-        (VIDEO_PACKET, VIDEO_INTERVAL)
+    let (size, pace, most_underway) = if has_video {
+        (VIDEO_PACKET, VIDEO_INTERVAL, VIDEO_PACKETS_UNDERWAY)
     } else {
-        (VOICE_PACKET, VOICE_INTERVAL)
+        (VOICE_PACKET, VOICE_INTERVAL, VOICE_PACKETS_UNDERWAY)
     };
+    let received = AtomicU32::new(0);
+    let delivered = AtomicU32::new(0);
     let (mut reader, mut writer) = split(stream);
 
     let send = async {
         let mut ticks = interval(pace);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut frame = Vec::new();
+        let mut sent: u32 = 0;
+        let mut confirmed = 0;
         loop {
             ticks.tick().await;
-            let packet = next_packet(&mut outgoing, &mut frame, size);
+            let news = received.load(Ordering::Relaxed);
+            let underway = sent.saturating_sub(delivered.load(Ordering::Relaxed));
+            if underway >= most_underway && news - confirmed < most_underway / 2 {
+                continue;
+            }
+            sent += 1;
+            confirmed = news;
+
+            let mut packet = next_packet(&mut outgoing, &mut frame, size);
+            packet.received = news;
             let mut bytes = vec![0; size];
             postcard::to_slice(&packet, &mut bytes)?;
             writer.write_all(&bytes).await?;
@@ -203,7 +220,9 @@ pub async fn talk(
             timeout(SILENCE_TIMEOUT, reading)
                 .await
                 .map_err(|_| Error::Offline)??;
-            let (packet, _padding) = postcard::take_from_bytes(&bytes)?;
+            let (packet, _padding): (Packet, _) = postcard::take_from_bytes(&bytes)?;
+            received.fetch_add(1, Ordering::Relaxed);
+            delivered.store(packet.received, Ordering::Relaxed);
             deliver(packet, &mut frame, &listener)?;
         }
         #[allow(unreachable_code)]
@@ -263,7 +282,7 @@ fn deliver(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::duplex;
+    use tokio::io::{copy_bidirectional, duplex};
 
     use super::*;
     use crate::tests::Recorder;
@@ -306,11 +325,40 @@ mod tests {
         assert!(microphone.send(audio));
         assert!(microphone.send(video));
 
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        sleep(Duration::from_secs(1)).await;
         let media = heard.media.lock().unwrap();
         assert_eq!(media[0].bytes, vec![1; 80]);
         assert_eq!(media[1].bytes, picture);
         assert_eq!(media.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_lines_hold_few_packets_and_recover() {
+        let (caller, mut caller_line) = duplex(1024 * 1024);
+        let (callee, mut callee_line) = duplex(1024 * 1024);
+        let (microphone, outgoing) = media_queue();
+        let (_silent, nothing) = media_queue();
+        let ignored = Arc::new(Recorder::default());
+        let heard = Arc::new(Recorder::default());
+        tokio::spawn(talk(Box::new(caller), true, outgoing, ignored));
+        tokio::spawn(talk(Box::new(callee), true, nothing, heard.clone()));
+
+        sleep(Duration::from_secs(10)).await;
+        let mut waiting = vec![0; 1024 * 1024];
+        let length = caller_line.read(&mut waiting).await.unwrap();
+        assert_eq!(length, VIDEO_PACKETS_UNDERWAY as usize * VIDEO_PACKET);
+
+        callee_line.write_all(&waiting[..length]).await.unwrap();
+        tokio::spawn(async move {
+            copy_bidirectional(&mut caller_line, &mut callee_line).await
+        });
+        sleep(Duration::from_secs(60)).await;
+        assert!(microphone.send(Media {
+            kind: MediaKind::Audio,
+            bytes: vec![1; 80],
+        }));
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(heard.media.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

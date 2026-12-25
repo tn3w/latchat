@@ -38,7 +38,9 @@ import uniffi.latchat.MediaKind
 
 const val VIDEO_WIDTH = 640
 const val VIDEO_HEIGHT = 480
-private const val VIDEO_BITRATE = 250_000
+private const val MAX_VIDEO_BITRATE = 250_000
+private const val MIN_VIDEO_BITRATE = 40_000
+private const val VIDEO_BITRATE_STEP = 1_000
 private const val VIDEO_FRAME_RATE = 15
 private const val KEYFRAME_SECONDS = 5
 private const val SAMPLE_RATE = 48_000
@@ -257,7 +259,7 @@ private class Camera(
         VIDEO_HEIGHT,
     ).apply {
         setInteger(MediaFormat.KEY_COLOR_FORMAT, COLOR_FormatSurface)
-        setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
+        setInteger(MediaFormat.KEY_BIT_RATE, MAX_VIDEO_BITRATE)
         setInteger(MediaFormat.KEY_BITRATE_MODE, BITRATE_MODE_CBR)
         setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FRAME_RATE)
         setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, VIDEO_FRAME_RATE.toFloat())
@@ -269,6 +271,7 @@ private class Camera(
         private val direction: Int,
     ) : MediaCodec.Callback() {
         private var rotation: Byte = 0
+        private var bitrate = MAX_VIDEO_BITRATE
 
         override fun onOutputBufferAvailable(
             codec: MediaCodec,
@@ -286,10 +289,19 @@ private class Camera(
             val frame = if (isKeyframe) header + picture else picture
             needsKeyframe = !send(byteArrayOf(rotation) + frame)
             if (needsKeyframe) requestKeyframe()
+            adaptBitrate()
         }
 
         private fun currentRotation() =
             (orientation + direction * display.rotation).mod(4).toByte()
+
+        private fun adaptBitrate() {
+            val wanted = if (needsKeyframe) bitrate / 2 else bitrate + VIDEO_BITRATE_STEP
+            bitrate = wanted.coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
+            val change = Bundle()
+            change.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate)
+            encoder.setParameters(change)
+        }
 
         private fun requestKeyframe() {
             val request = Bundle()
