@@ -1,0 +1,78 @@
+# latchat
+
+A messenger without accounts, phone numbers or a contact directory. Every connection runs
+through a WebTunnel bridge and Tor to an onion service. Messages are encrypted with the
+Signal protocol.
+
+```
+app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTunnel bridge ─ app
+```
+
+| Directory | Content |
+| --- | --- |
+| [core](core) | The package that every client uses: Signal, Tor, bridges, chats, groups, calls |
+| [server](server) | A blind mailbox that keeps sealed blobs in memory |
+| [wire](wire) | The frames that the package and the server exchange |
+| [android](android) | The Android app, in Kotlin and Compose |
+| [lyrebird](lyrebird) | Pins the WebTunnel client of the Tor Project |
+
+## What it protects
+
+| Who watches | What they see |
+| --- | --- |
+| Phone network, ISP, state | HTTPS to the website of a WebTunnel bridge, in frames of one size at a steady pace |
+| Bridge | Your IP address and that you use Tor, not what for |
+| Server | Random mailbox addresses that change every week, and sealed blobs of 8 KiB |
+| Contact | Your name and messages, not your IP address |
+
+- **Contacts** meet through invites that work once. Nothing is registered anywhere. Compare
+  the safety number to rule out that somebody replaced an invite on its way.
+- **Messages** use libsignal with PQXDH and the Triple Ratchet. Sessions without post-quantum
+  protection are refused. A second layer hides the Signal headers from the server.
+- **Traffic** has a constant pace. An idle client sends the same frames as a chatting one.
+  Every contact is written to over a separate Tor circuit.
+- **Calls** run over a temporary onion service on the phone of the caller, never over the
+  server. Packets have one size and leave every 40 ms, also in silence.
+- **The server** has no accounts, logs or database. It forgets blobs after delivery, after
+  7 days, or when it restarts. Senders then send again.
+- **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore.
+
+## Limits
+
+- Nobody has audited this code.
+- Post-quantum means hybrid: ML-KEM together with X25519, so both must break. The identity
+  keys of Signal are classical. Tor circuits are classical too, but carry only
+  post-quantum encrypted content.
+- Somebody who watches both ends for long can still notice when a client is online, transfers
+  a large file or is in a call.
+- Constant traffic costs about 59 MB per hour each way with the app open and 71 MB per day
+  in the background.
+- Bridges come from the Tor Project through domain fronting. Its captcha currently always
+  shows the same word, so the app answers it. It asks you if that stops working.
+
+## Build
+
+The desktop example needs Rust, Go, CMake, Clang and protoc:
+
+```sh
+cd lyrebird
+CGO_ENABLED=0 go build -o ../target/lyrebird \
+  gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/cmd/lyrebird
+cd ..
+cargo run --release -p latchat --example chat -- data Alice target/lyrebird
+```
+
+The Android app also needs the Android SDK, its NDK, both Rust targets and `cargo-ndk`:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+cd android && ./gradlew assembleDebug
+```
+
+To run your own server, start `cargo run --release -p latchat-server`, point a Tor onion
+service with port 80 at it and change `SERVER` in [core/src/tor.rs](core/src/tor.rs).
+
+## License
+
+[AGPL-3.0](LICENSE), as libsignal requires.

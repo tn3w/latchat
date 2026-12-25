@@ -8,7 +8,9 @@ use latchat_wire::{
 };
 use tokio::io::split;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tracing::debug;
 
 use crate::tor::{Connection, Dialer};
 use crate::{ConnectionStatus, Core, Error, Result, database, outbox};
@@ -19,7 +21,8 @@ const PREPARE_CHANCE: f64 = 0.02;
 const BULK_THRESHOLD: usize = 8;
 const MAX_IN_FLIGHT: usize = 64;
 const RECEIPT_THRESHOLD: usize = 100;
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FAILURES: usize = 3;
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
 pub struct Pace {
@@ -71,6 +74,7 @@ pub struct Relay {
     is_foreground: watch::Receiver<bool>,
     signals: mpsc::UnboundedSender<Signal>,
     circuits: HashMap<Route, Circuit>,
+    exchanges: JoinSet<()>,
     to_prepare: VecDeque<i64>,
     acknowledged: HashMap<Route, Vec<u64>>,
     in_flight: HashMap<i64, Route>,
@@ -79,6 +83,8 @@ pub struct Relay {
     is_receiving_bulk: bool,
     unsent_receipts: usize,
     turn: usize,
+    takes: usize,
+    failures: usize,
 }
 
 pub async fn run(
@@ -105,6 +111,7 @@ pub async fn run(
         is_foreground,
         signals,
         circuits: HashMap::new(),
+        exchanges: JoinSet::new(),
         to_prepare,
         acknowledged: HashMap::new(),
         in_flight: HashMap::new(),
@@ -113,6 +120,8 @@ pub async fn run(
         is_receiving_bulk: false,
         unsent_receipts: 0,
         turn: 0,
+        takes: 0,
+        failures: 0,
     };
 
     let mut last = Instant::now();
@@ -124,6 +133,7 @@ pub async fn run(
                 interval = relay.tick()?;
             }
             Some(signal) = incoming.recv() => relay.handle(signal)?,
+            Some(_) = relay.exchanges.join_next() => {}
             Ok(()) = relay.is_foreground.changed() => interval = relay.pace.foreground,
         }
     }
@@ -144,11 +154,9 @@ impl Relay {
             self.open(Route::Send(row.contact));
         }
 
-        let prefers_receiving = self.turn.is_multiple_of(4);
-        if prefers_receiving {
-            let _ = self.take()? || self.put(&due)?;
-        } else {
-            let _ = self.put(&due)? || self.take()?;
+        let has_received = self.turn.is_multiple_of(4) && self.take()?;
+        if !has_received && !self.put(&due)? {
+            self.take()?;
         }
 
         if due.len() > BULK_THRESHOLD || self.is_receiving_bulk {
@@ -188,7 +196,8 @@ impl Relay {
     }
 
     fn take(&mut self) -> Result<bool> {
-        let lane = self.turn / 2 % RECEIVE_CIRCUITS;
+        self.takes += 1;
+        let lane = self.takes % RECEIVE_CIRCUITS;
         let lanes =
             (0..RECEIVE_CIRCUITS).map(|offset| (lane + offset) % RECEIVE_CIRCUITS);
         let open = lanes
@@ -223,7 +232,7 @@ impl Relay {
         }
 
         let parts = keys.len().div_ceil(MAX_KEYS).max(1);
-        let part = self.turn / (2 * RECEIVE_CIRCUITS) % parts;
+        let part = self.takes / RECEIVE_CIRCUITS % parts;
         Ok(keys
             .into_iter()
             .skip(part * MAX_KEYS)
@@ -234,6 +243,7 @@ impl Relay {
     fn handle(&mut self, signal: Signal) -> Result<()> {
         match signal {
             Signal::Opened(route) => {
+                self.failures = self.failures.saturating_sub(1);
                 if let Some(circuit) = self.circuits.get_mut(&route) {
                     circuit.is_open = true;
                 }
@@ -241,7 +251,7 @@ impl Relay {
                     .listener
                     .connection_changed(ConnectionStatus::Online);
             }
-            Signal::Closed(route) => self.close(route),
+            Signal::Closed(route) => self.close(route)?,
             Signal::Retry(row) => {
                 self.in_flight.remove(&row);
             }
@@ -252,7 +262,13 @@ impl Relay {
         Ok(())
     }
 
-    fn close(&mut self, route: Route) {
+    fn close(&mut self, route: Route) -> Result<()> {
+        self.failures += 1;
+        if self.failures >= MAX_FAILURES {
+            self.failures = 0;
+            self.core.use_next_bridge(&*self.dialer)?;
+        }
+
         self.circuits.remove(&route);
         self.acknowledged.remove(&route);
         self.in_flight.retain(|_, used| *used != route);
@@ -265,6 +281,7 @@ impl Relay {
             let status = ConnectionStatus::Connecting { percent: 100 };
             self.core.listener.connection_changed(status);
         }
+        Ok(())
     }
 
     fn answer(&mut self, route: Route, job: Job, response: Response) -> Result<()> {
@@ -365,13 +382,17 @@ impl Relay {
         let dialer = self.dialer.clone();
         let signals = self.signals.clone();
         let delay = self.pace.retry;
-        tokio::spawn(async move {
+        self.exchanges.spawn(async move {
             match dialer.dial().await {
                 Ok(stream) => {
                     let _ = signals.send(Signal::Opened(route));
-                    let _ = exchange(stream, route, waiting, &signals).await;
+                    let result = exchange(stream, route, waiting, &signals).await;
+                    debug!("{route:?} closed: {result:?}");
                 }
-                Err(_) => sleep(delay).await,
+                Err(error) => {
+                    debug!("{route:?} failed: {error}");
+                    sleep(delay).await;
+                }
             }
             let _ = signals.send(Signal::Closed(route));
         });
@@ -390,14 +411,16 @@ async fn exchange(
     let write = async {
         while let Some((request, job)) = waiting.recv().await {
             write_frame(&mut writer, &request).await?;
-            sent.send(job).map_err(|_| Error::Offline)?;
+            sent.send((job, Instant::now()))
+                .map_err(|_| Error::Offline)?;
         }
         Err::<(), Error>(Error::Offline)
     };
     let read = async {
-        while let Some(job) = unanswered.recv().await {
+        while let Some((job, sent_at)) = unanswered.recv().await {
             let answer = timeout(ANSWER_TIMEOUT, read_frame(&mut reader)).await;
             let response = answer.map_err(|_| Error::Offline)??;
+            debug!("{route:?} answered after {:?}", sent_at.elapsed());
             signals
                 .send(Signal::Answered(route, job, response))
                 .map_err(|_| Error::Offline)?;

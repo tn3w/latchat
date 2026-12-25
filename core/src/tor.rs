@@ -1,5 +1,5 @@
-use std::fs::remove_dir_all;
-use std::path::Path;
+use std::fs::{remove_dir_all, remove_file};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,13 +7,14 @@ use arti_client::config::pt::TransportConfigBuilder;
 use arti_client::config::{
     BoolOrAuto, BridgeConfigBuilder, CfgPath, TorClientConfigBuilder,
 };
-use arti_client::{StreamPrefs, TorClient, TorClientConfig};
+use arti_client::{BootstrapBehavior, StreamPrefs, TorClient, TorClientConfig};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::timeout;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tor_cell::relaycell::msg::Connected;
-use tor_config::ExplicitOrAuto;
+use tor_config::{ExplicitOrAuto, Reconfigure};
 use tor_guardmgr::VanguardMode;
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{RunningOnionService, handle_rend_requests};
@@ -26,19 +27,32 @@ use crate::{ConnectionStatus, Error, Listener, Result};
 pub const SERVER: &str = "latchatu3pvrldfzhioxqqrxc55o2pk26q5uplcwl4yh565vfkez3fqd.onion";
 
 const PORT: u16 = 80;
-const DIAL_TIMEOUT: Duration = Duration::from_secs(90);
-const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
+const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 6000;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
 
 #[async_trait]
 pub trait Dialer: Send + Sync {
+    async fn bootstrap(&self, _listener: &Arc<dyn Listener>) -> Result<()> {
+        Ok(())
+    }
+
+    fn use_bridges(&self, _bridges: &[String]) -> Result<()> {
+        Ok(())
+    }
+
     async fn dial(&self) -> Result<Box<dyn Connection>>;
 }
 
 pub struct Tor {
     client: Arc<TorClient<PreferredRuntime>>,
+    is_bootstrapped: watch::Receiver<bool>,
+    directory: PathBuf,
+    lyrebird: String,
 }
 
 pub struct CallService {
@@ -48,31 +62,21 @@ pub struct CallService {
 }
 
 impl Tor {
-    pub async fn connect(
-        directory: &Path,
-        lyrebird: &str,
-        bridges: &[String],
-        listener: &Arc<dyn Listener>,
-    ) -> Result<Self> {
+    pub fn open(directory: &Path, lyrebird: &str, bridges: &[String]) -> Result<Self> {
         let _ = remove_dir_all(directory.join("state/hss"));
-        let config = configure(directory, lyrebird, bridges)?;
+        let _ = remove_file(directory.join("state/state/guards.json"));
         let client = TorClient::builder()
-            .config(config)
+            .config(configure(directory, lyrebird, bridges)?)
+            .bootstrap_behavior(BootstrapBehavior::Manual)
             .create_unbootstrapped()?;
-
-        let mut events = client.bootstrap_events();
-        let progress = async {
-            while let Some(status) = events.next().await {
-                let percent = (status.as_frac() * 100.0) as u32;
-                listener.connection_changed(ConnectionStatus::Connecting { percent });
-            }
-            std::future::pending().await
-        };
-        tokio::select! {
-            result = client.bootstrap() => result?,
-            () = progress => {}
-        }
-        Ok(Self { client })
+        let (finished, is_bootstrapped) = watch::channel(false);
+        tokio::spawn(bootstrap(client.clone(), finished));
+        Ok(Self {
+            client,
+            is_bootstrapped,
+            directory: directory.to_owned(),
+            lyrebird: lyrebird.to_owned(),
+        })
     }
 
     pub async fn connect_to(&self, onion: &str) -> Result<Box<dyn Connection>> {
@@ -97,19 +101,6 @@ impl Tor {
             .launch_onion_service(config)?
             .ok_or(Error::Offline)?;
 
-        let mut events = service.status_events();
-        let reachable = async {
-            while let Some(status) = events.next().await {
-                if status.state().is_fully_reachable() {
-                    return Ok(());
-                }
-            }
-            Err(Error::Offline)
-        };
-        timeout(PUBLISH_TIMEOUT, reachable)
-            .await
-            .map_err(|_| Error::Offline)??;
-
         let address = service.onion_address().ok_or(Error::Offline)?;
         let address = safelog::DisplayRedacted::display_unredacted(&address).to_string();
         let streams = handle_rend_requests(requests).filter_map(|request| async {
@@ -132,9 +123,50 @@ impl Tor {
 
 #[async_trait]
 impl Dialer for Tor {
+    async fn bootstrap(&self, listener: &Arc<dyn Listener>) -> Result<()> {
+        let mut is_bootstrapped = self.is_bootstrapped.clone();
+        let mut events = self.client.bootstrap_events();
+        let watch = async {
+            let mut reached = 0;
+            let mut deadline = Instant::now() + STALL_TIMEOUT;
+            while let Ok(Some(status)) = timeout_at(deadline, events.next()).await {
+                let percent = (status.as_frac() * 100.0) as u32;
+                listener.connection_changed(ConnectionStatus::Connecting { percent });
+                if percent > reached {
+                    reached = percent;
+                    deadline = Instant::now() + STALL_TIMEOUT;
+                }
+            }
+            Err(Error::Offline)
+        };
+        tokio::select! {
+            finished = is_bootstrapped.wait_for(|is_done| *is_done) => {
+                finished.map(|_| ()).map_err(|_| Error::Offline)
+            }
+            stalled = watch => stalled,
+        }
+    }
+
+    fn use_bridges(&self, bridges: &[String]) -> Result<()> {
+        let config = configure(&self.directory, &self.lyrebird, bridges)?;
+        self.client
+            .reconfigure(&config, Reconfigure::AllOrNothing)?;
+        Ok(())
+    }
+
     async fn dial(&self) -> Result<Box<dyn Connection>> {
         self.connect_to(SERVER).await
     }
+}
+
+async fn bootstrap(
+    client: Arc<TorClient<PreferredRuntime>>,
+    finished: watch::Sender<bool>,
+) {
+    while client.bootstrap().await.is_err() {
+        sleep(RETRY_DELAY).await;
+    }
+    let _ = finished.send(true);
 }
 
 fn configure(
@@ -142,19 +174,27 @@ fn configure(
     lyrebird: &str,
     bridges: &[String],
 ) -> Result<TorClientConfig> {
-    if bridges.is_empty() {
-        return Err(Error::NoBridges);
-    }
+    let active_bridge = bridges
+        .first()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|address| address.parse().ok())
+        .ok_or(Error::NoBridges)?;
 
     let mut builder = TorClientConfigBuilder::from_directories(
         directory.join("state"),
         directory.join("cache"),
     );
+    builder
+        .override_net_params()
+        .insert("cbtmintimeout".into(), MIN_CIRCUIT_TIMEOUT_MILLISECONDS);
     builder.bridges().enabled(BoolOrAuto::Explicit(true));
     for line in bridges {
         let bridge: BridgeConfigBuilder = line.parse().map_err(|_| Error::NoBridges)?;
         builder.bridges().bridges().push(bridge);
     }
+    builder
+        .path_rules()
+        .set_reachable_addrs(vec![active_bridge]);
 
     let mut transport = TransportConfigBuilder::default();
     transport

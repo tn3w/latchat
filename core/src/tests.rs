@@ -11,7 +11,7 @@ use tokio::time::{sleep, timeout};
 use crate::relay::Pace;
 use crate::tor::{Connection, Dialer};
 use crate::{
-    CallStatus, ConnectionStatus, ConversationState, Latchat, Listener, Media,
+    CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener, Media,
     MessageState, Result,
 };
 
@@ -43,6 +43,26 @@ struct Local(SocketAddr);
 impl Dialer for Local {
     async fn dial(&self) -> Result<Box<dyn Connection>> {
         Ok(Box::new(TcpStream::connect(self.0).await?))
+    }
+}
+
+struct ThroughBridge {
+    server: SocketAddr,
+    bridge: Mutex<String>,
+}
+
+#[async_trait]
+impl Dialer for ThroughBridge {
+    fn use_bridges(&self, bridges: &[String]) -> Result<()> {
+        *self.bridge.lock().unwrap() = bridges[0].clone();
+        Ok(())
+    }
+
+    async fn dial(&self) -> Result<Box<dyn Connection>> {
+        if *self.bridge.lock().unwrap() != "working" {
+            return Err(Error::Offline);
+        }
+        Local(self.server).dial().await
     }
 }
 
@@ -164,6 +184,24 @@ async fn introduce(first: &Phone, second: &Phone) -> (i64, i64) {
         first.conversation(&second_name).unwrap(),
         second.conversation(&first_name).unwrap(),
     )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_bridge_is_replaced_by_the_next_one() {
+    let server = Server::start("127.0.0.1:0").await;
+    let alice = Phone::new("Alice");
+    let bob = Phone::online("Bob", &server);
+
+    let bridges = ["blocked".to_owned(), "working".to_owned()];
+    alice.app.core.store_bridges(&bridges).unwrap();
+    let dialer = ThroughBridge {
+        server: server.address,
+        bridge: Mutex::new("blocked".into()),
+    };
+    alice.app.start_relay(Arc::new(dialer), FAST);
+
+    introduce(&alice, &bob).await;
+    assert_eq!(alice.app.core.bridges().unwrap()[0], "working");
 }
 
 #[tokio::test(flavor = "multi_thread")]

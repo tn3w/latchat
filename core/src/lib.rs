@@ -14,7 +14,7 @@ mod tor;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use libsignal_core::curve::CurveError;
@@ -23,6 +23,7 @@ use rusqlite::params;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::sleep;
+use tracing::debug;
 
 use call::{Host, Microphone, Outgoing, RING_TIMEOUT, media_queue};
 use content::{CallOffer, Content, File, Identifier, MAX_FILE_SIZE, MAX_TEXT_SIZE};
@@ -36,13 +37,17 @@ use tor::{Dialer, Tor};
 uniffi::setup_scaffolding!();
 
 const INVITE_PREFIX: &str = "latchat:";
-const MAX_CALL_OFFER_AGE: i64 = 10 * 60 * 1000;
+const MAX_CALL_OFFER_AGE: i64 = 2 * 60 * 1000;
+const MAX_BRIDGES: usize = 6;
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+use LatchatError as Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
-pub enum Error {
+pub enum LatchatError {
     #[error("the database is damaged or locked")]
     Storage,
     #[error("database: {0}")]
@@ -262,14 +267,14 @@ impl Latchat {
     }
 
     pub fn has_bridges(&self) -> Result<bool> {
-        Ok(!self.bridges()?.is_empty())
+        Ok(!self.core.bridges()?.is_empty())
     }
 
     pub async fn request_bridges(&self) -> Result<Option<Captcha>> {
         let moat = Moat::open(&self.directory, &self.lyrebird).await?;
         match moat.request_bridges().await? {
             Bridges::Received(bridges) => {
-                self.store_bridges(&bridges)?;
+                self.add_bridges(bridges).await?;
                 Ok(None)
             }
             Bridges::NeedsCaptcha(captcha) => {
@@ -279,11 +284,20 @@ impl Latchat {
         }
     }
 
+    pub async fn use_bridges(&self, lines: String) -> Result<()> {
+        let bridges: Vec<String> = lines
+            .lines()
+            .map(|line| line.trim().trim_start_matches("Bridge ").to_owned())
+            .filter(|line| line.starts_with("webtunnel "))
+            .collect();
+        self.change_bridges(&bridges).await
+    }
+
     pub async fn solve_captcha(&self, challenge: String, solution: String) -> Result<()> {
         let mut moat = self.moat.lock().await;
         let open = moat.as_ref().ok_or(Error::Moat)?;
         let bridges = open.solve(&challenge, &solution).await?;
-        self.store_bridges(&bridges)?;
+        self.add_bridges(bridges).await?;
         *moat = None;
         Ok(())
     }
@@ -293,27 +307,12 @@ impl Latchat {
         if network.is_some() {
             return Ok(());
         }
-
-        let listener = &self.core.listener;
-        listener.connection_changed(ConnectionStatus::Connecting { percent: 0 });
-        let bridges = self.bridges()?;
-        let tor = Tor::connect(&self.directory, &self.lyrebird, &bridges, listener).await;
-        let tor = Arc::new(tor.inspect_err(|_| {
-            listener.connection_changed(ConnectionStatus::Offline);
-        })?);
+        let bridges = self.core.bridges()?;
+        let tor = Tor::open(&self.directory, &self.lyrebird, &bridges)?;
+        let tor = Arc::new(tor);
         let relay = self.start_relay(tor.clone(), Pace::default());
         *network = Some(Network { tor, relay });
         Ok(())
-    }
-
-    pub async fn disconnect(&self) {
-        self.end_call();
-        if let Some(network) = self.network.lock().await.take() {
-            network.relay.abort();
-        }
-        self.core
-            .listener
-            .connection_changed(ConnectionStatus::Offline);
     }
 
     pub fn set_foreground(&self, is_foreground: bool) {
@@ -512,8 +511,21 @@ impl Latchat {
         let core = self.core.clone();
         let is_foreground = self.is_foreground.subscribe();
         let relay = tokio::spawn(async move {
-            let _ = relay::run(core.clone(), dialer, pace, is_foreground).await;
-            core.listener.connection_changed(ConnectionStatus::Offline);
+            loop {
+                let connected = dialer.bootstrap(&core.listener).await;
+                let ended = match connected {
+                    Ok(()) => {
+                        let is_foreground = is_foreground.clone();
+                        relay::run(core.clone(), dialer.clone(), pace, is_foreground)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                debug!("relay ended: {ended:?}");
+                core.listener.connection_changed(ConnectionStatus::Offline);
+                let _ = core.use_next_bridge(&*dialer);
+                sleep(RECONNECT_DELAY).await;
+            }
         });
         relay.abort_handle()
     }
@@ -526,27 +538,28 @@ impl Latchat {
             .ok_or(Error::Offline)
     }
 
-    fn bridges(&self) -> Result<Vec<String>> {
-        let stored = self
-            .core
-            .database
-            .transact(|connection| setting(connection, "bridges"))?;
-        let lines = String::from_utf8(stored.unwrap_or_default());
-        Ok(lines
-            .map_err(|_| Error::Storage)?
-            .lines()
-            .map(str::to_owned)
-            .collect())
-    }
-
-    fn store_bridges(&self, bridges: &[String]) -> Result<()> {
+    async fn add_bridges(&self, mut bridges: Vec<String>) -> Result<()> {
         if bridges.is_empty() {
             return Err(Error::NoBridges);
         }
-        let lines = bridges.join("\n");
-        self.core
-            .database
-            .transact(|connection| store_setting(connection, "bridges", lines.as_bytes()))
+        let mut known = self.core.bridges()?;
+        known.retain(|bridge| !bridges.contains(bridge));
+        bridges.extend(known);
+        bridges.truncate(MAX_BRIDGES);
+        self.change_bridges(&bridges).await
+    }
+
+    async fn change_bridges(&self, bridges: &[String]) -> Result<()> {
+        if bridges.is_empty() {
+            return Err(Error::NoBridges);
+        }
+        self.core.store_bridges(bridges)?;
+        if let Some(network) = self.network.lock().await.as_mut() {
+            network.tor.use_bridges(bridges)?;
+            network.relay.abort();
+            network.relay = self.start_relay(network.tor.clone(), Pace::default());
+        }
+        Ok(())
     }
 
     fn change<T>(
@@ -604,6 +617,34 @@ impl Drop for Latchat {
 }
 
 impl Core {
+    fn bridges(&self) -> Result<Vec<String>> {
+        let stored = self
+            .database
+            .transact(|connection| setting(connection, "bridges"))?;
+        let lines = String::from_utf8(stored.unwrap_or_default());
+        Ok(lines
+            .map_err(|_| Error::Storage)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn store_bridges(&self, bridges: &[String]) -> Result<()> {
+        let lines = bridges.join("\n");
+        self.database
+            .transact(|connection| store_setting(connection, "bridges", lines.as_bytes()))
+    }
+
+    fn use_next_bridge(&self, dialer: &dyn Dialer) -> Result<()> {
+        let mut bridges = self.bridges()?;
+        if bridges.len() < 2 {
+            return Ok(());
+        }
+        bridges.rotate_left(1);
+        self.store_bridges(&bridges)?;
+        dialer.use_bridges(&bridges)
+    }
+
     fn receive(self: &Arc<Self>, contact: i64, blob: &[u8]) -> Result<()> {
         let event = self
             .database

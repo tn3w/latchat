@@ -5,7 +5,7 @@ use latchat::{CallStatus, ConnectionStatus, Latchat, Listener, Media};
 use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
-    | call <id> | answer | hang-up | quit";
+    | call <id> | answer | hang-up | bridge <line> | quit";
 
 struct Printer;
 
@@ -29,6 +29,7 @@ impl Listener for Printer {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt::init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [directory, name, lyrebird] = arguments.as_slice() else {
         return Err("usage: chat <directory> <name> <path of lyrebird>".into());
@@ -97,6 +98,10 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
         ["call", id] => app.start_call(id.parse()?, false).await?,
         ["answer"] => app.accept_call().await?,
         ["hang-up"] => app.end_call(),
+        ["bridge", ..] => {
+            let bridge = line.trim_start_matches("bridge ");
+            app.use_bridges(bridge.into()).await?;
+        }
         _ => println!("{HELP}"),
     }
     Ok(())

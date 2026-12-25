@@ -12,7 +12,7 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::sync::mpsc;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::content::CallOffer;
@@ -21,6 +21,7 @@ use crate::{Error, Listener, Media, MediaKind, Result};
 
 pub const RING_TIMEOUT: Duration = Duration::from_secs(90);
 
+const REDIAL_DELAY: Duration = Duration::from_secs(1);
 const HOST: &str = "latchat";
 const PACKET_INTERVAL: Duration = Duration::from_millis(40);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -116,7 +117,17 @@ impl Host {
 }
 
 pub async fn answer(tor: &Tor, offer: &CallOffer) -> Result<Box<dyn Connection>> {
-    let stream = tor.connect_to(&offer.onion).await?;
+    let reached = async {
+        loop {
+            if let Ok(stream) = tor.connect_to(&offer.onion).await {
+                return stream;
+            }
+            sleep(REDIAL_DELAY).await;
+        }
+    };
+    let stream = timeout(RING_TIMEOUT, reached)
+        .await
+        .map_err(|_| Error::Offline)?;
     connect(stream, offer.certificate.clone(), &offer.token).await
 }
 
