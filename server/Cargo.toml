@@ -1,0 +1,10 @@
+[package]
+name = "latchat-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+latchat-wire.workspace = true
+rand.workspace = true
+tokio.workspace = true
