@@ -2,10 +2,13 @@ package dev.tn3w.latchat
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager.FEATURE_CAMERA_ANY
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -19,12 +22,14 @@ import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.Display
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlinx.coroutines.flow.MutableStateFlow
 import uniffi.latchat.Latchat
 import uniffi.latchat.Media
 import uniffi.latchat.MediaKind
@@ -58,6 +63,8 @@ class CallMedia(
     @Volatile
     var isMuted = false
 
+    val isRemoteSideways = MutableStateFlow(false)
+
     fun start() {
         isRunning = true
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -83,6 +90,8 @@ class CallMedia(
     }
 
     fun showOwnVideo(preview: Surface) {
+        val features = context.packageManager
+        if (!features.hasSystemFeature(FEATURE_CAMERA_ANY)) return
         if (camera != null) return
         camera = Camera(context, preview, ::sendVideo).also(Camera::open)
     }
@@ -159,10 +168,17 @@ class CallMedia(
 
     private fun playVideo(surface: Surface) {
         var decoder: MediaCodec? = null
+        var rotation: Byte = 0
         while (isRunning && surface.isValid) {
             val frame = receivedVideo.poll(100, TimeUnit.MILLISECONDS) ?: continue
             val picture = frame.copyOfRange(1, frame.size)
-            val open = decoder ?: openDecoder(surface, frame[0] * 90)
+            if (frame[0] != rotation) {
+                decoder?.release()
+                decoder = null
+                rotation = frame[0]
+            }
+            isRemoteSideways.value = rotation % 2 == 0
+            val open = decoder ?: openDecoder(surface, rotation * 90)
             decoder = open
             open.feed(picture, picture.size)
             open.render()
@@ -187,6 +203,8 @@ private class Camera(
     private val send: (ByteArray) -> Boolean,
 ) {
     private val manager = context.getSystemService(CameraManager::class.java)
+    private val display = context.getSystemService(DisplayManager::class.java)
+        .getDisplay(Display.DEFAULT_DISPLAY)
     private val worker = HandlerThread("camera").apply { start() }
     private val handler = Handler(worker.looper)
     private val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -200,7 +218,8 @@ private class Camera(
         val orientation = manager.getCameraCharacteristics(id)
             .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
 
-        encoder.setCallback(EncoderCallback((orientation / 90).toByte()), handler)
+        val direction = if (facing(id) == CameraMetadata.LENS_FACING_FRONT) 1 else -1
+        encoder.setCallback(EncoderCallback(orientation / 90, direction), handler)
         encoder.configure(videoFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val target = encoder.createInputSurface()
         encoder.start()
@@ -232,8 +251,12 @@ private class Camera(
         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_SECONDS)
     }
 
-    private inner class EncoderCallback(private val rotation: Byte) :
-        MediaCodec.Callback() {
+    private inner class EncoderCallback(
+        private val orientation: Int,
+        private val direction: Int,
+    ) : MediaCodec.Callback() {
+        private var rotation: Byte = 0
+
         override fun onOutputBufferAvailable(
             codec: MediaCodec,
             index: Int,
@@ -246,10 +269,14 @@ private class Camera(
             if (isHeader) header = picture
             if (isHeader || needsKeyframe && !isKeyframe) return
 
+            if (isKeyframe) rotation = currentRotation()
             val frame = if (isKeyframe) header + picture else picture
             needsKeyframe = !send(byteArrayOf(rotation) + frame)
             if (needsKeyframe) requestKeyframe()
         }
+
+        private fun currentRotation() =
+            (orientation + direction * display.rotation).mod(4).toByte()
 
         private fun requestKeyframe() {
             val request = Bundle()

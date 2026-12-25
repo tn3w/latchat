@@ -114,9 +114,10 @@ private fun App(opened: MutableStateFlow<Intent?>) {
     val application = LocalContext.current.latchat
     val isLocked by application.isLocked.collectAsState()
     val call by application.call.collectAsState()
+    val endedCall by application.endedCall.collectAsState()
 
     if (isLocked) UnlockScreen() else Unlocked(opened)
-    call?.let { CallScreen(it) }
+    call?.let { CallScreen(it) } ?: endedCall?.let { CallScreen(it) }
 }
 
 @Composable
@@ -158,6 +159,7 @@ private fun Screens(navigation: NavHostController) {
     val received = listOf(navArgument("received") { nullable = true })
     val back: () -> Unit = { navigation.popBackStack() }
     val home: () -> Unit = { navigation.popBackStack("conversations", false) }
+    val invite: () -> Unit = { navigation.navigate("invite") }
 
     NavHost(navigation, "conversations") {
         composable("conversations") { ConversationsScreen(navigation::navigate) }
@@ -170,12 +172,12 @@ private fun Screens(navigation: NavHostController) {
         composable("devices") { DevicesScreen(back) }
         composable("servers") { ServersScreen(back) }
         composable("lock") { LockSettingsScreen(back) }
-        composable("group") { NewGroupScreen(back) }
+        composable("group") { NewGroupScreen(back, invite) }
         composable("chat/{id}", id) { entry ->
             ChatScreen(entry.arguments!!.getLong("id"), back, navigation::navigate)
         }
         composable("details/{id}", id) { entry ->
-            DetailsScreen(entry.arguments!!.getLong("id"), back, home)
+            DetailsScreen(entry.arguments!!.getLong("id"), back, home, invite)
         }
     }
 }

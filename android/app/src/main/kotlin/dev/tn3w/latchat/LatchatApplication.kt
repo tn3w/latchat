@@ -8,6 +8,7 @@ import android.os.SystemClock
 import java.io.File
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +35,7 @@ class LatchatApplication :
     val connection = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Offline)
     val changes = MutableStateFlow(0)
     val call = MutableStateFlow<CallStatus?>(null)
+    val endedCall = MutableStateFlow<CallStatus?>(null)
     val settings = MutableStateFlow<Settings?>(null)
     val isLocked = MutableStateFlow(true)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -47,6 +49,10 @@ class LatchatApplication :
 
     @Volatile
     var openConversation: Long? = null
+
+    @Volatile
+    var callConnectedAt = 0L
+        private set
 
     @Volatile
     var onMedia: (Media) -> Unit = {}
@@ -124,8 +130,16 @@ class LatchatApplication :
     }
 
     override fun callChanged(status: CallStatus) {
+        if (status.state == CallState.CONNECTED) {
+            callConnectedAt = SystemClock.elapsedRealtime()
+        }
         call.value = status.takeIf { it.state != CallState.ENDED }
+        endedCall.value = status.takeIf { it.state == CallState.ENDED }
         notifications.showCall(status)
+        scope.launch {
+            delay(2.seconds)
+            endedCall.compareAndSet(status, null)
+        }
     }
 
     override fun mediaReceived(media: Media) = onMedia(media)

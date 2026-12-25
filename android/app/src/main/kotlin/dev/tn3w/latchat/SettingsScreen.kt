@@ -1,21 +1,28 @@
 package dev.tn3w.latchat
 
 import android.os.Build
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -27,8 +34,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import uniffi.latchat.ConversationState
+import uniffi.latchat.Device
+import uniffi.latchat.Mailbox
 import uniffi.latchat.NotificationDetail
 import uniffi.latchat.Settings
 
@@ -52,15 +66,16 @@ fun timerLabel(seconds: UInt) =
     TIMERS.lastOrNull { it.first <= seconds }?.second ?: R.string.timer_off
 
 @Composable
-fun SettingsPage(
-    title: Int,
+fun Page(
+    title: String,
     onBack: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Scaffold(topBar = { BackBar(stringResource(title), onBack) }) { padding ->
+    Scaffold(topBar = { BackBar(title, onBack) }) { padding ->
         Column(
             Modifier
                 .padding(padding)
+                .consumeWindowInsets(padding)
                 .imePadding()
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
@@ -72,76 +87,111 @@ fun SettingsPage(
 }
 
 @Composable
+fun Section(title: Int, content: @Composable ColumnScope.() -> Unit) {
+    Title(title)
+    Rows(content)
+}
+
+@Composable
+fun Rows(content: @Composable ColumnScope.() -> Unit) {
+    val colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surfaceContainer)
+    Card(Modifier.fillMaxWidth(), colors = colors, content = content)
+}
+
+@Composable
+fun Title(text: Int) {
+    Text(
+        stringResource(text),
+        Modifier.padding(top = 8.dp).semantics { heading() },
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.titleMedium,
+    )
+}
+
+@Composable
+fun rowColors() = ListItemDefaults.colors(
+    containerColor = Color.Transparent,
+    selectedContainerColor = Color.Transparent,
+    selectedContentColor = MaterialTheme.colorScheme.onSurface,
+)
+
+@Composable
 fun SettingsScreen(onBack: () -> Unit, navigate: (String) -> Unit) {
     val action = rememberAction()
     val stored by observe<Settings?>(null) { it.storedSettings() }
     val settings = stored ?: return
     val change: (Settings) -> Unit = { changed -> action { it.changeSettings(changed) } }
 
-    SettingsPage(R.string.settings, onBack) {
-        Page(R.string.public_key, R.string.public_key_hint) { navigate("key") }
-        Page(R.string.devices, R.string.devices_hint) { navigate("devices") }
-        Page(R.string.servers, R.string.servers_hint) { navigate("servers") }
-        Page(R.string.new_bridges, R.string.bridges_hint) { navigate("bridges") }
-        HorizontalDivider()
-
-        Page(R.string.app_lock, R.string.app_lock_hint) { navigate("lock") }
-        Toggle(R.string.lockdown, R.string.lockdown_hint, settings.lockdown) {
-            change(settings.copy(lockdown = it))
+    Page(stringResource(R.string.settings), onBack) {
+        Section(R.string.section_identity) {
+            Link(R.string.public_key, R.string.public_key_hint) { navigate("key") }
+            Link(R.string.devices, R.string.devices_hint) { navigate("devices") }
         }
-        HorizontalDivider()
-
-        Selection(R.string.default_timer, TIMERS, settings.defaultTimer) {
-            change(settings.copy(defaultTimer = it))
+        Section(R.string.section_chats) { ChatSettings(settings, change) }
+        Section(R.string.section_security) {
+            Link(R.string.app_lock, R.string.app_lock_hint) { navigate("lock") }
+            SecuritySettings(settings, change)
         }
-        Toggle(
-            R.string.read_receipts,
-            R.string.read_receipts_hint,
-            settings.sendsReadReceipts,
-        ) {
-            change(settings.copy(sendsReadReceipts = it))
+        Section(R.string.section_connection) {
+            Link(R.string.servers, R.string.servers_hint) { navigate("servers") }
+            Link(R.string.new_bridges, R.string.bridges_hint) { navigate("bridges") }
         }
-        Toggle(R.string.delivery, R.string.delivery_hint, settings.confirmsDelivery) {
-            change(settings.copy(confirmsDelivery = it))
-        }
-        Selection(R.string.notifications, DETAILS, settings.notifications) {
-            change(settings.copy(notifications = it))
-        }
-        Toggle(
-            R.string.screenshots,
-            R.string.screenshots_hint,
-            settings.allowsScreenshots,
-        ) {
-            change(settings.copy(allowsScreenshots = it))
-        }
-        Toggle(
-            R.string.keyboard,
-            R.string.keyboard_hint,
-            settings.allowsKeyboardLearning,
-        ) {
-            change(settings.copy(allowsKeyboardLearning = it))
-        }
-        HorizontalDivider()
         EraseButton()
     }
 }
 
 @Composable
-private fun Page(title: Int, hint: Int, onClick: () -> Unit) {
+private fun ChatSettings(settings: Settings, change: (Settings) -> Unit) {
+    Selection(R.string.notifications, DETAILS, settings.notifications) {
+        change(settings.copy(notifications = it))
+    }
+    Selection(R.string.default_timer, TIMERS, settings.defaultTimer) {
+        change(settings.copy(defaultTimer = it))
+    }
+    Toggle(
+        R.string.read_receipts,
+        R.string.read_receipts_hint,
+        settings.sendsReadReceipts,
+    ) {
+        change(settings.copy(sendsReadReceipts = it))
+    }
+    Toggle(R.string.delivery, R.string.delivery_hint, settings.confirmsDelivery) {
+        change(settings.copy(confirmsDelivery = it))
+    }
+}
+
+@Composable
+private fun SecuritySettings(settings: Settings, change: (Settings) -> Unit) {
+    Toggle(R.string.lockdown, R.string.lockdown_hint, settings.lockdown) {
+        change(settings.copy(lockdown = it))
+    }
+    Toggle(R.string.screenshots, R.string.screenshots_hint, settings.allowsScreenshots) {
+        change(settings.copy(allowsScreenshots = it))
+    }
+    Toggle(R.string.keyboard, R.string.keyboard_hint, settings.allowsKeyboardLearning) {
+        change(settings.copy(allowsKeyboardLearning = it))
+    }
+}
+
+@Composable
+private fun Link(title: Int, hint: Int, onClick: () -> Unit) {
     ListItem(
+        onClick = onClick,
         supportingContent = { Text(stringResource(hint)) },
-        modifier = Modifier.clickable(onClick = onClick),
+        colors = rowColors(),
     ) {
         Text(stringResource(title))
     }
 }
 
 @Composable
-private fun Toggle(title: Int, hint: Int, isOn: Boolean, onChange: (Boolean) -> Unit) {
+fun Toggle(title: Int, hint: Int, isOn: Boolean, onChange: (Boolean) -> Unit) {
     ListItem(
+        checked = isOn,
+        onCheckedChange = onChange,
         supportingContent = { Text(stringResource(hint)) },
-        trailingContent = { Switch(isOn, onChange) },
-        modifier = Modifier.clickable { onChange(!isOn) },
+        trailingContent = { Switch(isOn, null) },
+        colors = rowColors(),
     ) {
         Text(stringResource(title))
     }
@@ -157,8 +207,9 @@ fun <T> Selection(
     var isOpen by remember { mutableStateOf(false) }
     val label = choices.find { it.first == chosen }?.second
     ListItem(
+        onClick = { isOpen = true },
         supportingContent = { label?.let { Text(stringResource(it)) } },
-        modifier = Modifier.clickable { isOpen = true },
+        colors = rowColors(),
     ) {
         Text(stringResource(title))
     }
@@ -167,7 +218,7 @@ fun <T> Selection(
         onDismissRequest = { isOpen = false },
         title = { Text(stringResource(title)) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 for ((value, name) in choices) {
                     Choice(stringResource(name), value == chosen) {
                         isOpen = false
@@ -184,55 +235,71 @@ fun <T> Selection(
 
 @Composable
 fun KeyScreen(onBack: () -> Unit) {
+    val application = LocalContext.current.latchat
+    val action = rememberAction()
     val key by observe("") { it.publicKey() }
-    SettingsPage(R.string.public_key, onBack) {
+    val scan = rememberScanner { scanned ->
+        action { core ->
+            val contact = core.conversations()
+                .filter { !it.isGroup && it.state == ConversationState.CONNECTED }
+                .find { core.verifyKey(it.id, scanned) }
+            val result = if (contact == null) R.string.key_unknown else R.string.key_owner
+            application.toast(application.getString(result, contact?.name))
+        }
+    }
+
+    Page(stringResource(R.string.public_key), onBack) {
         Text(stringResource(R.string.public_key_explanation))
         if (key.isNotEmpty()) SharedCode(key, isSecret = false)
+        HorizontalDivider()
+        Text(stringResource(R.string.scan_key_explanation))
+        ScanButton(R.string.scan_key, scan)
     }
 }
 
 @Composable
 fun DevicesScreen(onBack: () -> Unit) {
     val action = rememberAction()
-    val devices by observe(emptyList()) { it.devices() }
+    val devices by observe<List<Device>?>(null) { it.devices() }
     val conversations by observe(null) { it.conversations() }
     var invite by remember { mutableStateOf<String?>(null) }
-    var received by remember { mutableStateOf("") }
-    val link: (String) -> Unit = { code -> action { it.linkTo(code, Build.MODEL) } }
-    val scan = rememberScanner(link)
+    val scan = rememberScanner { code -> action { it.linkTo(code, Build.MODEL) } }
+    val linked = devices ?: return
 
-    SettingsPage(R.string.devices, onBack) {
+    Page(stringResource(R.string.devices), onBack) {
         Text(stringResource(R.string.devices_explanation))
-        for (device in devices) {
-            ListItem(
-                trailingContent = {
-                    TextButton({ action { it.removeDevice(device.id) } }) {
-                        Text(stringResource(R.string.remove))
-                    }
-                },
-            ) {
-                Text(device.name)
-            }
+        if (linked.isEmpty()) {
+            Text(stringResource(R.string.no_devices))
+        } else {
+            Section(R.string.linked_devices) { for (device in linked) DeviceRow(device) }
         }
         invite?.let { SharedCode(it, isSecret = true) }
             ?: Button({ action { invite = it.createDeviceInvite() } }) {
                 Text(stringResource(R.string.add_device))
             }
 
-        if (conversations?.isEmpty() != true || devices.isNotEmpty()) return@SettingsPage
+        if (conversations?.isEmpty() != true || linked.isNotEmpty()) return@Page
         HorizontalDivider()
         Text(stringResource(R.string.link_explanation))
-        OutlinedButton(scan) { Text(stringResource(R.string.scan_device)) }
-        OutlinedTextField(
-            value = received,
-            onValueChange = { received = it },
-            label = { Text(stringResource(R.string.paste_device)) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button({ link(received) }, enabled = received.isNotBlank()) {
-            Text(stringResource(R.string.link))
+        ScanButton(R.string.scan_device, scan)
+        SubmitField(R.string.paste_device, R.string.link) { core, code ->
+            core.linkTo(code, Build.MODEL)
         }
+    }
+}
+
+@Composable
+private fun DeviceRow(device: Device) {
+    val action = rememberAction()
+    ListItem(
+        trailingContent = {
+            TextButton({ action { it.removeDevice(device.id) } }) {
+                Text(stringResource(R.string.remove))
+            }
+        },
+        colors = rowColors(),
+    ) {
+        Text(device.name.ifBlank { stringResource(R.string.unnamed_device) })
     }
 }
 
@@ -240,49 +307,56 @@ fun DevicesScreen(onBack: () -> Unit) {
 fun ServersScreen(onBack: () -> Unit) {
     val action = rememberAction()
     val mailboxes by observe(emptyList()) { it.mailboxes() }
-    var address by remember { mutableStateOf("") }
+    val scan = rememberScanner { address -> action { it.addServer(address) } }
 
-    SettingsPage(R.string.servers, onBack) {
+    Page(stringResource(R.string.servers), onBack) {
         Text(stringResource(R.string.servers_explanation))
-        for (mailbox in mailboxes) {
-            val kind = if (mailbox.isOwn) R.string.hidden_service else R.string.server
-            ListItem(
-                supportingContent = { Text(mailbox.address) },
-                trailingContent = {
-                    if (mailboxes.size > 1) {
-                        TextButton({ action { it.removeMailbox(mailbox.address) } }) {
-                            Text(stringResource(R.string.remove))
-                        }
-                    }
-                },
-            ) {
-                Text(stringResource(kind))
-            }
+        Rows {
+            for (mailbox in mailboxes) MailboxRow(mailbox, mailboxes.size > 1)
         }
-        HorizontalDivider()
+        Title(R.string.add_server)
+        ScanButton(R.string.scan_server, scan)
+        SubmitField(R.string.server_address, R.string.add) { core, address ->
+            core.addServer(address)
+        }
+        Title(R.string.hidden_service)
         Text(stringResource(R.string.hidden_service_explanation))
         Button({ action { it.addHiddenService() } }) {
             Text(stringResource(R.string.add_hidden_service))
         }
-        HorizontalDivider()
-        OutlinedTextField(
-            value = address,
-            onValueChange = { address = it },
-            label = { Text(stringResource(R.string.server_address)) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedButton(
-            onClick = {
-                action { core ->
-                    core.addServer(address)
-                    address = ""
+    }
+}
+
+@Composable
+private fun MailboxRow(mailbox: Mailbox, isRemovable: Boolean) {
+    val action = rememberAction()
+    val kind = if (mailbox.isOwn) R.string.hidden_service else R.string.server
+    var isCodeOpen by remember { mutableStateOf(false) }
+    ListItem(
+        supportingContent = { Text(mailbox.address) },
+        trailingContent = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (!mailbox.isOwn) CodeButton { isCodeOpen = !isCodeOpen }
+                if (isRemovable) {
+                    TextButton({ action { it.removeMailbox(mailbox.address) } }) {
+                        Text(stringResource(R.string.remove))
+                    }
                 }
-            },
-            enabled = address.isNotBlank(),
-            modifier = Modifier.align(Alignment.Start),
-        ) {
-            Text(stringResource(R.string.add_server))
-        }
+            }
+        },
+        colors = rowColors(),
+    ) {
+        Text(stringResource(kind))
+    }
+    if (!isCodeOpen) return
+    Box(Modifier.padding(16.dp)) {
+        SharedCode(mailbox.address, isSecret = false, isCopyable = false)
+    }
+}
+
+@Composable
+private fun CodeButton(onClick: () -> Unit) {
+    IconButton(onClick) {
+        Icon(Icons.Default.QrCode, stringResource(R.string.code))
     }
 }

@@ -1,13 +1,6 @@
 package dev.tn3w.latchat
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -15,8 +8,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -25,40 +16,34 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.latchat.Conversation
 import uniffi.latchat.ConversationState
+import uniffi.latchat.GroupMember
 
 @Composable
-fun DetailsScreen(id: Long, onBack: () -> Unit, onDeleted: () -> Unit) {
+fun DetailsScreen(
+    id: Long,
+    onBack: () -> Unit,
+    onDeleted: () -> Unit,
+    onInvite: () -> Unit,
+) {
     val conversation by observe<Conversation?>(null, id) { core ->
         core.conversations().find { it.id == id }
     }
     val open = conversation ?: return
+    val isConnected = open.state == ConversationState.CONNECTED
 
-    Scaffold(topBar = { BackBar(open.title(), onBack) }) { padding ->
-        Column(
-            Modifier
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            Arrangement.spacedBy(16.dp),
-        ) {
-            if (open.isGroup) {
-                Members(id)
-            } else if (open.state == ConversationState.CONNECTED) {
-                SafetyNumber(open)
-            }
-            if (open.state == ConversationState.CONNECTED) Timer(open)
-            DeleteButton(open, onDeleted)
-        }
+    Page(open.title(), onBack) {
+        if (open.isGroup) Members(id, onInvite)
+        if (!open.isGroup && isConnected) SafetyNumber(open)
+        if (isConnected) Rows { Timer(open) }
+        DeleteButton(open, onDeleted)
     }
 }
 
@@ -76,24 +61,13 @@ private fun SafetyNumber(contact: Conversation) {
     val number by observe("", contact.id) { it.safetyNumber(contact.id) }
     val lines = number.chunked(5).chunked(4).joinToString("\n") { it.joinToString("  ") }
 
-    val title = stringResource(R.string.safety_number)
-    Text(title, style = MaterialTheme.typography.titleMedium)
+    Title(R.string.safety_number)
     Text(
         lines,
         fontFamily = FontFamily.Monospace,
-        style = MaterialTheme.typography.titleLarge,
+        style = MaterialTheme.typography.titleMedium,
     )
     Text(stringResource(R.string.safety_explanation))
-    Row(
-        Modifier.fillMaxWidth(),
-        Arrangement.SpaceBetween,
-        Alignment.CenterVertically,
-    ) {
-        Text(stringResource(R.string.verified))
-        Switch(contact.isVerified, { isVerified ->
-            action { it.setVerified(contact.id, isVerified) }
-        })
-    }
     val application = LocalContext.current.latchat
     val scan = rememberScanner { key ->
         action { core ->
@@ -102,28 +76,27 @@ private fun SafetyNumber(contact: Conversation) {
             application.toast(application.getString(result))
         }
     }
-    OutlinedButton(scan) { Text(stringResource(R.string.scan_key)) }
+    ScanButton(R.string.scan_key, scan)
+    Rows {
+        Toggle(R.string.verified, R.string.verified_hint, contact.isVerified) { isOn ->
+            action { it.setVerified(contact.id, isOn) }
+        }
+    }
 }
 
 @Composable
-private fun Members(group: Long) {
+private fun Members(group: Long, onInvite: () -> Unit) {
     val action = rememberAction()
-    val members by observe(emptyList(), group) { it.groupMembers(group) }
+    val loaded by observe<List<GroupMember>?>(null, group) { it.groupMembers(group) }
     var isAdding by remember { mutableStateOf(false) }
+    val members = loaded ?: return
 
-    for (member in members) {
-        ListItem(
-            supportingContent = {
-                if (!member.isConnected) Text(stringResource(R.string.member_connecting))
-            },
-            trailingContent = {
-                val contact = member.contact ?: return@ListItem
-                TextButton({ action { it.removeFromGroup(group, contact) } }) {
-                    Text(stringResource(R.string.remove))
-                }
-            },
-        ) {
-            Text(member.name)
+    if (members.isEmpty()) Text(stringResource(R.string.no_members))
+    if (members.isNotEmpty()) {
+        Section(R.string.members) {
+            for (member in members) MemberRow(member) { contact ->
+                action { it.removeFromGroup(group, contact) }
+            }
         }
     }
 
@@ -132,32 +105,62 @@ private fun Members(group: Long) {
         return
     }
     val present = members.mapNotNull { it.conversation }.toSet()
-    ContactPicker(R.string.add_members, present) { chosen ->
+    ContactPicker(R.string.add_members, present, onInvite) { chosen ->
         isAdding = false
         action { it.addToGroup(group, chosen) }
     }
 }
 
 @Composable
-private fun ContactPicker(label: Int, hidden: Set<Long>, onChosen: (List<Long>) -> Unit) {
-    val conversations by observe(emptyList()) { it.conversations() }
-    var chosen by remember { mutableStateOf(emptySet<Long>()) }
-    val contacts = conversations.filter {
-        !it.isGroup && it.state == ConversationState.CONNECTED && it.id !in hidden
+private fun MemberRow(member: GroupMember, onRemove: (Long) -> Unit) {
+    ListItem(
+        supportingContent = {
+            if (!member.isConnected) Text(stringResource(R.string.member_connecting))
+        },
+        trailingContent = {
+            val contact = member.contact ?: return@ListItem
+            TextButton({ onRemove(contact) }) { Text(stringResource(R.string.remove)) }
+        },
+        colors = rowColors(),
+    ) {
+        Text(member.name)
     }
+}
 
-    for (contact in contacts) {
-        val isChosen = contact.id in chosen
-        ListItem(
-            leadingContent = { Checkbox(isChosen, null) },
-            modifier = Modifier.clickable {
-                chosen = if (isChosen) chosen - contact.id else chosen + contact.id
-            },
-        ) {
-            Text(contact.title())
+@Composable
+private fun ContactPicker(
+    label: Int,
+    hidden: Set<Long>,
+    onInvite: () -> Unit,
+    isReady: Boolean = true,
+    onChosen: (List<Long>) -> Unit,
+) {
+    val conversations by observe<List<Conversation>?>(null) { it.conversations() }
+    var chosen by remember { mutableStateOf(emptySet<Long>()) }
+    val contacts = conversations?.filter {
+        !it.isGroup && it.state == ConversationState.CONNECTED && it.id !in hidden
+    } ?: return
+
+    if (contacts.isEmpty()) {
+        EmptyState(R.string.no_contacts, R.string.invite_somebody, onInvite)
+        return
+    }
+    Rows {
+        for (contact in contacts) {
+            val isChosen = contact.id in chosen
+            ListItem(
+                checked = isChosen,
+                onCheckedChange = {
+                    chosen = if (it) chosen + contact.id else chosen - contact.id
+                },
+                leadingContent = { Checkbox(isChosen, null) },
+                colors = rowColors(),
+            ) {
+                Text(contact.title())
+            }
         }
     }
-    Button({ onChosen(chosen.toList()) }, enabled = chosen.isNotEmpty()) {
+    Button({ onChosen(chosen.toList()) }, enabled = isReady && chosen.isNotEmpty()) {
         Text(stringResource(label))
     }
 }
@@ -169,13 +172,15 @@ private fun DeleteButton(conversation: Conversation, onDeleted: () -> Unit) {
     val label =
         if (conversation.isGroup) R.string.leave_group else R.string.delete_contact
 
-    OutlinedButton({ isAsking = true }) { Text(stringResource(label)) }
+    TextButton({ isAsking = true }) {
+        Text(stringResource(label), color = MaterialTheme.colorScheme.error)
+    }
     if (!isAsking) return
     AlertDialog(
         onDismissRequest = { isAsking = false },
         text = { Text(stringResource(R.string.delete_question)) },
         dismissButton = {
-            TextButton({ isAsking = false }) { Text(stringResource(R.string.back)) }
+            TextButton({ isAsking = false }) { Text(stringResource(R.string.cancel)) }
         },
         confirmButton = {
             TextButton({
@@ -191,33 +196,23 @@ private fun DeleteButton(conversation: Conversation, onDeleted: () -> Unit) {
 }
 
 @Composable
-fun NewGroupScreen(onBack: () -> Unit) {
+fun NewGroupScreen(onBack: () -> Unit, onInvite: () -> Unit) {
     val action = rememberAction()
     var name by rememberSaveable { mutableStateOf("") }
 
-    Scaffold(
-        topBar = { BackBar(stringResource(R.string.new_group), onBack) },
-    ) { padding ->
-        Column(
-            Modifier
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text(stringResource(R.string.group_name)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            ContactPicker(R.string.create_group, emptySet()) { chosen ->
-                if (name.isBlank()) return@ContactPicker
-                action { core ->
-                    core.createGroup(name, chosen)
-                    withContext(Dispatchers.Main) { onBack() }
-                }
+    Page(stringResource(R.string.new_group), onBack) {
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            label = { Text(stringResource(R.string.group_name)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        val isNamed = name.isNotBlank()
+        ContactPicker(R.string.create_group, emptySet(), onInvite, isNamed) { chosen ->
+            action { core ->
+                core.createGroup(name, chosen)
+                withContext(Dispatchers.Main) { onBack() }
             }
         }
     }

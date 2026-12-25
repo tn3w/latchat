@@ -41,7 +41,8 @@ import kotlinx.coroutines.withContext
 
 const val MAX_PICTURE_SIDE = 2048
 private const val MAX_FILE_SIZE = 1024 * 1024
-private const val MAX_VOICE_MILLISECONDS = 5 * 60 * 1000
+const val MAX_VOICE_SECONDS = 5 * 60
+const val VOICE_MESSAGE_FILE = "Voice message.ogg"
 private const val SAMPLE_RATE = 48_000
 private const val SPEECH_BITRATE = 24_000
 private const val MAX_AUDIO_BITRATE = 96_000
@@ -217,7 +218,7 @@ class VoiceRecorder(context: Context) {
         setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
         setAudioSamplingRate(SAMPLE_RATE)
         setAudioEncodingBitRate(SPEECH_BITRATE)
-        setMaxDuration(MAX_VOICE_MILLISECONDS)
+        setMaxDuration(MAX_VOICE_SECONDS * 1000)
         setOutputFile(target)
         prepare()
         start()

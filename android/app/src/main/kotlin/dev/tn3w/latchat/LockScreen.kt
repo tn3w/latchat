@@ -10,15 +10,16 @@ import android.os.CancellationSignal
 import android.widget.Toast
 import androidx.activity.compose.LocalActivity
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ListItem
@@ -56,7 +57,11 @@ fun UnlockScreen() {
     val lock = remember { application.vault.lock }
 
     Column(
-        Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
+        Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
         Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
         Alignment.CenterHorizontally,
     ) {
@@ -81,31 +86,37 @@ private fun PasswordUnlock() {
     var isWrong by remember { mutableStateOf(false) }
     var isChecking by remember { mutableStateOf(false) }
 
-    PasswordField(password, R.string.password, isWrong)
-    Button(
-        enabled = !isChecking && password.text.isNotEmpty(),
-        onClick = {
-            isChecking = true
-            scope.launch {
-                val key = withContext(Dispatchers.IO) {
-                    application.vault.open("${password.text}")
-                        ?.also(application::unlock)
-                }
-                isWrong = key == null
-                isChecking = false
+    val isReady = !isChecking && password.text.isNotEmpty()
+    val unlock = {
+        isChecking = true
+        scope.launch {
+            val key = withContext(Dispatchers.IO) {
+                application.vault.open("${password.text}")?.also(application::unlock)
             }
-        },
-    ) {
+            isWrong = key == null
+            isChecking = false
+        }
+        Unit
+    }
+    PasswordField(password, R.string.password, isWrong) { if (isReady) unlock() }
+    Button(unlock, enabled = isReady) {
         Text(stringResource(R.string.unlock))
     }
 }
 
 @Composable
-private fun PasswordField(password: TextFieldState, label: Int, isWrong: Boolean) {
+private fun PasswordField(
+    password: TextFieldState,
+    label: Int,
+    isWrong: Boolean = false,
+    onDone: () -> Unit,
+) {
     OutlinedSecureTextField(
         state = password,
         label = { Text(stringResource(label)) },
         isError = isWrong,
+        supportingText = { if (isWrong) Text(stringResource(R.string.wrong_password)) },
+        onKeyboardAction = { onDone() },
         modifier = Modifier.fillMaxWidth(),
     )
 }
@@ -203,48 +214,68 @@ fun LockSettingsScreen(onBack: () -> Unit) {
         }
     }
 
-    SettingsPage(R.string.app_lock, onBack) {
+    Page(stringResource(R.string.app_lock), onBack) {
         Text(stringResource(R.string.app_lock_explanation))
-        Choice(R.string.lock_none, lock == Lock.NONE) { choose(Lock.NONE) }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Choice(R.string.lock_phone, lock == Lock.PHONE) { choose(Lock.PHONE) }
+        Section(R.string.unlock_with) {
+            Choice(R.string.lock_none, lock == Lock.NONE) { choose(Lock.NONE) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Choice(R.string.lock_phone, lock == Lock.PHONE) { choose(Lock.PHONE) }
+            }
+            Choice(R.string.password, lock == Lock.PASSWORD) { choose(Lock.PASSWORD) }
         }
-        Choice(R.string.password, lock == Lock.PASSWORD) { choose(Lock.PASSWORD) }
         if (isChoosingPassword) {
-            NewPassword { change { vault.lockWithPassword(application.key, it) } }
+            NewPassword({ isChoosingPassword = false }) {
+                change { vault.lockWithPassword(application.key, it) }
+            }
         }
         if (lock != Lock.NONE) LockDelay(application)
     }
 }
 
 @Composable
-private fun NewPassword(onChosen: (String) -> Unit) {
+private fun NewPassword(onCancel: () -> Unit, onChosen: (String) -> Unit) {
     val password = rememberTextFieldState()
     val repeated = rememberTextFieldState()
-    PasswordField(password, R.string.new_password, isWrong = false)
-    PasswordField(repeated, R.string.repeat_password, isWrong = false)
-    Text(stringResource(R.string.password_warning))
     val chosen = "${password.text}"
     val isValid = chosen.length >= MIN_PASSWORD_LENGTH && chosen == "${repeated.text}"
-    Button({ onChosen(chosen) }, enabled = isValid) {
-        Text(stringResource(R.string.save))
-    }
+    val save = { if (isValid) onChosen(chosen) }
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(stringResource(R.string.new_password)) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                Arrangement.spacedBy(12.dp),
+            ) {
+                PasswordField(password, R.string.password, onDone = save)
+                PasswordField(repeated, R.string.repeat_password, onDone = save)
+                Text(stringResource(R.string.password_warning))
+            }
+        },
+        dismissButton = {
+            TextButton(onCancel) { Text(stringResource(R.string.cancel)) }
+        },
+        confirmButton = {
+            TextButton(save, enabled = isValid) { Text(stringResource(R.string.save)) }
+        },
+    )
 }
 
 @Composable
 private fun LockDelay(application: LatchatApplication) {
     var chosen by remember { mutableIntStateOf(application.lockMinutes) }
-    val title = stringResource(R.string.lock_after)
-    Text(title, style = MaterialTheme.typography.titleMedium)
-    for (minutes in LOCK_MINUTES) {
-        val label = if (minutes == 0) {
-            stringResource(R.string.immediately)
-        } else {
-            stringResource(R.string.minutes, minutes)
-        }
-        Choice(label, chosen == minutes) {
-            application.lockMinutes = minutes
-            chosen = minutes
+    Section(R.string.lock_after) {
+        for (minutes in LOCK_MINUTES) {
+            val label = if (minutes == 0) {
+                stringResource(R.string.immediately)
+            } else {
+                stringResource(R.string.minutes, minutes)
+            }
+            Choice(label, chosen == minutes) {
+                application.lockMinutes = minutes
+                chosen = minutes
+            }
         }
     }
     OutlinedButton(application::close) { Text(stringResource(R.string.lock_now)) }
@@ -257,8 +288,10 @@ private fun Choice(label: Int, isChosen: Boolean, onClick: () -> Unit) =
 @Composable
 fun Choice(label: String, isChosen: Boolean, onClick: () -> Unit) {
     ListItem(
+        selected = isChosen,
+        onClick = onClick,
         leadingContent = { RadioButton(isChosen, null) },
-        modifier = Modifier.clickable(onClick = onClick),
+        colors = rowColors(),
     ) {
         Text(label)
     }
