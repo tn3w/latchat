@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import uniffi.latchat.CallState
 import uniffi.latchat.CallStatus
+import uniffi.latchat.NotificationDetail
 
 const val CONNECTION_NOTIFICATION = 1
 const val EXTRA_CONVERSATION = "conversation"
@@ -40,13 +41,21 @@ class Notifications(private val context: Context) {
         .setOngoing(true)
         .build()
 
-    fun showMessage(conversation: Long, sender: String, text: String) {
+    fun showMessage(
+        conversation: Long,
+        sender: String,
+        text: String,
+        detail: NotificationDetail,
+    ) {
+        val isNamed = detail != NotificationDetail.NOTHING
         val public = builder(MESSAGE_CHANNEL)
             .setContentTitle(context.getString(R.string.new_message))
             .build()
         val notification = builder(MESSAGE_CHANNEL)
-            .setContentTitle(sender)
-            .setContentText(text)
+            .setContentTitle(
+                if (isNamed) sender else context.getString(R.string.new_message),
+            )
+            .setContentText(text.takeIf { detail == NotificationDetail.NAME_AND_TEXT })
             .setContentIntent(open(conversation))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(public)

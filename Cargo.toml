@@ -9,6 +9,7 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+latchat-server = { path = "server" }
 latchat-wire = { path = "wire" }
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.9"

@@ -1,18 +1,20 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::stream::unfold;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::relay::Pace;
-use crate::tor::{Connection, Dialer};
+use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService};
 use crate::{
     CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener, Media,
-    MessageState, Result,
+    MessageState, Notice, Result, Settings,
 };
 
 const FAST: Pace = Pace {
@@ -37,17 +39,47 @@ impl Listener for Recorder {
     }
 }
 
-struct Local(SocketAddr);
+#[derive(Default)]
+struct Network(Mutex<HashMap<String, SocketAddr>>);
+
+impl Network {
+    fn with(address: &str, server: SocketAddr) -> Arc<Self> {
+        let network = Arc::new(Self::default());
+        network.add(address, server);
+        network
+    }
+
+    fn add(&self, address: &str, server: SocketAddr) {
+        self.0.lock().unwrap().insert(address.into(), server);
+    }
+}
 
 #[async_trait]
-impl Dialer for Local {
-    async fn dial(&self) -> Result<Box<dyn Connection>> {
-        Ok(Box::new(TcpStream::connect(self.0).await?))
+impl Dialer for Network {
+    async fn dial(&self, server: &str) -> Result<Box<dyn Connection>> {
+        let address = self.0.lock().unwrap().get(server).copied();
+        let stream = TcpStream::connect(address.ok_or(Error::PeerOffline)?).await?;
+        Ok(Box::new(stream))
+    }
+
+    async fn host(&self, seed: &[u8; 32]) -> Result<OnionService> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = tor::address_of(seed);
+        self.add(&address, listener.local_addr()?);
+        let streams = unfold(listener, |listener| async {
+            let (stream, _) = listener.accept().await.ok()?;
+            Some((Box::new(stream) as Box<dyn Connection>, listener))
+        });
+        Ok(OnionService {
+            address,
+            streams: Box::pin(streams),
+            _service: None,
+        })
     }
 }
 
 struct ThroughBridge {
-    server: SocketAddr,
+    network: Arc<Network>,
     bridge: Mutex<String>,
 }
 
@@ -58,11 +90,15 @@ impl Dialer for ThroughBridge {
         Ok(())
     }
 
-    async fn dial(&self) -> Result<Box<dyn Connection>> {
+    async fn dial(&self, server: &str) -> Result<Box<dyn Connection>> {
         if *self.bridge.lock().unwrap() != "working" {
             return Err(Error::Offline);
         }
-        Local(self.server).dial().await
+        self.network.dial(server).await
+    }
+
+    async fn host(&self, seed: &[u8; 32]) -> Result<OnionService> {
+        self.network.host(seed).await
     }
 }
 
@@ -84,6 +120,10 @@ impl Server {
             address,
             runtime: Some(runtime),
         }
+    }
+
+    fn network(&self) -> Arc<Network> {
+        Network::with(DEFAULT_SERVER, self.address)
     }
 
     fn stop(self) -> String {
@@ -117,14 +157,70 @@ impl Phone {
         Self { app, directory }
     }
 
-    fn connect(&self, server: SocketAddr) -> AbortHandle {
-        self.app.start_relay(Arc::new(Local(server)), FAST)
+    fn connect(&self, network: &Arc<Network>) -> AbortHandle {
+        self.app.start_relay(network.clone(), FAST)
     }
 
     fn online(name: &str, server: &Server) -> Self {
         let phone = Self::new(name);
-        phone.connect(server.address);
+        phone.connect(&server.network());
         phone
+    }
+
+    fn joining(name: &str, network: &Arc<Network>) -> Self {
+        let phone = Self::new(name);
+        phone.connect(network);
+        phone
+    }
+
+    async fn link(&self, network: &Arc<Network>) -> Self {
+        let device = Self::joining("", network);
+        let invite = self.app.create_device_invite().unwrap();
+        device.app.link_to(invite, "Tablet".into()).unwrap();
+        eventually("the device is linked", || {
+            self.app.devices().unwrap().len() == 1
+                && device.app.name().unwrap() == self.app.name().unwrap()
+        })
+        .await;
+        device
+    }
+
+    fn contact_devices(&self) -> usize {
+        let conversation = self
+            .app
+            .conversations()
+            .unwrap()
+            .first()
+            .map(|first| first.id);
+        let Some(conversation) = conversation else {
+            return 0;
+        };
+        self.app
+            .read(|connection| crate::database::devices(connection, Some(conversation)))
+            .unwrap()
+            .len()
+    }
+
+    fn servers(&self) -> Vec<String> {
+        let mailboxes = self.app.mailboxes().unwrap();
+        mailboxes
+            .into_iter()
+            .map(|mailbox| mailbox.address)
+            .collect()
+    }
+
+    fn use_only_hidden_service(&self) {
+        self.app.add_hidden_service().unwrap();
+        self.app.remove_mailbox(DEFAULT_SERVER.into()).unwrap();
+    }
+
+    fn states(&self, conversation: i64) -> Vec<MessageState> {
+        let messages = self.app.messages(conversation).unwrap();
+        messages
+            .into_iter()
+            .filter(|message| message.notice.is_none())
+            .map(|message| message.state)
+            .collect()
     }
 
     fn conversation(&self, name: &str) -> Option<i64> {
@@ -140,7 +236,11 @@ impl Phone {
 
     fn texts(&self, conversation: i64) -> Vec<String> {
         let messages = self.app.messages(conversation).unwrap();
-        messages.into_iter().map(|message| message.text).collect()
+        messages
+            .into_iter()
+            .filter(|message| message.notice.is_none())
+            .map(|message| message.text)
+            .collect()
     }
 
     fn is_delivered(&self, conversation: i64) -> bool {
@@ -148,7 +248,7 @@ impl Phone {
         messages.iter().all(|message| {
             matches!(
                 message.state,
-                MessageState::Delivered | MessageState::Received
+                MessageState::Delivered | MessageState::Read | MessageState::Received
             )
         })
     }
@@ -195,7 +295,7 @@ async fn a_blocked_bridge_is_replaced_by_the_next_one() {
     let bridges = ["blocked".to_owned(), "working".to_owned()];
     alice.app.core.store_bridges(&bridges).unwrap();
     let dialer = ThroughBridge {
-        server: server.address,
+        network: server.network(),
         bridge: Mutex::new("blocked".into()),
     };
     alice.app.start_relay(Arc::new(dialer), FAST);
@@ -249,7 +349,7 @@ async fn messages_survive_a_server_that_forgets_everything() {
     let server = Server::start("127.0.0.1:0").await;
     let alice = Phone::online("Alice", &server);
     let bob = Phone::new("Bob");
-    let bob_online = bob.connect(server.address);
+    let bob_online = bob.connect(&server.network());
     let (to_bob, to_alice) = introduce(&alice, &bob).await;
 
     bob_online.abort();
@@ -266,7 +366,7 @@ async fn messages_survive_a_server_that_forgets_everything() {
     let address = server.stop();
     sleep(Duration::from_millis(200)).await;
     let server = Server::start(&address).await;
-    bob.connect(server.address);
+    bob.connect(&server.network());
     eventually("the message arrives", || {
         bob.texts(to_alice) == ["Are you there?"] && alice.is_delivered(to_bob)
     })
@@ -344,4 +444,279 @@ fn the_database_is_encrypted() {
         Arc::new(Recorder::default()),
     );
     assert!(opened.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_talk_without_any_server() {
+    let network = Arc::new(Network::default());
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    alice.use_only_hidden_service();
+    bob.use_only_hidden_service();
+
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    alice.app.send_text(to_bob, "Just us".into()).unwrap();
+    bob.app.send_text(to_alice, "Nobody else".into()).unwrap();
+    eventually("both messages arrive", || {
+        alice.is_delivered(to_bob)
+            && bob.is_delivered(to_alice)
+            && alice.texts(to_bob).len() == 2
+            && bob.texts(to_alice).len() == 2
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contacts_follow_to_another_server() {
+    let old = Server::start("127.0.0.1:0").await;
+    let new = Server::start("127.0.0.1:0").await;
+    let custom = tor::address_of(&[1; 32]);
+    let network = old.network();
+    network.add(&custom, new.address);
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+
+    for phone in [&alice, &bob] {
+        phone.app.add_server(custom.to_uppercase()).unwrap();
+        phone.app.remove_mailbox(DEFAULT_SERVER.into()).unwrap();
+        assert_eq!(phone.servers(), std::slice::from_ref(&custom));
+    }
+    eventually("both moved", || {
+        [&alice, &bob].iter().all(|phone| {
+            let contacts = phone.app.read(crate::database::contacts);
+            contacts.unwrap()[0].writes_to == custom
+        })
+    })
+    .await;
+
+    old.stop();
+    alice.app.send_text(to_bob, "Moved".into()).unwrap();
+    eventually("the message arrives", || bob.texts(to_alice) == ["Moved"]).await;
+
+    let last = alice.app.remove_mailbox(custom);
+    assert!(matches!(last, Err(Error::LastMailbox)));
+    assert!(alice.app.add_server("example.com".into()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_devices_of_two_people_share_their_conversation() {
+    let server = Server::start("127.0.0.1:0").await;
+    let network = server.network();
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let alices_tablet = alice.link(&network).await;
+    let bobs_tablet = bob.link(&network).await;
+
+    eventually("every device knows every other", || {
+        let phones = [&alice, &alices_tablet, &bob, &bobs_tablet];
+        phones.iter().all(|phone| phone.contact_devices() == 2)
+    })
+    .await;
+    sleep(Duration::from_millis(500)).await;
+    let channels = alice.app.read(crate::database::contacts);
+    assert!(channels.unwrap().len() < 8);
+
+    let tablet_to_bob = alices_tablet.conversation("Bob").unwrap();
+    let tablet_to_alice = bobs_tablet.conversation("Alice").unwrap();
+    alices_tablet
+        .app
+        .send_text(tablet_to_bob, "From my tablet".into())
+        .unwrap();
+    eventually("all four devices show the message", || {
+        alice.texts(to_bob) == ["From my tablet"]
+            && alices_tablet.texts(tablet_to_bob) == ["From my tablet"]
+            && bob.texts(to_alice) == ["From my tablet"]
+            && bobs_tablet.texts(tablet_to_alice) == ["From my tablet"]
+    })
+    .await;
+    assert_ne!(alice.states(to_bob), [MessageState::Received]);
+    assert_eq!(bob.states(to_alice), [MessageState::Received]);
+
+    bobs_tablet.app.mark_read(tablet_to_alice).unwrap();
+    eventually("the other phone of bob has no unread message", || {
+        bob.app.conversations().unwrap()[0].unread == 0
+    })
+    .await;
+
+    let number = alice.app.safety_number(to_bob).unwrap();
+    for (phone, conversation) in [
+        (&alices_tablet, tablet_to_bob),
+        (&bob, to_alice),
+        (&bobs_tablet, tablet_to_alice),
+    ] {
+        assert_eq!(phone.app.safety_number(conversation).unwrap(), number);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_loses_everything() {
+    let server = Server::start("127.0.0.1:0").await;
+    let network = server.network();
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let (_, to_alice) = introduce(&alice, &bob).await;
+    let tablet = alice.link(&network).await;
+    eventually("bob knows the tablet", || {
+        bob.contact_devices() == 2 && tablet.conversation("Bob").is_some()
+    })
+    .await;
+
+    let device = alice.app.devices().unwrap()[0].id;
+    alice.app.remove_device(device).unwrap();
+    eventually("the tablet is empty and forgotten", || {
+        tablet.app.conversations().unwrap().is_empty() && bob.contact_devices() == 1
+    })
+    .await;
+    let notices: Vec<Notice> = bob
+        .app
+        .messages(to_alice)
+        .unwrap()
+        .into_iter()
+        .filter_map(|message| message.notice)
+        .collect();
+    assert_eq!(notices, [Notice::DeviceAdded, Notice::DeviceRemoved]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_include_every_device_of_a_member() {
+    let server = Server::start("127.0.0.1:0").await;
+    let network = server.network();
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let carol = Phone::joining("Carol", &network);
+    let (to_bob, _) = introduce(&alice, &bob).await;
+    let (to_carol, _) = introduce(&alice, &carol).await;
+    let group = alice
+        .app
+        .create_group("Trip".into(), vec![to_bob, to_carol])
+        .unwrap();
+    eventually("the group is known", || {
+        bob.conversation("Trip").is_some() && carol.conversation("Trip").is_some()
+    })
+    .await;
+
+    let tablet = bob.link(&network).await;
+    let carols_group = carol.conversation("Trip").unwrap();
+    eventually("the tablet joins the group", || {
+        let is_complete = |phone: &Phone| {
+            phone.conversation("Trip").is_some_and(|id| {
+                let members = phone
+                    .app
+                    .read(|connection| crate::groups::connected_members(connection, id));
+                members.unwrap().len() == 3
+            })
+        };
+        is_complete(&tablet) && is_complete(&carol)
+    })
+    .await;
+    assert_eq!(carol.app.group_members(carols_group).unwrap().len(), 2);
+
+    let tablets_group = tablet.conversation("Trip").unwrap();
+    tablet.app.send_text(tablets_group, "Hi".into()).unwrap();
+    let bobs_group = bob.conversation("Trip").unwrap();
+    eventually("everybody gets the message once", || {
+        alice.texts(group) == ["Hi"]
+            && carol.texts(carols_group) == ["Hi"]
+            && bob.texts(bobs_group) == ["Hi"]
+    })
+    .await;
+    assert_ne!(bob.states(bobs_group), [MessageState::Received]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_disappear_on_both_sides() {
+    let server = Server::start("127.0.0.1:0").await;
+    let alice = Phone::online("Alice", &server);
+    let bob = Phone::online("Bob", &server);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+
+    alice.app.set_timer(to_bob, 1).unwrap();
+    alice.app.send_text(to_bob, "Burn this".into()).unwrap();
+    eventually("the message arrives", || !bob.texts(to_alice).is_empty()).await;
+    assert_eq!(bob.app.conversations().unwrap()[0].timer, 1);
+
+    sleep(Duration::from_millis(1200)).await;
+    assert!(alice.texts(to_bob).is_empty());
+    assert_eq!(bob.texts(to_alice), ["Burn this"]);
+
+    bob.app.mark_read(to_alice).unwrap();
+    sleep(Duration::from_millis(1200)).await;
+    assert!(bob.texts(to_alice).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_follow_the_settings() {
+    let server = Server::start("127.0.0.1:0").await;
+    let alice = Phone::online("Alice", &server);
+    let bob = Phone::online("Bob", &server);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+
+    alice.app.send_text(to_bob, "One".into()).unwrap();
+    eventually("the message arrives", || bob.texts(to_alice).len() == 1).await;
+    bob.app.mark_read(to_alice).unwrap();
+    eventually("alice sees that it is read", || {
+        alice.states(to_bob) == [MessageState::Read]
+    })
+    .await;
+
+    let settings = Settings {
+        sends_read_receipts: false,
+        confirms_delivery: false,
+        ..Settings::default()
+    };
+    bob.app.change_settings(settings).unwrap();
+    alice.app.send_text(to_bob, "Two".into()).unwrap();
+    eventually("the message arrives", || bob.texts(to_alice).len() == 2).await;
+    bob.app.mark_read(to_alice).unwrap();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        alice.states(to_bob),
+        [MessageState::Read, MessageState::Sent]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lockdown_ignores_groups_of_unverified_contacts() {
+    let server = Server::start("127.0.0.1:0").await;
+    let alice = Phone::online("Alice", &server);
+    let bob = Phone::online("Bob", &server);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let settings = Settings {
+        lockdown: true,
+        ..Settings::default()
+    };
+    bob.app.change_settings(settings).unwrap();
+    assert!(!bob.app.settings().unwrap().sends_read_receipts);
+
+    alice.app.create_group("Spam".into(), vec![to_bob]).unwrap();
+    alice.app.send_text(to_bob, "Hello".into()).unwrap();
+    eventually("the text arrives", || !bob.texts(to_alice).is_empty()).await;
+    assert_eq!(bob.conversation("Spam"), None);
+
+    let stranger = bob.app.public_key().unwrap();
+    assert!(!bob.app.verify_key(to_alice, stranger).unwrap());
+    let key = alice.app.public_key().unwrap();
+    assert!(bob.app.verify_key(to_alice, key).unwrap());
+    alice
+        .app
+        .create_group("Friends".into(), vec![to_bob])
+        .unwrap();
+    eventually("the group is accepted", || {
+        bob.conversation("Friends").is_some()
+    })
+    .await;
+}
+
+#[test]
+fn only_empty_apps_become_devices() {
+    let alice = Phone::new("Alice");
+    let mallory = Phone::new("Mallory");
+    let device_invite = mallory.app.create_device_invite().unwrap();
+    assert!(alice.app.accept_invite(device_invite.clone()).is_err());
+
+    alice.app.create_invite().unwrap();
+    let linked = alice.app.link_to(device_invite, "Phone".into());
+    assert!(matches!(linked, Err(Error::NotEmpty)));
 }

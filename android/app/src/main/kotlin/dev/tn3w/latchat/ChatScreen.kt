@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -53,12 +54,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import uniffi.latchat.Conversation
 import uniffi.latchat.ConversationState
 import uniffi.latchat.MessageState
+import uniffi.latchat.Notice
 import uniffi.latchat.StoredMessage
 
 @Composable
@@ -102,7 +105,10 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
             reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items(messages.asReversed(), { it.id }) { Bubble(it, open.isGroup) }
+            items(messages.asReversed(), { it.id }) { message ->
+                val notice = message.notice
+                if (notice == null) Bubble(message, open.isGroup) else NoticeLine(notice)
+            }
         }
     }
 }
@@ -226,6 +232,24 @@ private fun RowScope.Recording(id: Long, recorder: VoiceRecorder, onEnd: () -> U
 }
 
 @Composable
+private fun NoticeLine(notice: Notice) {
+    val text = when (notice) {
+        is Notice.DeviceAdded -> stringResource(R.string.device_added)
+        is Notice.DeviceRemoved -> stringResource(R.string.device_removed)
+        is Notice.TimerChanged -> {
+            val timer = stringResource(timerLabel(notice.seconds))
+            stringResource(R.string.timer_changed, timer)
+        }
+    }
+    Text(
+        text,
+        Modifier.fillMaxWidth().padding(8.dp),
+        textAlign = TextAlign.Center,
+        style = MaterialTheme.typography.labelMedium,
+    )
+}
+
+@Composable
 private fun Bubble(message: StoredMessage, isGroup: Boolean) {
     val isOwn = message.state != MessageState.RECEIVED
     val colors = MaterialTheme.colorScheme
@@ -263,6 +287,7 @@ private fun describe(message: StoredMessage): String {
         MessageState.SENDING -> R.string.state_sending
         MessageState.SENT -> R.string.state_sent
         MessageState.DELIVERED -> R.string.state_delivered
+        MessageState.READ -> R.string.state_read
         MessageState.RECEIVED -> return time
     }
     return "$time · ${stringResource(state)}"
@@ -281,7 +306,9 @@ private fun Attachment(message: StoredMessage) {
             }
         }
     }
-    when (message.mime?.substringBefore('/')) {
+    val settings by application.settings.collectAsState()
+    val kind = message.mime?.substringBefore('/')
+    when (kind.takeIf { settings?.lockdown == false }) {
         "image" -> Picture(message)
         "audio" -> AudioPlayer(message)
         "video" -> VideoPlayer(message)

@@ -1,6 +1,7 @@
 mod call;
 mod content;
 mod database;
+mod devices;
 mod groups;
 mod inbox;
 mod moat;
@@ -16,18 +17,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use argon2::Argon2;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
+use latchat_server::Mailboxes;
 use libsignal_core::curve::CurveError;
 use libsignal_protocol::SignalProtocolError;
-use rusqlite::params;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::sleep;
 use tracing::debug;
 
 use call::{Host, Microphone, Outgoing, RING_TIMEOUT, media_queue};
-use content::{CallOffer, Content, File, Identifier, MAX_FILE_SIZE, MAX_TEXT_SIZE};
-use database::{Database, NewMessage, own_name, setting, store_message, store_setting};
+use content::{
+    CallOffer, Content, File, Identifier, MAX_FILE_SIZE, MAX_TEXT_SIZE,
+    SharedConversation,
+};
+use database::{
+    ContactState, Database, NewContact, NewMessage, own_name, setting,
+    shared_conversation, store_message, store_setting,
+};
 use inbox::Event;
 use moat::{Bridges, Captcha, Moat};
 use relay::Pace;
@@ -39,6 +49,8 @@ uniffi::setup_scaffolding!();
 const INVITE_PREFIX: &str = "latchat:";
 const MAX_CALL_OFFER_AGE: i64 = 2 * 60 * 1000;
 const MAX_BRIDGES: usize = 6;
+const MAX_HOSTED_BLOBS: usize = 4_000;
+const KEY_PREFIX: &str = "latchat-key:";
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 use LatchatError as Error;
@@ -82,6 +94,14 @@ pub enum LatchatError {
     Network(#[from] std::io::Error),
     #[error("not connected to the network")]
     Offline,
+    #[error("this contact is offline")]
+    PeerOffline,
+    #[error("this is not the address of an onion service")]
+    InvalidServer,
+    #[error("one server or hidden service is needed to receive messages")]
+    LastMailbox,
+    #[error("only an app without chats can become another device")]
+    NotEmpty,
     #[error("the call could not be set up")]
     Call,
 }
@@ -128,6 +148,7 @@ pub struct Conversation {
     pub is_group: bool,
     pub state: ConversationState,
     pub is_verified: bool,
+    pub timer: u32,
     pub last_text: Option<String>,
     pub last_at: i64,
     pub unread: u32,
@@ -137,6 +158,7 @@ pub struct Conversation {
 pub struct GroupMember {
     pub name: String,
     pub contact: Option<i64>,
+    pub conversation: Option<i64>,
     pub is_connected: bool,
 }
 
@@ -145,7 +167,83 @@ pub enum MessageState {
     Sending,
     Sent,
     Delivered,
+    Read,
     Received,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, uniffi::Enum)]
+pub enum Notice {
+    DeviceAdded,
+    DeviceRemoved,
+    TimerChanged { seconds: u32 },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, uniffi::Enum)]
+pub enum NotificationDetail {
+    NameAndText,
+    Name,
+    Nothing,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, uniffi::Record)]
+#[serde(default)]
+pub struct Settings {
+    pub sends_read_receipts: bool,
+    pub confirms_delivery: bool,
+    pub default_timer: u32,
+    pub lockdown: bool,
+    pub notifications: NotificationDetail,
+    pub allows_screenshots: bool,
+    pub allows_keyboard_learning: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sends_read_receipts: true,
+            confirms_delivery: true,
+            default_timer: 0,
+            lockdown: false,
+            notifications: NotificationDetail::Name,
+            allows_screenshots: false,
+            allows_keyboard_learning: false,
+        }
+    }
+}
+
+impl Settings {
+    fn in_effect(self) -> Self {
+        if !self.lockdown {
+            return self;
+        }
+        Self {
+            sends_read_receipts: false,
+            confirms_delivery: false,
+            notifications: NotificationDetail::Nothing,
+            allows_screenshots: false,
+            allows_keyboard_learning: false,
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct Mailbox {
+    pub address: String,
+    pub is_own: bool,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct Device {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Invite {
+    secret: [u8; 32],
+    server: Option<String>,
+    is_device: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -154,7 +252,9 @@ pub struct StoredMessage {
     pub sender: Option<String>,
     pub text: String,
     pub mime: Option<String>,
+    pub notice: Option<Notice>,
     pub sent_at: i64,
+    pub expires_at: Option<i64>,
     pub state: MessageState,
 }
 
@@ -170,7 +270,7 @@ pub enum CallState {
 
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct CallStatus {
-    pub contact: i64,
+    pub conversation: i64,
     pub name: String,
     pub video: bool,
     pub state: CallState,
@@ -209,6 +309,7 @@ struct ActiveCall {
 struct Core {
     database: Database,
     listener: Arc<dyn Listener>,
+    mailboxes: Arc<Mailboxes>,
     call: Mutex<Option<ActiveCall>>,
 }
 
@@ -244,6 +345,7 @@ impl Latchat {
             core: Arc::new(Core {
                 database,
                 listener,
+                mailboxes: Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS)),
                 call: Mutex::default(),
             }),
             directory,
@@ -319,32 +421,123 @@ impl Latchat {
         self.is_foreground.send_replace(is_foreground);
     }
 
+    pub fn settings(&self) -> Result<Settings> {
+        self.read(|connection| Ok(database::settings(connection)?.in_effect()))
+    }
+
+    pub fn stored_settings(&self) -> Result<Settings> {
+        self.read(database::settings)
+    }
+
+    pub fn change_settings(&self, settings: Settings) -> Result<()> {
+        self.change(|connection| database::store_settings(connection, &settings))
+    }
+
+    pub fn mailboxes(&self) -> Result<Vec<Mailbox>> {
+        self.read(database::mailboxes)
+    }
+
+    pub fn add_server(&self, address: String) -> Result<()> {
+        let address = tor::parse_address(&address)?;
+        self.change(|connection| database::add_mailbox(connection, &address, None))
+    }
+
+    pub fn add_hidden_service(&self) -> Result<String> {
+        let seed = rand::random();
+        let address = tor::address_of(&seed);
+        self.change(|connection| {
+            database::add_mailbox(connection, &address, Some(seed))?;
+            Ok(address.clone())
+        })
+    }
+
+    pub fn remove_mailbox(&self, address: String) -> Result<()> {
+        self.change(|connection| {
+            database::retire_mailbox(connection, &address)?;
+            for contact in database::contacts(connection)? {
+                let is_affected = contact.reads_at == address;
+                if is_affected && contact.state == ContactState::Connected {
+                    let server = database::pick_mailbox(connection)?;
+                    database::read_at(connection, contact.id, &server)?;
+                    outbox::send(connection, contact.id, Content::Moved { server })?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn create_invite(&self) -> Result<String> {
         self.change(|connection| {
-            let (_, secret) = groups::create_invite(connection, "", None)?;
-            Ok(format!(
-                "{INVITE_PREFIX}{}",
-                BASE64_URL_SAFE_NO_PAD.encode(secret.0)
-            ))
+            let conversation = SharedConversation {
+                identifier: rand::random(),
+                name: String::new(),
+                is_hidden: false,
+                timer: 0,
+            };
+            let id = database::create_conversation(connection, &conversation)?;
+            create_invite(connection, Some(id))
         })
     }
 
     pub fn accept_invite(&self, invite: String) -> Result<i64> {
-        let encoded = invite.trim().strip_prefix(INVITE_PREFIX);
-        let bytes = BASE64_URL_SAFE_NO_PAD.decode(encoded.ok_or(Error::InvalidInvite)?);
-        let secret: [u8; 32] = bytes
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(Error::InvalidInvite)?;
+        let invite = parse_invite(&invite)?;
+        if invite.is_device {
+            return Err(Error::InvalidInvite);
+        }
         self.change(|connection| {
-            let is_known = database::contacts(connection)?
-                .iter()
-                .any(|contact| contact.secret.0 == secret);
-            if is_known {
-                return Err(Error::InvalidInvite);
-            }
-            database::create_contact(connection, "", Side::Joiner, Secret(secret), None)
+            let conversation = SharedConversation {
+                identifier: rand::random(),
+                name: String::new(),
+                is_hidden: false,
+                timer: 0,
+            };
+            let id = database::create_conversation(connection, &conversation)?;
+            join(connection, Some(id), &invite)?;
+            Ok(id)
         })
+    }
+
+    pub fn create_device_invite(&self) -> Result<String> {
+        self.change(|connection| {
+            for unused in database::invited_devices(connection)? {
+                devices::remove(connection, unused.id)?;
+            }
+            create_invite(connection, None)
+        })
+    }
+
+    pub fn link_to(&self, invite: String, device: String) -> Result<()> {
+        let invite = parse_invite(&invite)?;
+        if !invite.is_device {
+            return Err(Error::InvalidInvite);
+        }
+        self.change(|connection| {
+            if !database::contacts(connection)?.is_empty() {
+                return Err(Error::NotEmpty);
+            }
+            store_setting(connection, "device", device.as_bytes())?;
+            join(connection, None, &invite)
+        })
+    }
+
+    pub fn set_device_name(&self, name: String) -> Result<()> {
+        self.change(|connection| store_setting(connection, "device", name.as_bytes()))
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        self.read(|connection| {
+            let devices = database::devices(connection, None)?.into_iter();
+            Ok(devices
+                .map(|device| Device {
+                    id: device.id,
+                    name: device.name,
+                })
+                .collect())
+        })
+    }
+
+    pub fn remove_device(&self, id: i64) -> Result<()> {
+        self.change(|connection| devices::remove(connection, id))
     }
 
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
@@ -360,13 +553,38 @@ impl Latchat {
     }
 
     pub fn mark_read(&self, conversation: i64) -> Result<()> {
-        self.change(|connection| {
-            connection.execute(
-                "UPDATE messages SET is_read = 1 WHERE conversation = ?",
-                [conversation],
-            )?;
-            Ok(())
-        })
+        let has_changed = self.read(|connection| {
+            let messages = database::mark_read(connection, conversation)?;
+            if messages.is_empty() {
+                return Ok(false);
+            }
+            let shared = shared_conversation(connection, conversation)?;
+            let mut content = Content::Read {
+                conversation: Some(shared.identifier),
+                messages: messages.clone(),
+            };
+            outbox::send_to_devices(connection, None, rand::random(), &content)?;
+
+            let is_group = groups::get(connection, conversation)?.is_some();
+            let settings = database::settings(connection)?.in_effect();
+            if !is_group && settings.sends_read_receipts {
+                content = Content::Read {
+                    conversation: None,
+                    messages,
+                };
+                let devices = Some(conversation);
+                outbox::send_to_devices(connection, devices, rand::random(), &content)?;
+            }
+            Ok(true)
+        })?;
+        if has_changed {
+            self.core.listener.data_changed();
+        }
+        Ok(())
+    }
+
+    pub fn set_timer(&self, conversation: i64, seconds: u32) -> Result<()> {
+        self.change(|connection| change_timer(connection, conversation, seconds))
     }
 
     pub fn file(&self, message: i64) -> Result<Vec<u8>> {
@@ -380,10 +598,7 @@ impl Latchat {
         if text.len() > MAX_TEXT_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, &text, None, |group| Content::Text {
-            group,
-            text: text.clone(),
-        })
+        self.send(conversation, text, None)
     }
 
     pub fn send_file(
@@ -396,13 +611,7 @@ impl Latchat {
         if bytes.len() > MAX_FILE_SIZE {
             return Err(Error::TooLarge);
         }
-        let file = File { name, mime, bytes };
-        self.send(conversation, &file.name, Some(&file), |group| {
-            Content::File {
-                group,
-                file: file.clone(),
-            }
-        })
+        self.send(conversation, name, Some(File { mime, bytes }))
     }
 
     pub fn delete_conversation(&self, conversation: i64) -> Result<()> {
@@ -432,41 +641,60 @@ impl Latchat {
             .transact(|connection| database::group_members(connection, group))
     }
 
-    pub fn safety_number(&self, contact: i64) -> Result<String> {
-        self.core.database.transact(|connection| {
-            let contact = database::contact(connection, contact)?;
-            let identity = contact.identity.ok_or(Error::NotConnected)?;
-            signal::safety_number(connection, &identity)
+    pub fn safety_number(&self, conversation: i64) -> Result<String> {
+        self.read(|connection| {
+            let mut own = identities(connection, None)?;
+            own.push(own_identity(connection)?);
+            own.sort();
+            signal::safety_number(&own, &identities(connection, Some(conversation))?)
         })
     }
 
-    pub fn set_verified(&self, contact: i64, is_verified: bool) -> Result<()> {
+    pub fn set_verified(&self, conversation: i64, is_verified: bool) -> Result<()> {
         self.change(|connection| {
-            connection.execute(
-                "UPDATE contacts SET is_verified = ? WHERE id = ?",
-                params![is_verified, contact],
-            )?;
-            Ok(())
+            database::set_verified(connection, conversation, is_verified)
         })
     }
 
-    pub async fn start_call(&self, contact: i64, video: bool) -> Result<()> {
+    pub fn public_key(&self) -> Result<String> {
+        let identity = self.read(own_identity)?;
+        Ok(format!(
+            "{KEY_PREFIX}{}",
+            BASE64_URL_SAFE_NO_PAD.encode(identity)
+        ))
+    }
+
+    pub fn verify_key(&self, conversation: i64, public_key: String) -> Result<bool> {
+        let encoded = public_key.trim().trim_start_matches(KEY_PREFIX);
+        let Ok(identity) = BASE64_URL_SAFE_NO_PAD.decode(encoded) else {
+            return Ok(false);
+        };
+        self.change(|connection| {
+            let devices = Some(conversation);
+            if !database::has_device(connection, devices, &identity)? {
+                return Ok(false);
+            }
+            database::set_verified(connection, conversation, true)?;
+            Ok(true)
+        })
+    }
+
+    pub async fn start_call(&self, conversation: i64, video: bool) -> Result<()> {
         let tor = self.tor().await?;
         let id = rand::random();
         let outgoing =
             self.core
-                .begin_call(id, contact, video, CallState::Preparing, None)?;
+                .begin_call(id, conversation, video, CallState::Preparing, None)?;
 
         let core = self.core.clone();
         let outgoing = outgoing.ok_or(Error::Call)?;
         self.core.run_call(id, async move {
-            let mut host = Host::open(&tor).await?;
-            let offer = Content::Call(host.offer(id, video));
-            core.database
-                .transact(|connection| outbox::send(connection, contact, offer))?;
+            let mut host = Host::open(&*tor).await?;
+            core.tell(conversation, &Content::Call(host.offer(id, video)))?;
             core.set_call_state(CallState::Ringing);
 
             let stream = host.wait_for_answer().await?;
+            core.tell(conversation, &Content::CallAnswered { call: id })?;
             core.set_call_state(CallState::Connected);
             call::talk(stream, video, outgoing, core.listener.clone()).await
         });
@@ -485,7 +713,7 @@ impl Latchat {
         let core = self.core.clone();
         self.core.run_call(offer.call, async move {
             core.set_call_state(CallState::Connecting);
-            let stream = call::answer(&tor, &offer).await?;
+            let stream = call::answer(&*tor, &offer).await?;
             core.set_call_state(CallState::Connected);
             call::talk(stream, offer.video, outgoing, core.listener.clone()).await
         });
@@ -571,39 +799,34 @@ impl Latchat {
         Ok(result)
     }
 
-    fn send(
-        &self,
-        conversation: i64,
-        text: &str,
-        file: Option<&File>,
-        content: impl Fn(Option<Identifier>) -> Content,
-    ) -> Result<()> {
+    fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.core.database.transact(|transaction| work(transaction))
+    }
+
+    fn send(&self, conversation: i64, text: String, file: Option<File>) -> Result<()> {
         self.change(|connection| {
+            let shared = shared_conversation(connection, conversation)?;
             let identifier = rand::random();
             let message = NewMessage {
                 conversation,
                 identifier,
                 sender: None,
-                text,
-                mime: file.map(|file| file.mime.as_str()),
-                file: file.map(|file| file.bytes.as_slice()),
+                text: &text,
+                mime: file.as_ref().map(|file| file.mime.as_str()),
+                file: file.as_ref().map(|file| file.bytes.as_slice()),
                 sent_at: now(),
+                timer: shared.timer,
+                hides_delivery: false,
             };
             store_message(connection, &message)?;
 
-            let Some(group) = groups::get(connection, conversation)? else {
-                return outbox::send_as(
-                    connection,
-                    conversation,
-                    identifier,
-                    content(None),
-                );
+            let content = |conversation| Content::Text {
+                conversation,
+                text: text.clone(),
+                file: file.clone(),
+                timer: shared.timer,
             };
-            for member in groups::connected_members(connection, group.id)? {
-                let content = content(Some(group.identifier));
-                outbox::send_as(connection, member, identifier, content)?;
-            }
-            Ok(())
+            share(connection, conversation, identifier, content)
         })
     }
 }
@@ -661,17 +884,23 @@ impl Core {
                 self.listener.message_received(conversation, sender, text);
             }
             Some(Event::Call {
-                contact,
+                conversation,
                 sent_at,
                 offer,
             }) => {
-                self.receive_call(contact, sent_at, offer)?;
+                self.receive_call(conversation, sent_at, offer)?;
             }
-            Some(Event::CallEnded { contact, call }) => {
+            Some(Event::CallAnswered { call }) => self.dismiss_call(call),
+            Some(Event::Unlinked) => {
+                self.database
+                    .transact(|connection| database::erase(connection))?;
+                self.listener.data_changed();
+            }
+            Some(Event::CallEnded { conversation, call }) => {
                 let is_current = self
                     .call()
                     .as_ref()
-                    .is_some_and(|active| active.status.contact == contact);
+                    .is_some_and(|active| active.status.conversation == conversation);
                 if is_current {
                     self.finish_call(call, false);
                 }
@@ -682,7 +911,7 @@ impl Core {
 
     fn receive_call(
         self: &Arc<Self>,
-        contact: i64,
+        conversation: i64,
         sent_at: i64,
         offer: CallOffer,
     ) -> Result<()> {
@@ -693,23 +922,27 @@ impl Core {
         let call = offer.call;
         let video = offer.video;
         let began =
-            self.begin_call(call, contact, video, CallState::Incoming, Some(offer));
+            self.begin_call(call, conversation, video, CallState::Incoming, Some(offer));
         if began.is_err() {
-            return self.send_end(contact, call);
+            return self.tell(conversation, &Content::EndCall { call });
         }
 
         let core = self.clone();
         tokio::spawn(async move {
             sleep(RING_TIMEOUT).await;
-            let is_unanswered = core
-                .call()
-                .as_ref()
-                .is_some_and(|active| active.offer.is_some());
-            if is_unanswered {
-                core.finish_call(call, false);
-            }
+            core.dismiss_call(call);
         });
         Ok(())
+    }
+
+    fn dismiss_call(&self, id: Identifier) {
+        let is_unanswered = self
+            .call()
+            .as_ref()
+            .is_some_and(|active| active.offer.is_some());
+        if is_unanswered {
+            self.finish_call(id, false);
+        }
     }
 
     fn call(&self) -> MutexGuard<'_, Option<ActiveCall>> {
@@ -721,20 +954,20 @@ impl Core {
     fn begin_call(
         &self,
         id: Identifier,
-        contact: i64,
+        conversation: i64,
         video: bool,
         state: CallState,
         offer: Option<CallOffer>,
     ) -> Result<Option<Outgoing>> {
-        let known = self
-            .database
-            .transact(|connection| database::contact(connection, contact))?;
-        if known.state != ConversationState::Connected {
-            return Err(Error::NotConnected);
-        }
+        let name = self.database.transact(|connection| {
+            if database::devices(connection, Some(conversation))?.is_empty() {
+                return Err(Error::NotConnected);
+            }
+            Ok(shared_conversation(connection, conversation)?.name)
+        })?;
         let status = CallStatus {
-            contact,
-            name: known.name,
+            conversation,
+            name,
             video,
             state,
         };
@@ -791,7 +1024,7 @@ impl Core {
             return;
         };
         if tells_contact {
-            let _ = self.send_end(call.status.contact, id);
+            let _ = self.tell(call.status.conversation, &Content::EndCall { call: id });
         }
         let status = CallStatus {
             state: CallState::Ended,
@@ -803,11 +1036,133 @@ impl Core {
         }
     }
 
-    fn send_end(&self, contact: i64, call: Identifier) -> Result<()> {
+    fn tell(&self, conversation: i64, content: &Content) -> Result<()> {
+        let devices = Some(conversation);
         self.database.transact(|connection| {
-            outbox::send(connection, contact, Content::EndCall { call })
+            outbox::send_to_devices(connection, devices, rand::random(), content)
         })
     }
+}
+
+fn create_invite(connection: &Connection, conversation: Option<i64>) -> Result<String> {
+    let secret = Secret::random();
+    let server = database::pick_mailbox(connection)?;
+    groups::invite(
+        connection,
+        &NewContact {
+            conversation,
+            name: "",
+            side: Side::Inviter,
+            secret,
+            server: &server,
+            identity: None,
+            is_synced: false,
+        },
+    )?;
+    let invite = Invite {
+        secret: secret.0,
+        server: Some(server).filter(|server| server != tor::DEFAULT_SERVER),
+        is_device: conversation.is_none(),
+    };
+    let encoded = BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&invite)?);
+    Ok(format!("{INVITE_PREFIX}{encoded}"))
+}
+
+fn parse_invite(invite: &str) -> Result<Invite> {
+    let encoded = invite.trim().strip_prefix(INVITE_PREFIX);
+    let bytes = BASE64_URL_SAFE_NO_PAD
+        .decode(encoded.ok_or(Error::InvalidInvite)?)
+        .map_err(|_| Error::InvalidInvite)?;
+    let mut invite: Invite =
+        postcard::from_bytes(&bytes).map_err(|_| Error::InvalidInvite)?;
+    if let Some(server) = &invite.server {
+        invite.server = Some(tor::parse_address(server)?);
+    }
+    Ok(invite)
+}
+
+fn join(
+    connection: &Connection,
+    conversation: Option<i64>,
+    invite: &Invite,
+) -> Result<()> {
+    let contacts = database::contacts(connection)?;
+    if contacts.iter().any(|known| known.secret.0 == invite.secret) {
+        return Err(Error::InvalidInvite);
+    }
+    let contact = NewContact {
+        conversation,
+        name: "",
+        side: Side::Joiner,
+        secret: Secret(invite.secret),
+        server: invite.server.as_deref().unwrap_or(tor::DEFAULT_SERVER),
+        identity: None,
+        is_synced: false,
+    };
+    database::create_contact(connection, &contact)?;
+    Ok(())
+}
+
+fn share(
+    connection: &Connection,
+    conversation: i64,
+    identifier: Identifier,
+    content: impl Fn(Option<Identifier>) -> Content,
+) -> Result<()> {
+    let shared = shared_conversation(connection, conversation)?;
+    let everywhere = Some(shared.identifier);
+    outbox::send_to_devices(connection, None, identifier, &content(everywhere))?;
+
+    if groups::get(connection, conversation)?.is_none() {
+        if database::devices(connection, Some(conversation))?.is_empty() {
+            return Err(Error::NotConnected);
+        }
+        let devices = Some(conversation);
+        return outbox::send_to_devices(connection, devices, identifier, &content(None));
+    }
+    for member in groups::connected_members(connection, conversation)? {
+        if !member.is_own_device() {
+            outbox::send_as(connection, member.id, identifier, content(everywhere))?;
+        }
+    }
+    Ok(())
+}
+
+fn change_timer(connection: &Connection, conversation: i64, seconds: u32) -> Result<()> {
+    inbox::store_timer(connection, conversation, seconds)?;
+    share(connection, conversation, rand::random(), |conversation| {
+        Content::Timer {
+            conversation,
+            seconds,
+        }
+    })
+}
+
+fn own_identity(connection: &Connection) -> Result<Vec<u8>> {
+    let identity = signal::own_identity(connection)?;
+    Ok(identity.identity_key().serialize().into())
+}
+
+fn identities(
+    connection: &Connection,
+    conversation: Option<i64>,
+) -> Result<Vec<Vec<u8>>> {
+    let devices = database::devices(connection, conversation)?;
+    let mut identities: Vec<Vec<u8>> = devices
+        .into_iter()
+        .filter_map(|device| device.identity)
+        .collect();
+    identities.sort();
+    Ok(identities)
+}
+
+#[uniffi::export]
+pub fn derive_key(password: String, salt: Vec<u8>) -> Result<Vec<u8>> {
+    let mut key = vec![0; 32];
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), &salt, &mut key)
+        .map_err(|_| Error::Storage)?;
+    Ok(key)
 }
 
 fn now() -> i64 {

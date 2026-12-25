@@ -3,14 +3,17 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::content::Identifier;
+use crate::content::{Identifier, SharedConversation};
 use crate::secret::{Secret, Side};
 use crate::{
-    Conversation, ConversationState, Error, GroupMember, MessageState, Result,
-    StoredMessage, now, signal,
+    Conversation, ConversationState, Error, GroupMember, Mailbox, MessageState, Notice,
+    Result, Settings, StoredMessage, now, signal, tor,
 };
 
-const INVITE_LIFETIME: i64 = 7 * 24 * 60 * 60 * 1000;
+const DAY: i64 = 24 * 60 * 60 * 1000;
+const INVITE_LIFETIME: i64 = 7 * DAY;
+const DEVICE_INVITE_LIFETIME: i64 = 10 * 60 * 1000;
+const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
 
 pub struct Database(Mutex<Connection>);
 
@@ -31,8 +34,11 @@ impl Database {
                 transaction.execute_batch(include_str!("schema.sql"))?;
                 transaction.pragma_update(None, "user_version", 1)?;
                 signal::create_identity(transaction)?;
+                add_mailbox(transaction, tor::DEFAULT_SERVER, None)?;
             }
-            forget_expired(transaction)
+            forget_messages(transaction)?;
+            forget_expired(transaction)?;
+            Ok(())
         })?;
         Ok(database)
     }
@@ -46,15 +52,49 @@ impl Database {
     }
 }
 
-fn forget_expired(connection: &Connection) -> Result<()> {
-    let oldest = now() - INVITE_LIFETIME;
-    connection.execute(
-        "DELETE FROM conversations WHERE created_at < ? AND id IN
-         (SELECT id FROM contacts WHERE state != 'connected' AND NOT is_introduced)",
+pub fn forget_messages(connection: &Connection) -> Result<bool> {
+    let forgotten =
+        connection.execute("DELETE FROM messages WHERE expires_at <= ?", [now()])?;
+    Ok(forgotten > 0)
+}
+
+pub fn forget_expired(connection: &Connection) -> Result<bool> {
+    let now = now();
+    let oldest = now - INVITE_LIFETIME;
+    let mut forgotten = connection.execute(
+        "DELETE FROM contacts WHERE
+         (state IN ('invited', 'joining') AND identity IS NULL AND created_at < ?1)
+         OR (state = 'invited' AND conversation IS NULL AND NOT is_synced
+             AND created_at < ?2)
+         OR (state != 'connected' AND created_at < ?3)
+         OR (state = 'leaving' AND NOT EXISTS
+             (SELECT 1 FROM outbox WHERE contact = contacts.id))",
+        [
+            oldest,
+            now - DEVICE_INVITE_LIFETIME,
+            now - UNDELIVERED_LIFETIME,
+        ],
+    )?;
+    forgotten += connection.execute(
+        "DELETE FROM conversations WHERE created_at < ?
+         AND id NOT IN (SELECT conversation FROM contacts WHERE conversation NOT NULL)
+         AND id NOT IN (SELECT id FROM groups)
+         AND id NOT IN (SELECT conversation FROM messages)",
         [oldest],
     )?;
     connection.execute("DELETE FROM fragments WHERE received_at < ?", [oldest])?;
-    Ok(())
+    connection.execute(
+        "DELETE FROM outbox WHERE created_at < ?",
+        [now - UNDELIVERED_LIFETIME],
+    )?;
+    connection.execute(
+        "DELETE FROM mailboxes WHERE NOT is_active
+         AND address NOT IN (SELECT reads_at FROM contacts)
+         AND address NOT IN
+             (SELECT moved_from FROM contacts WHERE moved_from IS NOT NULL)",
+        [],
+    )?;
+    Ok(forgotten > 0)
 }
 
 pub fn setting(connection: &Connection, name: &str) -> Result<Option<Vec<u8>>> {
@@ -73,111 +113,309 @@ pub fn store_setting(connection: &Connection, name: &str, value: &[u8]) -> Resul
 }
 
 pub fn own_name(connection: &Connection) -> Result<String> {
-    let name = setting(connection, "name")?.unwrap_or_default();
-    String::from_utf8(name).map_err(|_| Error::Storage)
+    text_setting(connection, "name")
+}
+
+pub fn text_setting(connection: &Connection, name: &str) -> Result<String> {
+    let text = setting(connection, name)?.unwrap_or_default();
+    String::from_utf8(text).map_err(|_| Error::Storage)
+}
+
+pub fn settings(connection: &Connection) -> Result<Settings> {
+    let Some(stored) = setting(connection, "settings")? else {
+        return Ok(Settings::default());
+    };
+    serde_json::from_slice(&stored).map_err(|_| Error::Storage)
+}
+
+pub fn store_settings(connection: &Connection, settings: &Settings) -> Result<()> {
+    let bytes = serde_json::to_vec(settings).map_err(|_| Error::Storage)?;
+    store_setting(connection, "settings", &bytes)
+}
+
+pub fn mailboxes(connection: &Connection) -> Result<Vec<Mailbox>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT address, seed IS NOT NULL FROM mailboxes WHERE is_active ORDER BY rowid",
+    )?;
+    let mailboxes = statement.query_map([], |row| {
+        Ok(Mailbox {
+            address: row.get(0)?,
+            is_own: row.get(1)?,
+        })
+    })?;
+    Ok(mailboxes.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn hosted_seeds(connection: &Connection) -> Result<Vec<(String, [u8; 32])>> {
+    let mut statement = connection
+        .prepare_cached("SELECT address, seed FROM mailboxes WHERE seed IS NOT NULL")?;
+    let seeds = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(seeds.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn read_servers(connection: &Connection) -> Result<Vec<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT address FROM mailboxes WHERE is_active
+         UNION SELECT reads_at FROM contacts
+         UNION SELECT moved_from FROM contacts WHERE moved_from IS NOT NULL
+         ORDER BY 1",
+    )?;
+    let servers = statement.query_map([], |row| row.get(0))?;
+    Ok(servers.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn pick_mailbox(connection: &Connection) -> Result<String> {
+    let statement =
+        "SELECT address FROM mailboxes WHERE is_active ORDER BY random() LIMIT 1";
+    Ok(connection.query_row(statement, [], |row| row.get(0))?)
+}
+
+pub fn add_mailbox(
+    connection: &Connection,
+    address: &str,
+    seed: Option<[u8; 32]>,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO mailboxes (address, seed) VALUES (?, ?)
+         ON CONFLICT DO UPDATE SET is_active = 1",
+        params![address, seed],
+    )?;
+    Ok(())
+}
+
+pub fn read_at(connection: &Connection, contact: i64, server: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE contacts SET moved_from = reads_at, reads_at = ? WHERE id = ?",
+        params![server, contact],
+    )?;
+    Ok(())
+}
+
+pub fn finish_move(connection: &Connection, contact: i64, server: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE contacts SET moved_from = NULL
+         WHERE id = ? AND reads_at = ? AND moved_from IS NOT NULL",
+        params![contact, server],
+    )?;
+    Ok(())
+}
+
+pub fn retire_mailbox(connection: &Connection, address: &str) -> Result<()> {
+    if mailboxes(connection)?.len() < 2 {
+        return Err(Error::LastMailbox);
+    }
+    connection.execute(
+        "UPDATE mailboxes SET is_active = 0 WHERE address = ?",
+        [address],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContactState {
+    Invited,
+    Joining,
+    Connected,
+    Leaving,
 }
 
 #[derive(Clone)]
 pub struct Contact {
     pub id: i64,
+    pub conversation: Option<i64>,
     pub name: String,
-    pub state: ConversationState,
+    pub state: ContactState,
     pub secret: Secret,
     pub side: Side,
+    pub is_synced: bool,
     pub identity: Option<Vec<u8>>,
+    pub reads_at: String,
+    pub moved_from: Option<String>,
+    pub writes_to: String,
 }
 
-const SELECT_CONTACTS: &str =
-    "SELECT contacts.id, name, state, secret, is_inviter, identity
-     FROM contacts JOIN conversations USING (id)";
-
-fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
-    Ok(Contact {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        state: read_state(&row.get::<_, String>(2)?),
-        secret: row.get(3)?,
-        side: row.get(4)?,
-        identity: row.get(5)?,
-    })
-}
-
-fn read_state(state: &str) -> ConversationState {
-    match state {
-        "invited" => ConversationState::Invited,
-        "joining" => ConversationState::Joining,
-        _ => ConversationState::Connected,
+impl Contact {
+    pub fn is_own_device(&self) -> bool {
+        self.conversation.is_none()
     }
 }
 
-pub fn contacts(connection: &Connection) -> Result<Vec<Contact>> {
-    let mut statement = connection.prepare_cached(SELECT_CONTACTS)?;
-    let contacts = statement.query_map([], read_contact)?;
+const SELECT_CONTACTS: &str = "SELECT id, conversation, name, state, secret, is_inviter,
+     is_synced, identity, reads_at, moved_from, writes_to FROM contacts";
+
+fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
+    let state: String = row.get(3)?;
+    Ok(Contact {
+        id: row.get(0)?,
+        conversation: row.get(1)?,
+        name: row.get(2)?,
+        state: match state.as_str() {
+            "invited" => ContactState::Invited,
+            "joining" => ContactState::Joining,
+            "leaving" => ContactState::Leaving,
+            _ => ContactState::Connected,
+        },
+        secret: row.get(4)?,
+        side: row.get(5)?,
+        is_synced: row.get(6)?,
+        identity: row.get(7)?,
+        reads_at: row.get(8)?,
+        moved_from: row.get(9)?,
+        writes_to: row.get(10)?,
+    })
+}
+
+fn select_contacts(
+    connection: &Connection,
+    condition: &str,
+    values: impl rusqlite::Params,
+) -> Result<Vec<Contact>> {
+    let mut statement =
+        connection.prepare_cached(&format!("{SELECT_CONTACTS} WHERE {condition}"))?;
+    let contacts = statement.query_map(values, read_contact)?;
     Ok(contacts.collect::<rusqlite::Result<_>>()?)
 }
 
+pub fn contacts(connection: &Connection) -> Result<Vec<Contact>> {
+    select_contacts(connection, "1", [])
+}
+
 pub fn contact(connection: &Connection, id: i64) -> Result<Contact> {
-    let statement = format!("{SELECT_CONTACTS} WHERE contacts.id = ?");
-    connection
-        .query_row(&statement, [id], read_contact)
-        .optional()?
-        .ok_or(Error::UnknownConversation)
+    let found = select_contacts(connection, "id = ?", [id])?;
+    found.into_iter().next().ok_or(Error::UnknownConversation)
 }
 
 pub fn connected_contact(
     connection: &Connection,
     identity: &[u8],
 ) -> Result<Option<Contact>> {
-    let statement = format!(
-        "{SELECT_CONTACTS} WHERE identity = ? AND state = 'connected'
-         ORDER BY contacts.id DESC LIMIT 1"
-    );
+    let condition = "identity = ? AND state = 'connected' ORDER BY id LIMIT 1";
+    let found = select_contacts(connection, condition, [identity])?;
+    Ok(found.into_iter().next())
+}
+
+pub fn devices(
+    connection: &Connection,
+    conversation: Option<i64>,
+) -> Result<Vec<Contact>> {
+    select_contacts(
+        connection,
+        "id IN (SELECT min(id) FROM contacts
+         WHERE conversation IS ? AND state = 'connected' GROUP BY identity)",
+        [conversation],
+    )
+}
+
+pub fn has_device(
+    connection: &Connection,
+    conversation: Option<i64>,
+    identity: &[u8],
+) -> Result<bool> {
+    let devices = devices(connection, conversation)?;
+    Ok(devices
+        .iter()
+        .any(|device| device.identity.as_deref() == Some(identity)))
+}
+
+pub fn invited_devices(connection: &Connection) -> Result<Vec<Contact>> {
+    let condition = "conversation IS NULL AND state = 'invited' AND NOT is_synced";
+    select_contacts(connection, condition, [])
+}
+
+pub fn conversation_by_identifier(
+    connection: &Connection,
+    identifier: &Identifier,
+) -> Result<Option<i64>> {
+    let statement = "SELECT id FROM conversations WHERE identifier = ?";
     Ok(connection
-        .query_row(&statement, [identity], read_contact)
+        .query_row(statement, [identifier], |row| row.get(0))
         .optional()?)
 }
 
-pub fn create_conversation(connection: &Connection, name: &str) -> Result<i64> {
+pub fn shared_conversation(
+    connection: &Connection,
+    id: i64,
+) -> Result<SharedConversation> {
+    let statement =
+        "SELECT identifier, name, is_hidden, timer FROM conversations WHERE id = ?";
+    let shared = connection.query_row(statement, [id], |row| {
+        Ok(SharedConversation {
+            identifier: row.get(0)?,
+            name: row.get(1)?,
+            is_hidden: row.get(2)?,
+            timer: row.get(3)?,
+        })
+    });
+    shared.optional()?.ok_or(Error::UnknownConversation)
+}
+
+pub fn create_conversation(
+    connection: &Connection,
+    conversation: &SharedConversation,
+) -> Result<i64> {
     connection.execute(
-        "INSERT INTO conversations (name, created_at) VALUES (?, ?)",
-        params![name, now()],
+        "INSERT INTO conversations (identifier, name, created_at, is_hidden, timer)
+         VALUES (?, ?, ?, ?, ?)",
+        params![
+            conversation.identifier,
+            conversation.name,
+            now(),
+            conversation.is_hidden,
+            conversation.timer,
+        ],
     )?;
     Ok(connection.last_insert_rowid())
 }
 
-pub fn create_contact(
-    connection: &Connection,
-    name: &str,
-    side: Side,
-    secret: Secret,
-    identity: Option<&[u8]>,
-) -> Result<i64> {
-    let id = create_conversation(connection, name)?;
-    let state = match side {
+pub struct NewContact<'a> {
+    pub conversation: Option<i64>,
+    pub name: &'a str,
+    pub side: Side,
+    pub secret: Secret,
+    pub server: &'a str,
+    pub identity: Option<&'a [u8]>,
+    pub is_synced: bool,
+}
+
+pub fn create_contact(connection: &Connection, contact: &NewContact) -> Result<i64> {
+    let state = match contact.side {
         Side::Inviter => "invited",
         Side::Joiner => "joining",
     };
     connection.execute(
-        "INSERT INTO contacts (id, state, secret, is_inviter, is_introduced, identity)
-         VALUES (?, ?, ?, ?, ?, ?)",
-        params![id, state, secret, side, identity.is_some(), identity],
+        "INSERT INTO contacts (conversation, name, state, secret, is_inviter, is_synced,
+         identity, reads_at, writes_to, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+        params![
+            contact.conversation,
+            contact.name,
+            state,
+            contact.secret,
+            contact.side,
+            contact.is_synced,
+            contact.identity,
+            contact.server,
+            now(),
+        ],
     )?;
-    Ok(id)
+    Ok(connection.last_insert_rowid())
 }
 
-pub fn connect_contact(
-    connection: &Connection,
-    id: i64,
-    name: &str,
-    secret: Secret,
-) -> Result<()> {
+pub fn connect_contact(connection: &Connection, contact: &Contact) -> Result<()> {
     connection.execute(
-        "UPDATE contacts SET state = 'connected', secret = ? WHERE id = ?",
-        params![secret, id],
+        "UPDATE contacts SET state = 'connected', name = ?, secret = ?, reads_at = ?,
+         writes_to = ? WHERE id = ?",
+        params![
+            contact.name,
+            contact.secret,
+            contact.reads_at,
+            contact.writes_to,
+            contact.id,
+        ],
     )?;
     connection.execute(
         "UPDATE conversations SET name = ? WHERE id = ?",
-        params![name, id],
+        params![contact.name, contact.conversation],
     )?;
     Ok(())
 }
@@ -190,13 +428,18 @@ pub struct NewMessage<'a> {
     pub mime: Option<&'a str>,
     pub file: Option<&'a [u8]>,
     pub sent_at: i64,
+    pub timer: u32,
+    pub hides_delivery: bool,
 }
 
 pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bool> {
+    let is_own = message.sender.is_none();
+    let expires_at =
+        (is_own && message.timer > 0).then(|| message.sent_at + lifetime(message.timer));
     let stored = connection.execute(
-        "INSERT OR IGNORE INTO messages
-         (conversation, identifier, sender, text, mime, file, sent_at, is_read)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO messages (conversation, identifier, sender, text, mime,
+         file, sent_at, is_read, timer, expires_at, hides_delivery)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
@@ -205,36 +448,110 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             message.mime,
             message.file,
             message.sent_at,
-            message.sender.is_none(),
+            is_own,
+            message.timer,
+            expires_at,
+            message.hides_delivery,
         ],
     )?;
     Ok(stored == 1)
+}
+
+pub fn store_notice(
+    connection: &Connection,
+    conversation: i64,
+    notice: &Notice,
+) -> Result<()> {
+    let notice = serde_json::to_string(notice).map_err(|_| Error::Storage)?;
+    let identifier: Identifier = rand::random();
+    connection.execute(
+        "INSERT INTO messages
+         (conversation, identifier, text, notice, sent_at, is_read, timer)
+         VALUES (?, ?, '', ?, ?, 1, 0)",
+        params![conversation, identifier, notice, now()],
+    )?;
+    Ok(())
+}
+
+fn lifetime(timer: u32) -> i64 {
+    i64::from(timer) * 1000
+}
+
+pub fn mark_read(connection: &Connection, conversation: i64) -> Result<Vec<Identifier>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT identifier FROM messages WHERE conversation = ? AND NOT is_read",
+    )?;
+    let unread: Vec<Identifier> = statement
+        .query_map([conversation], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for identifier in &unread {
+        mark_message_read(connection, conversation, identifier)?;
+    }
+    Ok(unread)
+}
+
+pub fn mark_message_read(
+    connection: &Connection,
+    conversation: i64,
+    identifier: &Identifier,
+) -> Result<()> {
+    connection.execute(
+        "UPDATE messages SET is_read = 1,
+         expires_at = CASE WHEN timer > 0 THEN ? + timer * 1000 END
+         WHERE conversation = ? AND identifier = ? AND NOT is_read",
+        params![now(), conversation, identifier],
+    )?;
+    Ok(())
 }
 
 pub fn messages(
     connection: &Connection,
     conversation: i64,
 ) -> Result<Vec<StoredMessage>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, sender, text, mime, sent_at,
-         (SELECT count(*) FROM outbox WHERE message = identifier),
-         (SELECT count(*) FROM outbox WHERE message = identifier AND stored_at IS NULL)
-         FROM messages WHERE conversation = ? ORDER BY id",
+    let recipients: i64 = connection.query_row(
+        "SELECT max(1, count(DISTINCT identity)) FROM contacts
+         WHERE conversation = ? AND state = 'connected'",
+        [conversation],
+        |row| row.get(0),
     )?;
-    let messages = statement.query_map([conversation], |row| {
+    let mut statement = connection.prepare_cached(
+        "WITH waiting AS (
+             SELECT message, contact, max(stored_at IS NULL) AS is_unsent
+             FROM outbox JOIN contacts ON contacts.id = contact
+             WHERE conversation IS NOT NULL AND message IS NOT NULL
+             GROUP BY message, contact
+         )
+         SELECT id, sender, text, mime, notice, sent_at, expires_at, is_seen,
+         hides_delivery,
+         (SELECT count(*) FROM waiting WHERE message = identifier),
+         (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent)
+         FROM messages
+         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY id",
+    )?;
+    let messages = statement.query_map([conversation, now()], |row| {
         let sender: Option<String> = row.get(1)?;
-        let state = match (&sender, row.get(5)?, row.get(6)?) {
-            (Some(_), _, _) => MessageState::Received,
-            (None, 0, _) => MessageState::Delivered,
-            (None, _, 0) => MessageState::Sent,
-            _ => MessageState::Sending,
+        let notice: Option<String> = row.get(4)?;
+        let (is_seen, hides_delivery): (bool, bool) = (row.get(7)?, row.get(8)?);
+        let (undelivered, unsent): (i64, i64) = (row.get(9)?, row.get(10)?);
+        let state = if sender.is_some() {
+            MessageState::Received
+        } else if is_seen {
+            MessageState::Read
+        } else if unsent >= recipients {
+            MessageState::Sending
+        } else if undelivered >= recipients || hides_delivery {
+            MessageState::Sent
+        } else {
+            MessageState::Delivered
         };
         Ok(StoredMessage {
             id: row.get(0)?,
             sender,
             text: row.get(2)?,
             mime: row.get(3)?,
-            sent_at: row.get(4)?,
+            notice: notice.and_then(|notice| serde_json::from_str(&notice).ok()),
+            sent_at: row.get(5)?,
+            expires_at: row.get(6)?,
             state,
         })
     })?;
@@ -243,28 +560,36 @@ pub fn messages(
 
 pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
     let mut statement = connection.prepare_cached(
-        "SELECT conversations.id, name, contacts.state, coalesce(is_verified, 0),
+        "SELECT conversations.id, name, groups.id IS NOT NULL, is_verified,
+         conversations.timer,
+         (SELECT state FROM contacts WHERE conversation = conversations.id
+          ORDER BY state = 'connected' DESC LIMIT 1),
          last.text, coalesce(last.sent_at, created_at) AS last_at,
          (SELECT count(*) FROM messages
           WHERE conversation = conversations.id AND NOT is_read)
          FROM conversations
-         LEFT JOIN contacts USING (id)
-         LEFT JOIN messages AS last ON last.id =
-         (SELECT max(id) FROM messages WHERE conversation = conversations.id)
-         WHERE coalesce(is_introduced, 0) = 0 OR last.id IS NOT NULL
+         LEFT JOIN groups USING (id)
+         LEFT JOIN messages AS last ON last.id = (SELECT max(id) FROM messages
+          WHERE conversation = conversations.id AND notice IS NULL)
+         WHERE NOT is_hidden OR last.id IS NOT NULL
          ORDER BY last_at DESC",
     )?;
     let conversations = statement.query_map([], |row| {
-        let state: Option<String> = row.get(2)?;
+        let state: Option<String> = row.get(5)?;
         Ok(Conversation {
             id: row.get(0)?,
             name: row.get(1)?,
-            is_group: state.is_none(),
-            state: read_state(state.as_deref().unwrap_or("connected")),
+            is_group: row.get(2)?,
             is_verified: row.get(3)?,
-            last_text: row.get(4)?,
-            last_at: row.get(5)?,
-            unread: row.get(6)?,
+            timer: row.get(4)?,
+            state: match state.as_deref() {
+                Some("invited") => ConversationState::Invited,
+                Some("joining") => ConversationState::Joining,
+                _ => ConversationState::Connected,
+            },
+            last_text: row.get(6)?,
+            last_at: row.get(7)?,
+            unread: row.get(8)?,
         })
     })?;
     Ok(conversations.collect::<rusqlite::Result<_>>()?)
@@ -272,23 +597,43 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
 
 pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMember>> {
     let mut statement = connection.prepare_cached(
-        "SELECT name, contact, coalesce(state = 'connected', 0)
+        "SELECT members.name, min(contact), min(conversation),
+         max(coalesce(state = 'connected', 0))
          FROM members LEFT JOIN contacts ON contacts.id = contact
-         WHERE group_id = ? ORDER BY name",
+         WHERE group_id = ? GROUP BY person
+         HAVING count(contact) = 0 OR count(conversation) > 0 ORDER BY members.name",
     )?;
     let members = statement.query_map([group], |row| {
         Ok(GroupMember {
             name: row.get(0)?,
             contact: row.get(1)?,
-            is_connected: row.get(2)?,
+            conversation: row.get(2)?,
+            is_connected: row.get(3)?,
         })
     })?;
     Ok(members.collect::<rusqlite::Result<_>>()?)
 }
 
+pub fn is_verified(connection: &Connection, conversation: Option<i64>) -> Result<bool> {
+    let statement = "SELECT is_verified FROM conversations WHERE id = ?";
+    let verified = connection
+        .query_row(statement, [conversation], |row| row.get(0))
+        .optional()?;
+    Ok(verified.unwrap_or(false))
+}
+
+pub fn set_verified(connection: &Connection, id: i64, is_verified: bool) -> Result<()> {
+    connection.execute(
+        "UPDATE conversations SET is_verified = ? WHERE id = ?",
+        params![is_verified, id],
+    )?;
+    Ok(())
+}
+
 pub fn delete_conversation(connection: &Connection, id: i64) -> Result<()> {
     let is_member: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM members WHERE contact = ?)",
+        "SELECT EXISTS (SELECT 1 FROM members JOIN contacts ON contacts.id = contact
+         WHERE conversation = ?)",
         [id],
         |row| row.get(0),
     )?;
@@ -298,6 +643,13 @@ pub fn delete_conversation(connection: &Connection, id: i64) -> Result<()> {
     }
 
     connection.execute("DELETE FROM messages WHERE conversation = ?", [id])?;
-    connection.execute("UPDATE contacts SET is_introduced = 1 WHERE id = ?", [id])?;
+    connection.execute("UPDATE conversations SET is_hidden = 1 WHERE id = ?", [id])?;
     Ok(())
+}
+
+pub fn erase(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "DELETE FROM conversations; DELETE FROM contacts; DELETE FROM mailboxes;",
+    )?;
+    add_mailbox(connection, tor::DEFAULT_SERVER, None)
 }

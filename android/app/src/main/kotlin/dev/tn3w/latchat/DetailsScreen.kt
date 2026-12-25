@@ -27,6 +27,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -55,8 +56,17 @@ fun DetailsScreen(id: Long, onBack: () -> Unit, onDeleted: () -> Unit) {
             } else if (open.state == ConversationState.CONNECTED) {
                 SafetyNumber(open)
             }
+            if (open.state == ConversationState.CONNECTED) Timer(open)
             DeleteButton(open, onDeleted)
         }
+    }
+}
+
+@Composable
+private fun Timer(conversation: Conversation) {
+    val action = rememberAction()
+    Selection(R.string.disappearing, TIMERS, conversation.timer) { seconds ->
+        action { it.setTimer(conversation.id, seconds) }
     }
 }
 
@@ -84,6 +94,15 @@ private fun SafetyNumber(contact: Conversation) {
             action { it.setVerified(contact.id, isVerified) }
         })
     }
+    val application = LocalContext.current.latchat
+    val scan = rememberScanner { key ->
+        action { core ->
+            val isRight = core.verifyKey(contact.id, key)
+            val result = if (isRight) R.string.key_right else R.string.key_wrong
+            application.toast(application.getString(result))
+        }
+    }
+    OutlinedButton(scan) { Text(stringResource(R.string.scan_key)) }
 }
 
 @Composable
@@ -112,7 +131,7 @@ private fun Members(group: Long) {
         OutlinedButton({ isAdding = true }) { Text(stringResource(R.string.add_members)) }
         return
     }
-    val present = members.mapNotNull { it.contact }.toSet()
+    val present = members.mapNotNull { it.conversation }.toSet()
     ContactPicker(R.string.add_members, present) { chosen ->
         isAdding = false
         action { it.addToGroup(group, chosen) }

@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use latchat_wire::{Address, BLOB_SIZE, Outcome, ReadKey, address_of};
 
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MAX_BLOBS: usize = 60_000;
 const MAX_BLOBS_PER_MAILBOX: usize = 1_000;
 
 struct Stored {
@@ -15,15 +14,23 @@ struct Stored {
 
 pub type Delivered = HashMap<u64, Address>;
 
-#[derive(Default)]
 pub struct Store {
+    capacity: usize,
     mailboxes: HashMap<Address, VecDeque<Stored>>,
     blobs: usize,
 }
 
 impl Store {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            mailboxes: HashMap::new(),
+            blobs: 0,
+        }
+    }
+
     pub fn put(&mut self, address: Address, blob: Vec<u8>, now: Instant) -> Outcome {
-        if self.blobs >= MAX_BLOBS || blob.len() != BLOB_SIZE {
+        if self.blobs >= self.capacity || blob.len() != BLOB_SIZE {
             return Outcome::Full;
         }
 
@@ -102,6 +109,7 @@ mod tests {
     use super::*;
 
     const KEY: ReadKey = [1; 32];
+    const CAPACITY: usize = 2_000;
 
     fn blob(fill: u8) -> Vec<u8> {
         vec![fill; BLOB_SIZE]
@@ -116,7 +124,7 @@ mod tests {
 
     #[test]
     fn delivers_in_order_and_deletes_only_after_acknowledgement() {
-        let mut store = Store::default();
+        let mut store = Store::new(CAPACITY);
         let now = Instant::now();
         store.put(address_of(&KEY), blob(1), now);
         store.put(address_of(&KEY), blob(2), now);
@@ -139,7 +147,7 @@ mod tests {
 
     #[test]
     fn acknowledges_mailboxes_that_are_no_longer_read() {
-        let mut store = Store::default();
+        let mut store = Store::new(CAPACITY);
         store.put(address_of(&KEY), blob(1), Instant::now());
 
         let mut connection = Delivered::new();
@@ -150,7 +158,7 @@ mod tests {
 
     #[test]
     fn the_address_alone_cannot_read_or_delete() {
-        let mut store = Store::default();
+        let mut store = Store::new(CAPACITY);
         let address = address_of(&KEY);
         store.put(address, blob(1), Instant::now());
 
@@ -165,7 +173,7 @@ mod tests {
 
     #[test]
     fn refuses_wrong_sizes_and_full_mailboxes() {
-        let mut store = Store::default();
+        let mut store = Store::new(CAPACITY);
         let now = Instant::now();
         assert_eq!(store.put([0; 32], vec![0; 5], now), Outcome::Full);
 
@@ -177,7 +185,7 @@ mod tests {
 
     #[test]
     fn forgets_expired_blobs() {
-        let mut store = Store::default();
+        let mut store = Store::new(CAPACITY);
         let now = Instant::now();
         store.put([0; 32], blob(0), now);
         store.remove_expired(now + LIFETIME);

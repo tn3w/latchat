@@ -97,10 +97,10 @@ private fun Menu(navigate: (String) -> Unit) {
             },
         )
         DropdownMenuItem(
-            text = { Text(stringResource(R.string.new_bridges)) },
+            text = { Text(stringResource(R.string.settings)) },
             onClick = {
                 isOpen = false
-                navigate("bridges")
+                navigate("settings")
             },
         )
     }

@@ -3,21 +3,38 @@ CREATE TABLE settings (
     value BLOB NOT NULL
 );
 
+CREATE TABLE mailboxes (
+    address TEXT PRIMARY KEY,
+    seed BLOB,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    identifier BLOB NOT NULL UNIQUE,
     name TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    is_hidden INTEGER NOT NULL,
+    is_verified INTEGER NOT NULL DEFAULT 0,
+    timer INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE contacts (
-    id INTEGER PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation INTEGER REFERENCES conversations ON DELETE CASCADE,
+    name TEXT NOT NULL,
     state TEXT NOT NULL,
     secret BLOB NOT NULL,
     is_inviter INTEGER NOT NULL,
-    is_introduced INTEGER NOT NULL,
-    is_verified INTEGER NOT NULL DEFAULT 0,
-    identity BLOB
+    is_synced INTEGER NOT NULL,
+    identity BLOB,
+    reads_at TEXT NOT NULL,
+    moved_from TEXT,
+    writes_to TEXT NOT NULL,
+    created_at INTEGER NOT NULL
 );
+
+CREATE INDEX contacts_conversation ON contacts (conversation);
 
 CREATE TABLE pre_keys (
     kind TEXT NOT NULL,
@@ -34,13 +51,13 @@ CREATE TABLE sessions (
 
 CREATE TABLE groups (
     id INTEGER PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
-    identifier BLOB NOT NULL UNIQUE,
-    admin INTEGER REFERENCES contacts
+    admin BLOB
 );
 
 CREATE TABLE members (
     group_id INTEGER NOT NULL REFERENCES groups ON DELETE CASCADE,
     identity BLOB NOT NULL,
+    person BLOB NOT NULL,
     name TEXT NOT NULL,
     contact INTEGER REFERENCES contacts ON DELETE SET NULL,
     PRIMARY KEY (group_id, identity)
@@ -54,10 +71,17 @@ CREATE TABLE messages (
     text TEXT NOT NULL,
     mime TEXT,
     file BLOB,
+    notice TEXT,
     sent_at INTEGER NOT NULL,
     is_read INTEGER NOT NULL,
+    is_seen INTEGER NOT NULL DEFAULT 0,
+    hides_delivery INTEGER NOT NULL DEFAULT 0,
+    timer INTEGER NOT NULL,
+    expires_at INTEGER,
     UNIQUE (conversation, identifier)
 );
+
+CREATE INDEX messages_expiry ON messages (expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE TABLE fragments (
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,
@@ -76,6 +100,7 @@ CREATE TABLE outbox (
     blob BLOB NOT NULL,
     hash BLOB NOT NULL,
     is_receipt INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
     instance INTEGER,
     stored_at INTEGER
 );

@@ -3,10 +3,10 @@ use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 use crate::content::{Content, FRAGMENT_SIZE, Fragment, Identifier, Message};
-use crate::database::{Contact, contact};
+use crate::database::{Contact, ContactState, contact, devices, settings};
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
-use crate::{ConversationState, Error, Result, now};
+use crate::{Error, Result, now};
 
 const STORED_LIFETIME: i64 = 7 * 24 * 60 * 60 * 1000;
 const RECEIPTS_PER_MESSAGE: usize = 300;
@@ -14,6 +14,7 @@ const RECEIPTS_PER_MESSAGE: usize = 300;
 pub struct Due {
     pub id: i64,
     pub contact: i64,
+    pub server: String,
 }
 
 pub fn send(connection: &Connection, id: i64, content: Content) -> Result<()> {
@@ -27,10 +28,22 @@ pub fn send_as(
     content: Content,
 ) -> Result<()> {
     let contact = contact(connection, id)?;
-    if contact.state != ConversationState::Connected {
+    if contact.state != ContactState::Connected {
         return Err(Error::NotConnected);
     }
     enqueue_content(connection, &contact, identifier, content)
+}
+
+pub fn send_to_devices(
+    connection: &Connection,
+    conversation: Option<i64>,
+    identifier: Identifier,
+    content: &Content,
+) -> Result<()> {
+    for device in devices(connection, conversation)? {
+        send_as(connection, device.id, identifier, content.clone())?;
+    }
+    Ok(())
 }
 
 pub fn send_hello(
@@ -57,7 +70,7 @@ fn enqueue_content(
     identifier: Identifier,
     content: Content,
 ) -> Result<()> {
-    let is_receipt = matches!(content, Content::Receipt(_));
+    let is_receipt = matches!(content, Content::Receipt { .. });
     let message = Message {
         sent_at: now(),
         content,
@@ -90,15 +103,17 @@ fn enqueue(
     let reader = contact.side.other();
     let blob = contact.secret.seal(reader, plain).ok_or(Error::TooLarge)?;
     connection.execute(
-        "INSERT INTO outbox (contact, message, secret, blob, hash, is_receipt)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO outbox
+         (contact, message, secret, blob, hash, is_receipt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         params![
             contact.id,
             identifier,
             contact.secret,
             blob,
             hash(&blob),
-            is_receipt
+            is_receipt,
+            now(),
         ],
     )?;
     Ok(())
@@ -111,22 +126,18 @@ pub fn hash(blob: &[u8]) -> Identifier {
         .expect("a digest is longer than an identifier")
 }
 
-pub fn due(
-    connection: &Connection,
-    instance: Option<u64>,
-    limit: usize,
-) -> Result<Vec<Due>> {
+pub fn due(connection: &Connection, limit: usize) -> Result<Vec<Due>> {
     let mut statement = connection.prepare_cached(
-        "SELECT id, contact FROM outbox
-         WHERE stored_at IS NULL OR stored_at < ? OR instance != ?
-         ORDER BY id LIMIT ?",
+        "SELECT outbox.id, contact, writes_to
+         FROM outbox JOIN contacts ON contacts.id = contact
+         WHERE stored_at IS NULL OR stored_at < ? ORDER BY outbox.id LIMIT ?",
     )?;
     let oldest = now() - STORED_LIFETIME;
-    let instance = instance.map(|instance| instance as i64);
-    let rows = statement.query_map(params![oldest, instance, limit as i64], |row| {
+    let rows = statement.query_map(params![oldest, limit as i64], |row| {
         Ok(Due {
             id: row.get(0)?,
             contact: row.get(1)?,
+            server: row.get(2)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -142,11 +153,46 @@ pub fn load(connection: &Connection, id: i64) -> Result<(Address, Vec<u8>)> {
     Ok((secret.write_address(side.other()), blob))
 }
 
-pub fn mark_stored(connection: &Connection, id: i64, instance: u64) -> Result<()> {
-    connection.execute("DELETE FROM outbox WHERE id = ? AND is_receipt", [id])?;
+pub fn mark_stored(
+    connection: &Connection,
+    id: i64,
+    server: &str,
+    instance: u64,
+) -> Result<()> {
+    let is_current =
+        "id = ? AND contact IN (SELECT id FROM contacts WHERE writes_to = ?)";
     connection.execute(
-        "UPDATE outbox SET instance = ?, stored_at = ? WHERE id = ?",
-        params![instance as i64, now(), id],
+        &format!("DELETE FROM outbox WHERE is_receipt AND {is_current}"),
+        params![id, server],
+    )?;
+    connection.execute(
+        &format!("UPDATE outbox SET instance = ?, stored_at = ? WHERE {is_current}"),
+        params![instance as i64, now(), id, server],
+    )?;
+    Ok(())
+}
+
+pub fn resend_after_restart(
+    connection: &Connection,
+    server: &str,
+    instance: u64,
+) -> Result<()> {
+    connection.execute(
+        "UPDATE outbox SET stored_at = NULL WHERE instance != ?
+         AND contact IN (SELECT id FROM contacts WHERE writes_to = ?)",
+        params![instance as i64, server],
+    )?;
+    Ok(())
+}
+
+pub fn move_to(connection: &Connection, contact: i64, server: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE contacts SET writes_to = ? WHERE id = ?",
+        params![server, contact],
+    )?;
+    connection.execute(
+        "UPDATE outbox SET stored_at = NULL WHERE contact = ?",
+        [contact],
     )?;
     Ok(())
 }
@@ -155,16 +201,25 @@ pub fn confirm(
     connection: &Connection,
     contact: i64,
     hashes: &[Identifier],
+    is_shown: bool,
 ) -> Result<()> {
+    let mut hide = connection.prepare_cached(
+        "UPDATE messages SET hides_delivery = 1 WHERE sender IS NULL AND identifier IN
+         (SELECT message FROM outbox WHERE contact = ? AND hash = ?)",
+    )?;
     let mut statement =
         connection.prepare_cached("DELETE FROM outbox WHERE contact = ? AND hash = ?")?;
     for hash in hashes {
+        if !is_shown {
+            hide.execute(params![contact, hash])?;
+        }
         statement.execute(params![contact, hash])?;
     }
     Ok(())
 }
 
 pub fn send_receipts(connection: &Connection) -> Result<()> {
+    let is_shown = settings(connection)?.in_effect().confirms_delivery;
     let mut statement = connection.prepare_cached(
         "SELECT contact, hash FROM receipts JOIN contacts ON contacts.id = contact
          WHERE state = 'connected' ORDER BY contact",
@@ -176,7 +231,11 @@ pub fn send_receipts(connection: &Connection) -> Result<()> {
     for of_contact in receipts.chunk_by(|first, second| first.0 == second.0) {
         for chunk in of_contact.chunks(RECEIPTS_PER_MESSAGE) {
             let hashes = chunk.iter().map(|(_, hash)| *hash).collect();
-            send(connection, chunk[0].0, Content::Receipt(hashes))?;
+            send(
+                connection,
+                chunk[0].0,
+                Content::Receipt { hashes, is_shown },
+            )?;
         }
     }
     connection.execute("DELETE FROM receipts", [])?;

@@ -1,5 +1,6 @@
 use std::fs::{remove_dir_all, remove_file};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,24 +8,30 @@ use arti_client::config::pt::TransportConfigBuilder;
 use arti_client::config::{
     BoolOrAuto, BridgeConfigBuilder, CfgPath, TorClientConfigBuilder,
 };
-use arti_client::{BootstrapBehavior, StreamPrefs, TorClient, TorClientConfig};
+use arti_client::{
+    BootstrapBehavior, ErrorKind, HasKind, StreamPrefs, TorClient, TorClientConfig,
+};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use safelog::DisplayRedacted;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tor_cell::relaycell::msg::Connected;
 use tor_config::{ExplicitOrAuto, Reconfigure};
 use tor_guardmgr::VanguardMode;
+use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{RunningOnionService, handle_rend_requests};
 use tor_keymgr::config::ArtiKeystoreKind;
+use tor_llcrypto::pk::ed25519::{ExpandedKeypair, Keypair};
 use tor_proto::stream::IncomingStreamRequest;
 use tor_rtcompat::PreferredRuntime;
 
 use crate::{ConnectionStatus, Error, Listener, Result};
 
-pub const SERVER: &str = "latchatu3pvrldfzhioxqqrxc55o2pk26q5uplcwl4yh565vfkez3fqd.onion";
+pub const DEFAULT_SERVER: &str =
+    "latchatu3pvrldfzhioxqqrxc55o2pk26q5uplcwl4yh565vfkez3fqd.onion";
 
 const PORT: u16 = 80;
 const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 6000;
@@ -45,7 +52,9 @@ pub trait Dialer: Send + Sync {
         Ok(())
     }
 
-    async fn dial(&self) -> Result<Box<dyn Connection>>;
+    async fn dial(&self, server: &str) -> Result<Box<dyn Connection>>;
+
+    async fn host(&self, seed: &[u8; 32]) -> Result<OnionService>;
 }
 
 pub struct Tor {
@@ -55,10 +64,24 @@ pub struct Tor {
     lyrebird: String,
 }
 
-pub struct CallService {
+pub struct OnionService {
     pub address: String,
-    pub streams: std::pin::Pin<Box<dyn Stream<Item = Box<dyn Connection>> + Send>>,
-    _service: Arc<RunningOnionService>,
+    pub streams: Pin<Box<dyn Stream<Item = Box<dyn Connection>> + Send>>,
+    pub _service: Option<Arc<RunningOnionService>>,
+}
+
+fn keypair(seed: &[u8; 32]) -> HsIdKeypair {
+    ExpandedKeypair::from(&Keypair::from_bytes(seed)).into()
+}
+
+pub fn address_of(seed: &[u8; 32]) -> String {
+    let identity = HsIdKey::from(&keypair(seed)).id();
+    identity.display_unredacted().to_string()
+}
+
+pub fn parse_address(address: &str) -> Result<String> {
+    let identity: HsId = address.trim().parse().map_err(|_| Error::InvalidServer)?;
+    Ok(identity.display_unredacted().to_string())
 }
 
 impl Tor {
@@ -78,47 +101,15 @@ impl Tor {
             lyrebird: lyrebird.to_owned(),
         })
     }
+}
 
-    pub async fn connect_to(&self, onion: &str) -> Result<Box<dyn Connection>> {
-        let mut preferences = StreamPrefs::new();
-        preferences.new_isolation_group();
-        preferences.connect_to_onion_services(BoolOrAuto::Explicit(true));
-        let connecting = self.client.connect_with_prefs((onion, PORT), &preferences);
-        let stream = timeout(DIAL_TIMEOUT, connecting)
-            .await
-            .map_err(|_| Error::Offline)??;
-        Ok(Box::new(stream))
-    }
-
-    pub async fn host_call(&self) -> Result<CallService> {
-        let nickname = format!("call{:032x}", rand::random::<u128>());
-        let config = OnionServiceConfigBuilder::default()
-            .nickname(nickname.parse().map_err(|_| Error::Offline)?)
-            .build()
-            .map_err(|_| Error::Offline)?;
-        let (service, requests) = self
-            .client
-            .launch_onion_service(config)?
-            .ok_or(Error::Offline)?;
-
-        let address = service.onion_address().ok_or(Error::Offline)?;
-        let address = safelog::DisplayRedacted::display_unredacted(&address).to_string();
-        let streams = handle_rend_requests(requests).filter_map(|request| async {
-            let IncomingStreamRequest::Begin(begin) = request.request() else {
-                return None;
-            };
-            if begin.port().get() != PORT {
-                return None;
-            }
-            let stream = request.accept(Connected::new_empty()).await.ok()?;
-            Some(Box::new(stream) as Box<dyn Connection>)
-        });
-        Ok(CallService {
-            address,
-            streams: Box::pin(streams),
-            _service: service,
-        })
-    }
+fn is_peer_offline(error: &arti_client::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::OnionServiceNotFound
+            | ErrorKind::OnionServiceNotRunning
+            | ErrorKind::OnionServiceConnectionFailed
+    )
 }
 
 #[async_trait]
@@ -154,8 +145,45 @@ impl Dialer for Tor {
         Ok(())
     }
 
-    async fn dial(&self) -> Result<Box<dyn Connection>> {
-        self.connect_to(SERVER).await
+    async fn dial(&self, server: &str) -> Result<Box<dyn Connection>> {
+        let mut preferences = StreamPrefs::new();
+        preferences.new_isolation_group();
+        preferences.connect_to_onion_services(BoolOrAuto::Explicit(true));
+        let connecting = self.client.connect_with_prefs((server, PORT), &preferences);
+        match timeout(DIAL_TIMEOUT, connecting).await {
+            Ok(Ok(stream)) => Ok(Box::new(stream)),
+            Ok(Err(error)) if is_peer_offline(&error) => Err(Error::PeerOffline),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(Error::Offline),
+        }
+    }
+
+    async fn host(&self, seed: &[u8; 32]) -> Result<OnionService> {
+        let nickname = format!("latchat{:032x}", rand::random::<u128>());
+        let config = OnionServiceConfigBuilder::default()
+            .nickname(nickname.parse().map_err(|_| Error::Offline)?)
+            .build()
+            .map_err(|_| Error::Offline)?;
+        let (service, requests) = self
+            .client
+            .launch_onion_service_with_hsid(config, keypair(seed))?
+            .ok_or(Error::Offline)?;
+
+        let streams = handle_rend_requests(requests).filter_map(|request| async {
+            let IncomingStreamRequest::Begin(begin) = request.request() else {
+                return None;
+            };
+            if begin.port().get() != PORT {
+                return None;
+            }
+            let stream = request.accept(Connected::new_empty()).await.ok()?;
+            Some(Box::new(stream) as Box<dyn Connection>)
+        });
+        Ok(OnionService {
+            address: address_of(seed),
+            streams: Box::pin(streams),
+            _service: Some(service),
+        })
     }
 }
 

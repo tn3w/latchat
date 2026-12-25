@@ -26,19 +26,33 @@ pub enum Content {
     Hello {
         name: String,
         secret: [u8; 32],
+        server: String,
     },
-    Receipt(Vec<Identifier>),
+    Receipt {
+        hashes: Vec<Identifier>,
+        is_shown: bool,
+    },
     Text {
-        group: Option<Identifier>,
+        conversation: Option<Identifier>,
         text: String,
+        file: Option<File>,
+        timer: u32,
     },
-    File {
-        group: Option<Identifier>,
-        file: File,
+    Read {
+        conversation: Option<Identifier>,
+        messages: Vec<Identifier>,
+    },
+    Timer {
+        conversation: Option<Identifier>,
+        seconds: u32,
+    },
+    Moved {
+        server: String,
     },
     Group {
         group: Identifier,
         name: String,
+        timer: u32,
         members: Vec<Member>,
     },
     LeaveGroup {
@@ -48,21 +62,52 @@ pub enum Content {
         group: Identifier,
         to: Vec<u8>,
         secret: [u8; 32],
+        server: String,
     },
     Introduced {
         group: Identifier,
         from: Vec<u8>,
         secret: [u8; 32],
+        server: String,
+    },
+    Account {
+        name: String,
+    },
+    JoinDevice(Introduction),
+    InviteContact {
+        conversation: Option<SharedConversation>,
+        contact: Introduction,
+    },
+    RemoveDevice {
+        identity: Vec<u8>,
     },
     Call(CallOffer),
+    CallAnswered {
+        call: Identifier,
+    },
     EndCall {
         call: Identifier,
     },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct File {
+pub struct Introduction {
     pub name: String,
+    pub identity: Vec<u8>,
+    pub secret: [u8; 32],
+    pub server: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SharedConversation {
+    pub identifier: Identifier,
+    pub name: String,
+    pub is_hidden: bool,
+    pub timer: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct File {
     pub mime: String,
     pub bytes: Vec<u8>,
 }
@@ -70,6 +115,7 @@ pub struct File {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Member {
     pub identity: Vec<u8>,
+    pub person: Identifier,
     pub name: String,
 }
 

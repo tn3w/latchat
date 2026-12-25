@@ -3,6 +3,7 @@ package dev.tn3w.latchat
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Intent
 import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.Image
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -76,20 +78,13 @@ fun InviteScreen(received: String?, onBack: () -> Unit) {
             withContext(Dispatchers.Main) { onBack() }
         }
     }
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result.contents?.let(join)
-    }
-    val scan = {
-        val options = ScanOptions()
-            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            .setBeepEnabled(false)
-        scanner.launch(options)
-    }
+    val scan = rememberScanner(join)
 
     Scaffold(topBar = { BackBar(stringResource(R.string.new_chat), onBack) }) { padding ->
         Column(
             Modifier
                 .padding(padding)
+                .imePadding()
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(24.dp),
@@ -98,7 +93,7 @@ fun InviteScreen(received: String?, onBack: () -> Unit) {
         ) {
             Text(stringResource(R.string.invite_explanation))
             val create = { action { own = it.createInvite() } }
-            own?.let { InviteCode(it) } ?: Button(create) {
+            own?.let { SharedCode(it, isSecret = true) } ?: Button(create) {
                 Text(stringResource(R.string.invite))
             }
 
@@ -121,23 +116,49 @@ fun InviteScreen(received: String?, onBack: () -> Unit) {
 }
 
 @Composable
-private fun InviteCode(invite: String) {
-    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    val code = remember(invite) {
+fun rememberScanner(onScanned: (String) -> Unit): () -> Unit {
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let(onScanned)
+    }
+    return {
+        val options = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setBeepEnabled(false)
+        scanner.launch(options)
+    }
+}
+
+@Composable
+fun SharedCode(text: String, isSecret: Boolean) {
+    val context = LocalContext.current
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val code = remember(text) {
         BarcodeEncoder()
-            .encodeBitmap(invite, BarcodeFormat.QR_CODE, CODE_SIZE, CODE_SIZE)
+            .encodeBitmap(text, BarcodeFormat.QR_CODE, CODE_SIZE, CODE_SIZE)
             .asImageBitmap()
     }
-    Image(code, stringResource(R.string.invite), Modifier.size(280.dp))
-    OutlinedButton(
-        onClick = {
-            val clip = ClipData.newPlainText("latchat", invite)
-            clip.description.extras = PersistableBundle().apply {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            }
-            clipboard.setPrimaryClip(clip)
-        },
-    ) {
-        Text(stringResource(R.string.copy))
+    Image(code, null, Modifier.size(280.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = {
+                val clip = ClipData.newPlainText("latchat", text)
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, isSecret)
+                }
+                clipboard.setPrimaryClip(clip)
+            },
+        ) {
+            Text(stringResource(R.string.copy))
+        }
+        OutlinedButton(
+            onClick = {
+                val send = Intent(Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, text)
+                context.startActivity(Intent.createChooser(send, null))
+            },
+        ) {
+            Text(stringResource(R.string.share))
+        }
     }
 }

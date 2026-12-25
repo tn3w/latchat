@@ -6,6 +6,9 @@ use latchat::{CallStatus, ConnectionStatus, Latchat, Listener, Media};
 use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
+    | group <name> <id>... | members <id> | timer <id> <seconds>
+    | device | link <invite> | devices | remove-device <id>
+    | servers | host | use-server <onion> | drop-server <onion>
     | send-file <id> <path> | save <id> <directory> | call <id>
     | answer | hang-up | bridge <line> | quit";
 
@@ -97,6 +100,20 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
             }
         }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
+        ["group", name, ids] => {
+            let ids: Result<Vec<i64>, _> = ids.split(' ').map(str::parse).collect();
+            println!("[{}] {name}", app.create_group((*name).into(), ids?)?);
+        }
+        ["members", id] => println!("{:?}", app.group_members(id.parse()?)?),
+        ["timer", id, seconds] => app.set_timer(id.parse()?, seconds.parse()?)?,
+        ["device"] => println!("{}", app.create_device_invite()?),
+        ["link", invite] => app.link_to((*invite).into(), "Desktop".into())?,
+        ["devices"] => println!("{:?}", app.devices()?),
+        ["remove-device", id] => app.remove_device(id.parse()?)?,
+        ["servers"] => println!("{:?}", app.mailboxes()?),
+        ["host"] => println!("{}", app.add_hidden_service()?),
+        ["use-server", onion] => app.add_server((*onion).into())?,
+        ["drop-server", onion] => app.remove_mailbox((*onion).into())?,
         ["send-file", id, path] => {
             let path = Path::new(path);
             let name = path.file_name().unwrap_or_default().to_string_lossy();

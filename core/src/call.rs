@@ -16,7 +16,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::content::CallOffer;
-use crate::tor::{CallService, Connection, Tor};
+use crate::tor::{Connection, Dialer, OnionService};
 use crate::{Error, Listener, Media, MediaKind, Result};
 
 pub const RING_TIMEOUT: Duration = Duration::from_secs(90);
@@ -73,15 +73,15 @@ impl Microphone {
 }
 
 pub struct Host {
-    service: CallService,
+    service: OnionService,
     acceptor: TlsAcceptor,
     certificate: Vec<u8>,
     token: [u8; 32],
 }
 
 impl Host {
-    pub async fn open(tor: &Tor) -> Result<Self> {
-        let service = tor.host_call().await?;
+    pub async fn open(dialer: &dyn Dialer) -> Result<Self> {
+        let service = dialer.host(&rand::random()).await?;
         let (acceptor, certificate) = create_acceptor()?;
         Ok(Self {
             service,
@@ -116,10 +116,13 @@ impl Host {
     }
 }
 
-pub async fn answer(tor: &Tor, offer: &CallOffer) -> Result<Box<dyn Connection>> {
+pub async fn answer(
+    dialer: &dyn Dialer,
+    offer: &CallOffer,
+) -> Result<Box<dyn Connection>> {
     let reached = async {
         loop {
-            if let Ok(stream) = tor.connect_to(&offer.onion).await {
+            if let Ok(stream) = dialer.dial(&offer.onion).await {
                 return stream;
             }
             sleep(REDIAL_DELAY).await;

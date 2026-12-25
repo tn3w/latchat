@@ -1,8 +1,10 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::content::{Content, Identifier, Member};
+use crate::content::{Content, Identifier, Member, SharedConversation};
 use crate::database::{
-    connected_contact, contact, create_contact, create_conversation, own_name,
+    Contact, ContactState, NewContact, connected_contact, contact,
+    conversation_by_identifier, create_contact, create_conversation, devices, own_name,
+    pick_mailbox, settings, shared_conversation, text_setting,
 };
 use crate::outbox::{send, send_card};
 use crate::secret::{Secret, Side};
@@ -14,24 +16,32 @@ const MAX_MEMBERS: usize = 32;
 pub struct Group {
     pub id: i64,
     pub identifier: Identifier,
-    admin: Option<i64>,
+    admin: Option<Vec<u8>>,
+}
+
+impl Group {
+    fn is_led_by(&self, contact: &Contact) -> bool {
+        self.admin.is_some() && self.admin == contact.identity
+    }
+}
+
+struct KnownMember {
+    member: Member,
+    contact: Option<i64>,
 }
 
 pub fn find(connection: &Connection, identifier: &Identifier) -> Result<Option<Group>> {
-    query(connection, "identifier = ?", identifier)
+    let Some(id) = conversation_by_identifier(connection, identifier)? else {
+        return Ok(None);
+    };
+    get(connection, id)
 }
 
 pub fn get(connection: &Connection, id: i64) -> Result<Option<Group>> {
-    query(connection, "id = ?", id)
-}
-
-fn query(
-    connection: &Connection,
-    condition: &str,
-    value: impl rusqlite::ToSql,
-) -> Result<Option<Group>> {
-    let statement = format!("SELECT id, identifier, admin FROM groups WHERE {condition}");
-    let group = connection.query_row(&statement, [value], |row| {
+    let statement =
+        "SELECT id, identifier, admin FROM groups JOIN conversations USING (id)
+         WHERE id = ?";
+    let group = connection.query_row(statement, [id], |row| {
         Ok(Group {
             id: row.get(0)?,
             identifier: row.get(1)?,
@@ -42,21 +52,32 @@ fn query(
 }
 
 pub fn create(connection: &Connection, name: &str, contacts: &[i64]) -> Result<i64> {
-    let id = insert(connection, rand::random(), name, None)?;
+    let conversation = SharedConversation {
+        identifier: rand::random(),
+        name: name.to_owned(),
+        is_hidden: false,
+        timer: settings(connection)?.default_timer,
+    };
+    let id = insert(connection, &conversation, None)?;
+    let own_person = conversation.identifier;
+    for device in devices(connection, None)? {
+        insert_member(connection, id, own_person, &device)?;
+    }
     add(connection, id, contacts)?;
     Ok(id)
 }
 
-pub fn add(connection: &Connection, id: i64, contacts: &[i64]) -> Result<()> {
+pub fn add(connection: &Connection, id: i64, conversations: &[i64]) -> Result<()> {
     require_admin(connection, id)?;
-    for contact_id in contacts {
-        let contact = contact(connection, *contact_id)?;
-        let identity = contact.identity.ok_or(Error::NotConnected)?;
-        connection.execute(
-            "INSERT OR IGNORE INTO members (group_id, identity, name, contact)
-             VALUES (?, ?, ?, ?)",
-            params![id, identity, contact.name, contact.id],
-        )?;
+    for conversation in conversations {
+        let added = devices(connection, Some(*conversation))?;
+        if added.is_empty() {
+            return Err(Error::NotConnected);
+        }
+        let person = rand::random();
+        for device in added {
+            insert_member(connection, id, person, &device)?;
+        }
     }
     if members(connection, id)?.len() > MAX_MEMBERS {
         return Err(Error::TooLarge);
@@ -64,64 +85,122 @@ pub fn add(connection: &Connection, id: i64, contacts: &[i64]) -> Result<()> {
     announce(connection, id)
 }
 
+fn insert_member(
+    connection: &Connection,
+    id: i64,
+    person: Identifier,
+    device: &Contact,
+) -> Result<()> {
+    connection.execute(
+        "INSERT OR IGNORE INTO members (group_id, identity, person, name, contact)
+         VALUES (?, ?, ?, ?, ?)",
+        params![id, device.identity, person, device.name, device.id],
+    )?;
+    Ok(())
+}
+
+pub fn add_device(connection: &Connection, device: &Contact) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "SELECT DISTINCT groups.id, person FROM groups
+         JOIN members ON group_id = groups.id
+         JOIN contacts ON contacts.id = members.contact
+         WHERE admin IS NULL AND conversation = ?",
+    )?;
+    let mut memberships: Vec<(i64, Identifier)> = statement
+        .query_map([device.conversation], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if device.is_own_device() {
+        let mut statement = connection.prepare_cached(
+            "SELECT id, identifier FROM groups JOIN conversations USING (id)
+             WHERE admin IS NULL",
+        )?;
+        memberships = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+
+    for (id, person) in memberships {
+        insert_member(connection, id, person, device)?;
+        announce(connection, id)?;
+    }
+    Ok(())
+}
+
 pub fn remove(connection: &Connection, id: i64, contact: i64) -> Result<()> {
     let group = require_admin(connection, id)?;
-    remove_member(connection, id, contact)?;
+    let removed = remove_person(connection, id, contact)?;
     let content = Content::Group {
         group: group.identifier,
         name: String::new(),
+        timer: 0,
         members: Vec::new(),
     };
-    send(connection, contact, content)?;
+    for device in removed {
+        send(connection, device, content.clone())?;
+    }
     announce(connection, id)
+}
+
+pub fn remove_identity(connection: &Connection, identity: &[u8]) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "SELECT group_id FROM members JOIN groups ON groups.id = group_id
+         WHERE admin IS NULL AND identity = ?",
+    )?;
+    let led: Vec<i64> = statement
+        .query_map([identity], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in led {
+        connection.execute(
+            "DELETE FROM members WHERE group_id = ? AND identity = ?",
+            params![id, identity],
+        )?;
+        announce(connection, id)?;
+    }
+    Ok(())
 }
 
 pub fn leave(connection: &Connection, id: i64) -> Result<()> {
     let group = get(connection, id)?.ok_or(Error::UnknownConversation)?;
     for contact in connected_members(connection, id)? {
-        send(
-            connection,
-            contact,
-            Content::LeaveGroup {
-                group: group.identifier,
-            },
-        )?;
+        let group = group.identifier;
+        send(connection, contact.id, Content::LeaveGroup { group })?;
     }
     connection.execute("DELETE FROM conversations WHERE id = ?", [id])?;
     Ok(())
 }
 
-pub fn connected_members(connection: &Connection, id: i64) -> Result<Vec<i64>> {
+pub fn connected_members(connection: &Connection, id: i64) -> Result<Vec<Contact>> {
     let mut statement = connection.prepare_cached(
         "SELECT contact FROM members JOIN contacts ON contacts.id = contact
          WHERE group_id = ? AND state = 'connected'",
     )?;
-    let contacts = statement.query_map([id], |row| row.get(0))?;
-    Ok(contacts.collect::<rusqlite::Result<_>>()?)
+    let ids: Vec<i64> = statement
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    ids.into_iter().map(|id| contact(connection, id)).collect()
 }
 
-pub fn has_member(connection: &Connection, id: i64, contact: i64) -> Result<bool> {
-    Ok(connected_members(connection, id)?.contains(&contact))
+pub fn has_member(connection: &Connection, id: i64, contact: &Contact) -> Result<bool> {
+    let members = connected_members(connection, id)?;
+    Ok(members
+        .iter()
+        .any(|member| member.identity == contact.identity))
 }
 
 pub fn receive_update(
     connection: &Connection,
-    sender: i64,
-    identifier: Identifier,
-    name: &str,
-    listed: Vec<Member>,
+    sender: &Contact,
+    conversation: &SharedConversation,
+    listed: &[Member],
 ) -> Result<()> {
-    let known = find(connection, &identifier)?;
-    if known
-        .as_ref()
-        .is_some_and(|group| group.admin != Some(sender))
-    {
+    let known = find(connection, &conversation.identifier)?;
+    if known.as_ref().is_some_and(|group| !group.is_led_by(sender)) {
         return Ok(());
     }
 
     let own = own_identity(connection)?.identity_key().serialize();
     let is_member = listed.iter().any(|member| *member.identity == *own);
-    if !is_member || listed.len() > MAX_MEMBERS {
+    if !is_member || listed.len() > MAX_MEMBERS + 1 {
         if let Some(group) = known {
             connection.execute("DELETE FROM members WHERE group_id = ?", [group.id])?;
         }
@@ -130,21 +209,14 @@ pub fn receive_update(
 
     let id = match known {
         Some(group) => group.id,
-        None => insert(connection, identifier, name, Some(sender))?,
+        None => insert(connection, conversation, sender.identity.as_deref())?,
     };
-    let admin = contact(connection, sender)?;
-    let admin = Member {
-        identity: admin.identity.ok_or(Error::NotConnected)?,
-        name: admin.name,
-    };
-    let others: Vec<Member> = listed
-        .into_iter()
-        .chain([admin])
+    let others: Vec<&Member> = listed
+        .iter()
         .filter(|member| *member.identity != *own)
         .collect();
-
     let current = members(connection, id)?;
-    for member in &current {
+    for KnownMember { member, .. } in &current {
         if !others.iter().any(|other| other.identity == member.identity) {
             connection.execute(
                 "DELETE FROM members WHERE group_id = ? AND identity = ?",
@@ -153,11 +225,18 @@ pub fn receive_update(
         }
     }
     for member in others {
-        if !current
+        let is_known = current
             .iter()
-            .any(|known| known.identity == member.identity)
-        {
-            meet(connection, id, identifier, sender, &own, &member)?;
+            .any(|known| known.member.identity == member.identity);
+        if !is_known {
+            meet(
+                connection,
+                id,
+                conversation.identifier,
+                sender,
+                &own,
+                member,
+            )?;
         }
     }
     Ok(())
@@ -167,7 +246,7 @@ fn meet(
     connection: &Connection,
     id: i64,
     group: Identifier,
-    admin: i64,
+    admin: &Contact,
     own: &[u8],
     member: &Member,
 ) -> Result<()> {
@@ -175,56 +254,84 @@ fn meet(
         connected_contact(connection, &member.identity)?.map(|contact| contact.id);
     let invites = known.is_none() && *own < *member.identity;
     let contact = if invites {
-        let (contact, secret) =
-            create_invite(connection, &member.name, Some(&member.identity))?;
+        let secret = Secret::random();
+        let server = pick_mailbox(connection)?;
+        let contact = invite(
+            connection,
+            &NewContact {
+                conversation: Some(hidden_conversation(connection, &member.name)?),
+                name: &member.name,
+                side: Side::Inviter,
+                secret,
+                server: &server,
+                identity: Some(&member.identity),
+                is_synced: false,
+            },
+        )?;
         let introduction = Content::Introduction {
             group,
             to: member.identity.clone(),
             secret: secret.0,
+            server,
         };
-        send(connection, admin, introduction)?;
+        send(connection, admin.id, introduction)?;
         Some(contact)
     } else {
         known
     };
 
     connection.execute(
-        "INSERT INTO members (group_id, identity, name, contact) VALUES (?, ?, ?, ?)",
-        params![id, member.identity, member.name, contact],
+        "INSERT INTO members (group_id, identity, person, name, contact)
+         VALUES (?, ?, ?, ?, ?)",
+        params![id, member.identity, member.person, member.name, contact],
     )?;
     Ok(())
 }
 
-pub fn create_invite(
-    connection: &Connection,
-    name: &str,
-    identity: Option<&[u8]>,
-) -> Result<(i64, Secret)> {
-    let secret = Secret::random();
-    let id = create_contact(connection, name, Side::Inviter, secret, identity)?;
-    let card = create_card(connection, id, own_name(connection)?)?;
-    send_card(connection, &contact(connection, id)?, &card)?;
-    Ok((id, secret))
+fn hidden_conversation(connection: &Connection, name: &str) -> Result<i64> {
+    let conversation = SharedConversation {
+        identifier: rand::random(),
+        name: name.to_owned(),
+        is_hidden: true,
+        timer: 0,
+    };
+    create_conversation(connection, &conversation)
+}
+
+pub fn invite(connection: &Connection, invited: &NewContact) -> Result<i64> {
+    let id = create_contact(connection, invited)?;
+    let created = contact(connection, id)?;
+    let card = create_card(connection, id, own_name_for(connection, &created)?)?;
+    send_card(connection, &created, &card)?;
+    Ok(id)
+}
+
+pub fn own_name_for(connection: &Connection, contact: &Contact) -> Result<String> {
+    if contact.is_own_device() {
+        return text_setting(connection, "device");
+    }
+    own_name(connection)
 }
 
 pub fn forward_introduction(
     connection: &Connection,
-    sender: i64,
+    sender: &Contact,
     identifier: Identifier,
     to: &[u8],
     secret: [u8; 32],
+    server: String,
 ) -> Result<()> {
     let Some(group) = find(connection, &identifier)? else {
         return Ok(());
     };
     let recipient = connected_contact(connection, to)?;
-    let from = contact(connection, sender)?.identity;
-    let (Some(recipient), Some(from), None) = (recipient, from, group.admin) else {
+    let from = sender.identity.clone();
+    let (Some(recipient), Some(from), None) = (recipient, from, &group.admin) else {
         return Ok(());
     };
 
     let are_members = has_member(connection, group.id, sender)?
-        && has_member(connection, group.id, recipient.id)?;
+        && has_member(connection, group.id, &recipient)?;
     if !are_members {
         return Ok(());
     }
@@ -232,29 +339,41 @@ pub fn forward_introduction(
         group: identifier,
         from,
         secret,
+        server,
     };
     send(connection, recipient.id, introduced)
 }
 
 pub fn receive_introduction(
     connection: &Connection,
-    sender: i64,
+    sender: &Contact,
     identifier: Identifier,
     from: &[u8],
     secret: [u8; 32],
+    server: &str,
 ) -> Result<()> {
-    let group =
-        find(connection, &identifier)?.filter(|group| group.admin == Some(sender));
+    let group = find(connection, &identifier)?.filter(|group| group.is_led_by(sender));
     let Some(group) = group else {
         return Ok(());
     };
     let members = members(connection, group.id)?;
-    let Some(member) = members.iter().find(|member| member.identity == from) else {
+    let known = members.iter().find(|known| known.member.identity == from);
+    let Some(KnownMember { member, .. }) = known else {
         return Ok(());
     };
 
-    let secret = Secret(secret);
-    let id = create_contact(connection, &member.name, Side::Joiner, secret, Some(from))?;
+    let id = create_contact(
+        connection,
+        &NewContact {
+            conversation: Some(hidden_conversation(connection, &member.name)?),
+            name: &member.name,
+            side: Side::Joiner,
+            secret: Secret(secret),
+            server,
+            identity: Some(from),
+            is_synced: false,
+        },
+    )?;
     connection.execute(
         "UPDATE members SET contact = ? WHERE group_id = ? AND identity = ?",
         params![id, group.id, from],
@@ -264,13 +383,27 @@ pub fn receive_introduction(
 
 pub fn receive_leave(
     connection: &Connection,
-    sender: i64,
+    sender: &Contact,
     identifier: Identifier,
 ) -> Result<()> {
     let Some(group) = find(connection, &identifier)? else {
         return Ok(());
     };
-    remove_member(connection, group.id, sender)?;
+    if sender.is_own_device() {
+        connection.execute("DELETE FROM conversations WHERE id = ?", [group.id])?;
+        return Ok(());
+    }
+    let members = members(connection, group.id)?;
+    let leaving = members
+        .iter()
+        .find(|known| Some(&known.member.identity) == sender.identity.as_ref());
+    if let Some(KnownMember {
+        contact: Some(contact),
+        ..
+    }) = leaving
+    {
+        remove_person(connection, group.id, *contact)?;
+    }
     if group.admin.is_none() {
         announce(connection, group.id)?;
     }
@@ -278,30 +411,41 @@ pub fn receive_leave(
 }
 
 fn announce(connection: &Connection, id: i64) -> Result<()> {
-    let group = get(connection, id)?.ok_or(Error::UnknownConversation)?;
-    let name: String = connection.query_row(
-        "SELECT name FROM conversations WHERE id = ?",
-        [id],
-        |row| row.get(0),
-    )?;
+    let conversation = shared_conversation(connection, id)?;
+    let own = Member {
+        identity: own_identity(connection)?.identity_key().serialize().into(),
+        person: conversation.identifier,
+        name: own_name(connection)?,
+    };
+    let members = members(connection, id)?;
     let content = Content::Group {
-        group: group.identifier,
-        name,
-        members: members(connection, id)?,
+        group: conversation.identifier,
+        name: conversation.name,
+        timer: conversation.timer,
+        members: members
+            .into_iter()
+            .map(|known| known.member)
+            .chain([own])
+            .collect(),
     };
     for contact in connected_members(connection, id)? {
-        send(connection, contact, content.clone())?;
+        send(connection, contact.id, content.clone())?;
     }
     Ok(())
 }
 
-fn members(connection: &Connection, id: i64) -> Result<Vec<Member>> {
-    let mut statement = connection
-        .prepare_cached("SELECT identity, name FROM members WHERE group_id = ?")?;
+fn members(connection: &Connection, id: i64) -> Result<Vec<KnownMember>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT identity, person, name, contact FROM members WHERE group_id = ?",
+    )?;
     let members = statement.query_map([id], |row| {
-        Ok(Member {
-            identity: row.get(0)?,
-            name: row.get(1)?,
+        Ok(KnownMember {
+            member: Member {
+                identity: row.get(0)?,
+                person: row.get(1)?,
+                name: row.get(2)?,
+            },
+            contact: row.get(3)?,
         })
     })?;
     Ok(members.collect::<rusqlite::Result<_>>()?)
@@ -309,24 +453,33 @@ fn members(connection: &Connection, id: i64) -> Result<Vec<Member>> {
 
 fn insert(
     connection: &Connection,
-    identifier: Identifier,
-    name: &str,
-    admin: Option<i64>,
+    conversation: &SharedConversation,
+    admin: Option<&[u8]>,
 ) -> Result<i64> {
-    let id = create_conversation(connection, name)?;
+    let id = create_conversation(connection, conversation)?;
     connection.execute(
-        "INSERT INTO groups (id, identifier, admin) VALUES (?, ?, ?)",
-        params![id, identifier, admin],
+        "INSERT INTO groups (id, admin) VALUES (?, ?)",
+        params![id, admin],
     )?;
     Ok(id)
 }
 
-fn remove_member(connection: &Connection, id: i64, contact: i64) -> Result<()> {
-    connection.execute(
-        "DELETE FROM members WHERE group_id = ? AND contact = ?",
-        params![id, contact],
+fn remove_person(connection: &Connection, id: i64, member: i64) -> Result<Vec<i64>> {
+    let mut statement = connection.prepare_cached(
+        "DELETE FROM members WHERE group_id = ?1 AND person IN
+         (SELECT person FROM members WHERE group_id = ?1 AND contact = ?2)
+         RETURNING contact",
     )?;
-    Ok(())
+    let removed: Vec<Option<i64>> = statement
+        .query_map([id, member], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut connected = Vec::new();
+    for id in removed.into_iter().flatten() {
+        if contact(connection, id)?.state == ContactState::Connected {
+            connected.push(id);
+        }
+    }
+    Ok(connected)
 }
 
 fn require_admin(connection: &Connection, id: i64) -> Result<Group> {

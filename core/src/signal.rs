@@ -163,16 +163,18 @@ pub fn decrypt(connection: &Connection, contact: i64, sealed: &[u8]) -> Result<V
     Ok(plain)
 }
 
-pub fn safety_number(connection: &Connection, identity: &[u8]) -> Result<String> {
-    let own = *own_identity(connection)?.identity_key();
-    let other = IdentityKey::decode(identity)?;
+pub fn safety_number(own: &[Vec<u8>], other: &[Vec<u8>]) -> Result<String> {
+    let first_key = |identities: &[Vec<u8>]| -> Result<IdentityKey> {
+        let first = identities.first().ok_or(Error::NotConnected)?;
+        Ok(IdentityKey::decode(first)?)
+    };
     let fingerprint = Fingerprint::new(
         FINGERPRINT_VERSION,
         FINGERPRINT_ITERATIONS,
-        &own.serialize(),
-        &own,
-        identity,
-        &other,
+        &own.concat(),
+        &first_key(own)?,
+        &other.concat(),
+        &first_key(other)?,
     )
     .map_err(|_| Error::InvalidMessage)?;
     fingerprint

@@ -2,30 +2,40 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
+use latchat_server::Mailboxes;
 use latchat_wire::{
-    Address, MAX_ACKNOWLEDGED, MAX_KEYS, Outcome, ReadKey, Request, Response, address_of,
-    read_frame, write_frame,
+    Address, FRAME_SIZE, MAX_ACKNOWLEDGED, MAX_KEYS, Outcome, ReadKey, Request, Response,
+    address_of, read_frame, write_frame,
 };
-use tokio::io::split;
+use rand::seq::IndexedRandom;
+use tokio::io::{duplex, split};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::debug;
 
-use crate::tor::{Connection, Dialer};
+use crate::tor::{Connection, Dialer, OnionService};
 use crate::{ConnectionStatus, Core, Error, Result, database, outbox};
 
 const RECEIVE_CIRCUITS: usize = 2;
 const PREPARED_CIRCUITS: usize = 16;
 const PREPARE_CHANCE: f64 = 0.02;
+const COVER_CHANCE: f64 = 0.05;
 const BULK_THRESHOLD: usize = 8;
 const MAX_IN_FLIGHT: usize = 64;
-const RECEIPT_THRESHOLD: usize = 100;
 const MAX_UNANSWERED: usize = 16;
-const MAX_FAILURES: usize = 3;
+const MAX_VISITORS: usize = 64;
+const RECEIPT_THRESHOLD: usize = 100;
+const CLEANING_TURNS: usize = 20;
+const RECEIVE_FAILURE: usize = 4;
+const SEND_FAILURE: usize = 1;
+const MAX_FAILURES: usize = 12;
 const MAX_SLOW_ANSWERS: usize = 30;
 const SLOW_ANSWER: Duration = Duration::from_secs(8);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REDIAL_DOUBLINGS: u32 = 4;
+const LOCAL_BUFFER: usize = 4 * FRAME_SIZE;
 
 #[derive(Clone, Copy)]
 pub struct Pace {
@@ -46,21 +56,30 @@ impl Default for Pace {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Route {
-    Receive(usize),
-    Send(i64),
+    Receive(String, usize),
+    Send(String, i64),
+}
+
+impl Route {
+    fn server(&self) -> &str {
+        match self {
+            Route::Receive(server, _) | Route::Send(server, _) => server,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Job {
     Put(i64),
     Take,
+    Cover,
 }
 
 enum Signal {
     Opened(Route),
-    Closed(Route),
+    Closed(Route, usize),
     Answered(Route, Job, Response, Duration),
     Retry(i64),
 }
@@ -78,11 +97,13 @@ pub struct Relay {
     signals: mpsc::UnboundedSender<Signal>,
     circuits: HashMap<Route, Circuit>,
     exchanges: JoinSet<()>,
+    hosted: HashMap<String, AbortHandle>,
     to_prepare: VecDeque<i64>,
+    redials: HashMap<i64, u32>,
     acknowledged: HashMap<Route, Vec<u64>>,
     in_flight: HashMap<i64, Route>,
     contacts: HashMap<Address, i64>,
-    instance: Option<u64>,
+    instances: HashMap<String, u64>,
     is_receiving_bulk: bool,
     unsent_receipts: usize,
     turn: usize,
@@ -99,14 +120,12 @@ pub async fn run(
 ) -> Result<()> {
     let (signals, mut incoming) = mpsc::unbounded_channel();
     let to_prepare = core.database.transact(|connection| {
-        let conversations = database::conversations(connection)?;
-        let recent = conversations
-            .iter()
-            .filter(|conversation| !conversation.is_group);
-        Ok(recent
-            .take(PREPARED_CIRCUITS)
-            .map(|recent| recent.id)
-            .collect())
+        let mut recent = Vec::new();
+        for conversation in database::conversations(connection)? {
+            recent.extend(database::devices(connection, Some(conversation.id))?);
+        }
+        let recent = recent.iter().map(|device| device.id);
+        Ok(recent.take(PREPARED_CIRCUITS).collect())
     })?;
     let mut relay = Relay {
         core,
@@ -116,11 +135,13 @@ pub async fn run(
         signals,
         circuits: HashMap::new(),
         exchanges: JoinSet::new(),
+        hosted: HashMap::new(),
         to_prepare,
+        redials: HashMap::new(),
         acknowledged: HashMap::new(),
         in_flight: HashMap::new(),
         contacts: HashMap::new(),
-        instance: None,
+        instances: HashMap::new(),
         is_receiving_bulk: false,
         unsent_receipts: 0,
         turn: 0,
@@ -147,16 +168,24 @@ pub async fn run(
 impl Relay {
     fn tick(&mut self) -> Result<Duration> {
         self.turn += 1;
-        for lane in 0..RECEIVE_CIRCUITS {
-            self.open(Route::Receive(lane));
-        }
-        self.prepare_circuit();
-
-        let due = self.core.database.transact(|connection| {
-            outbox::due(connection, self.instance, 2 * MAX_IN_FLIGHT)
+        self.clean_up()?;
+        let (servers, seeds, due) = self.core.database.transact(|connection| {
+            Ok((
+                database::read_servers(connection)?,
+                database::hosted_seeds(connection)?,
+                outbox::due(connection, 2 * MAX_IN_FLIGHT)?,
+            ))
         })?;
+
+        self.host(&seeds);
+        for server in servers {
+            for lane in 0..RECEIVE_CIRCUITS {
+                self.open(Route::Receive(server.clone(), lane));
+            }
+        }
+        self.prepare_circuit()?;
         for row in &due {
-            self.open(Route::Send(row.contact));
+            self.open(Route::Send(row.server.clone(), row.contact));
         }
 
         let has_received = self.turn.is_multiple_of(4) && self.take()?;
@@ -175,59 +204,126 @@ impl Relay {
         })
     }
 
+    fn clean_up(&self) -> Result<()> {
+        let is_thorough = self.turn.is_multiple_of(CLEANING_TURNS);
+        let has_changed = self.core.database.transact(|connection| {
+            let has_forgotten = database::forget_messages(connection)?;
+            Ok(is_thorough && database::forget_expired(connection)? || has_forgotten)
+        })?;
+        if is_thorough {
+            self.core.mailboxes.remove_expired();
+        }
+        if has_changed {
+            self.core.listener.data_changed();
+        }
+        Ok(())
+    }
+
+    fn host(&mut self, seeds: &[(String, [u8; 32])]) {
+        self.hosted.retain(|address, task| {
+            let is_kept = seeds.iter().any(|(kept, _)| kept == address);
+            if !is_kept {
+                task.abort();
+            }
+            is_kept
+        });
+        for (address, seed) in seeds {
+            if self.hosted.contains_key(address) {
+                continue;
+            }
+            let hosting = host(
+                self.core.mailboxes.clone(),
+                self.dialer.clone(),
+                *seed,
+                self.pace.retry,
+            );
+            self.hosted
+                .insert(address.clone(), self.exchanges.spawn(hosting));
+        }
+    }
+
     fn put(&mut self, due: &[outbox::Due]) -> Result<bool> {
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             return Ok(false);
         }
-        let ready = due.iter().find(|row| {
-            !self.in_flight.contains_key(&row.id)
-                && self.is_open(Route::Send(row.contact))
+        let ready = due.iter().find_map(|row| {
+            let route = Route::Send(row.server.clone(), row.contact);
+            let is_ready = !self.in_flight.contains_key(&row.id) && self.is_open(&route);
+            is_ready.then_some((row.id, route))
         });
-        let Some(row) = ready else {
+        let Some((row, route)) = ready else {
             return Ok(false);
         };
 
-        let route = Route::Send(row.contact);
         let (address, blob) = self
             .core
             .database
-            .transact(|connection| outbox::load(connection, row.id))?;
-        let is_sent =
-            self.request(route, Request::Put { address, blob }, Job::Put(row.id));
+            .transact(|connection| outbox::load(connection, row))?;
+        let is_sent = self.request(&route, Request::Put { address, blob }, Job::Put(row));
         if is_sent {
-            self.in_flight.insert(row.id, route);
+            self.in_flight.insert(row, route);
         }
         Ok(is_sent)
     }
 
     fn take(&mut self) -> Result<bool> {
-        self.takes += 1;
-        let lane = self.takes % RECEIVE_CIRCUITS;
-        let lanes =
-            (0..RECEIVE_CIRCUITS).map(|offset| (lane + offset) % RECEIVE_CIRCUITS);
-        let open = lanes
-            .into_iter()
-            .find(|lane| self.is_open(Route::Receive(*lane)));
-        let Some(lane) = open else {
+        let mut open = self.open_routes(|route| matches!(route, Route::Receive(..)));
+        if open.is_empty() {
             return Ok(false);
-        };
+        }
+        open.sort();
+        self.takes += 1;
+        let route = open.swap_remove(self.takes % open.len());
 
-        let route = Route::Receive(lane);
-        let keys = self.keys(lane)?;
-        let waiting = self.acknowledged.entry(route).or_default();
+        let keys = self.keys(&route)?;
+        let waiting = self.acknowledged.entry(route.clone()).or_default();
         let acknowledged =
             waiting.split_off(waiting.len().saturating_sub(MAX_ACKNOWLEDGED));
-        Ok(self.request(route, Request::Take { keys, acknowledged }, Job::Take))
+        let request = Request::Take { keys, acknowledged };
+        let is_sent = self.request(&route, request, Job::Take);
+
+        let is_local = self.hosted.contains_key(route.server());
+        if is_local || rand::random_bool(COVER_CHANCE) {
+            self.send_cover();
+        }
+        Ok(is_sent)
     }
 
-    fn keys(&mut self, lane: usize) -> Result<Vec<ReadKey>> {
+    fn send_cover(&self) {
+        let open = self.open_routes(|route| {
+            matches!(route, Route::Send(..)) && !self.hosted.contains_key(route.server())
+        });
+        if let Some(route) = open.choose(&mut rand::rng()) {
+            let request = Request::Take {
+                keys: Vec::new(),
+                acknowledged: Vec::new(),
+            };
+            self.request(route, request, Job::Cover);
+        }
+    }
+
+    fn open_routes(&self, is_wanted: impl Fn(&Route) -> bool) -> Vec<Route> {
+        self.circuits
+            .iter()
+            .filter(|(route, circuit)| circuit.is_open && is_wanted(route))
+            .map(|(route, _)| route.clone())
+            .collect()
+    }
+
+    fn keys(&mut self, route: &Route) -> Result<Vec<ReadKey>> {
+        let Route::Receive(server, lane) = route else {
+            return Ok(Vec::new());
+        };
         let contacts = self
             .core
             .database
             .transact(|connection| database::contacts(connection))?;
         let mut keys = Vec::new();
         for contact in contacts {
-            if usize::from(contact.secret.0[0]) % RECEIVE_CIRCUITS != lane {
+            let own_lane = usize::from(contact.secret.0[0]) % RECEIVE_CIRCUITS;
+            let is_read_here = contact.reads_at == *server
+                || contact.moved_from.as_ref() == Some(server);
+            if !is_read_here || own_lane != *lane {
                 continue;
             }
             for key in contact.secret.read_keys(contact.side) {
@@ -237,7 +333,7 @@ impl Relay {
         }
 
         let parts = keys.len().div_ceil(MAX_KEYS).max(1);
-        let part = self.takes / RECEIVE_CIRCUITS % parts;
+        let part = rand::random_range(0..parts);
         Ok(keys
             .into_iter()
             .skip(part * MAX_KEYS)
@@ -248,7 +344,10 @@ impl Relay {
     fn handle(&mut self, signal: Signal) -> Result<()> {
         match signal {
             Signal::Opened(route) => {
-                self.failures = self.failures.saturating_sub(1);
+                self.failures = self.failures.saturating_sub(RECEIVE_FAILURE);
+                if let Route::Send(_, contact) = route {
+                    self.redials.remove(&contact);
+                }
                 if let Some(circuit) = self.circuits.get_mut(&route) {
                     circuit.is_open = true;
                 }
@@ -256,7 +355,7 @@ impl Relay {
                     .listener
                     .connection_changed(ConnectionStatus::Online);
             }
-            Signal::Closed(route) => self.close(route)?,
+            Signal::Closed(route, failure) => self.close(route, failure)?,
             Signal::Retry(row) => {
                 self.in_flight.remove(&row);
             }
@@ -268,8 +367,8 @@ impl Relay {
         Ok(())
     }
 
-    fn close(&mut self, route: Route) -> Result<()> {
-        self.failures += 1;
+    fn close(&mut self, route: Route, failure: usize) -> Result<()> {
+        self.failures += failure;
         if self.failures >= MAX_FAILURES {
             self.use_next_bridge()?;
         }
@@ -277,7 +376,7 @@ impl Relay {
         self.circuits.remove(&route);
         self.acknowledged.remove(&route);
         self.in_flight.retain(|_, used| *used != route);
-        if let Route::Send(contact) = route {
+        if let Route::Send(_, contact) = route {
             self.to_prepare.push_back(contact);
         }
 
@@ -308,11 +407,18 @@ impl Relay {
     }
 
     fn answer(&mut self, route: Route, job: Job, response: Response) -> Result<()> {
-        self.instance = Some(response.instance);
+        let server = route.server().to_owned();
+        let known = self.instances.insert(server.clone(), response.instance);
+        if known != Some(response.instance) {
+            self.core.database.transact(|connection| {
+                outbox::resend_after_restart(connection, &server, response.instance)
+            })?;
+        }
+
         match (job, response.outcome) {
             (Job::Put(row), Outcome::Stored) => {
                 self.core.database.transact(|connection| {
-                    outbox::mark_stored(connection, row, response.instance)
+                    outbox::mark_stored(connection, row, &server, response.instance)
                 })?;
                 self.in_flight.remove(&row);
                 self.core.listener.data_changed();
@@ -341,6 +447,7 @@ impl Relay {
                 }
             }
             (Job::Take, _) => self.is_receiving_bulk = false,
+            (Job::Cover, _) => {}
         }
         Ok(())
     }
@@ -357,6 +464,9 @@ impl Relay {
                 Err(error @ (Error::Database(_) | Error::Storage)) => return Err(error),
                 Err(_) | Ok(()) => self.unsent_receipts += 1,
             }
+            self.core.database.transact(|connection| {
+                database::finish_move(connection, *contact, route.server())
+            })?;
         }
         self.acknowledged.entry(route).or_default().push(id);
         Ok(())
@@ -369,23 +479,31 @@ impl Relay {
             .transact(|connection| outbox::send_receipts(connection))
     }
 
-    fn prepare_circuit(&mut self) {
+    fn prepare_circuit(&mut self) -> Result<()> {
         if !rand::random_bool(PREPARE_CHANCE) {
-            return;
+            return Ok(());
         }
-        if let Some(contact) = self.to_prepare.pop_front() {
-            self.open(Route::Send(contact));
+        let Some(id) = self.to_prepare.pop_front() else {
+            return Ok(());
+        };
+        let contact = self
+            .core
+            .database
+            .transact(|connection| database::contact(connection, id));
+        if let Ok(contact) = contact {
+            self.open(Route::Send(contact.writes_to, id));
         }
+        Ok(())
     }
 
-    fn is_open(&self, route: Route) -> bool {
+    fn is_open(&self, route: &Route) -> bool {
         self.circuits
-            .get(&route)
+            .get(route)
             .is_some_and(|circuit| circuit.is_open)
     }
 
-    fn request(&self, route: Route, request: Request, job: Job) -> bool {
-        let circuit = self.circuits.get(&route);
+    fn request(&self, route: &Route, request: Request, job: Job) -> bool {
+        let circuit = self.circuits.get(route);
         circuit.is_some_and(|circuit| circuit.requests.try_send((request, job)).is_ok())
     }
 
@@ -395,7 +513,7 @@ impl Relay {
         }
         let (requests, waiting) = mpsc::channel(1);
         self.circuits.insert(
-            route,
+            route.clone(),
             Circuit {
                 requests,
                 is_open: false,
@@ -404,27 +522,85 @@ impl Relay {
 
         let dialer = self.dialer.clone();
         let signals = self.signals.clone();
-        let delay = self.pace.retry;
+        let delay = self.redial_delay(&route);
+        let is_local = self.hosted.contains_key(route.server());
+        let mailboxes = is_local.then(|| self.core.mailboxes.clone());
         self.exchanges.spawn(async move {
-            match dialer.dial().await {
+            let dialed = match mailboxes {
+                Some(mailboxes) => Ok(connect_locally(mailboxes)),
+                None => dialer.dial(route.server()).await,
+            };
+            let is_receiving = matches!(route, Route::Receive(..));
+            let mut failure = if is_receiving { RECEIVE_FAILURE } else { 0 };
+            match dialed {
                 Ok(stream) => {
-                    let _ = signals.send(Signal::Opened(route));
-                    let result = exchange(stream, route, waiting, &signals).await;
+                    let _ = signals.send(Signal::Opened(route.clone()));
+                    let result = exchange(stream, &route, waiting, &signals).await;
                     debug!("{route:?} closed: {result:?}");
                 }
                 Err(error) => {
                     debug!("{route:?} failed: {error}");
+                    if !is_receiving && !matches!(error, Error::PeerOffline) {
+                        failure = SEND_FAILURE;
+                    }
                     sleep(delay).await;
                 }
             }
-            let _ = signals.send(Signal::Closed(route));
+            let _ = signals.send(Signal::Closed(route, failure));
         });
+    }
+
+    fn redial_delay(&mut self, route: &Route) -> Duration {
+        let Route::Send(_, contact) = route else {
+            return self.pace.retry;
+        };
+        let doublings = self.redials.entry(*contact).or_default();
+        let delay = self.pace.retry * 2u32.pow(*doublings);
+        *doublings = (*doublings + 1).min(MAX_REDIAL_DOUBLINGS);
+        delay
+    }
+}
+
+fn connect_locally(mailboxes: Arc<Mailboxes>) -> Box<dyn Connection> {
+    let (near, far) = duplex(LOCAL_BUFFER);
+    tokio::spawn(async move { mailboxes.handle(far).await });
+    Box::new(near)
+}
+
+async fn host(
+    mailboxes: Arc<Mailboxes>,
+    dialer: Arc<dyn Dialer>,
+    seed: [u8; 32],
+    retry: Duration,
+) {
+    loop {
+        match dialer.host(&seed).await {
+            Ok(service) => receive_visitors(&mailboxes, service).await,
+            Err(error) => debug!("hosting failed: {error}"),
+        }
+        sleep(retry).await;
+    }
+}
+
+async fn receive_visitors(mailboxes: &Arc<Mailboxes>, mut service: OnionService) {
+    let mut visitors = JoinSet::new();
+    loop {
+        tokio::select! {
+            stream = service.streams.next(), if visitors.len() < MAX_VISITORS => {
+                let Some(stream) = stream else {
+                    return;
+                };
+                let mailboxes = mailboxes.clone();
+                visitors.spawn(async move { mailboxes.handle(stream).await });
+            }
+            Some(_) = visitors.join_next() => {}
+        }
     }
 }
 
 async fn exchange(
     stream: Box<dyn Connection>,
-    route: Route,
+    route: &Route,
     mut waiting: mpsc::Receiver<(Request, Job)>,
     signals: &mpsc::UnboundedSender<Signal>,
 ) -> Result<()> {
@@ -447,7 +623,7 @@ async fn exchange(
             let duration = sent_at.elapsed();
             debug!("{route:?} answered after {duration:?}");
             signals
-                .send(Signal::Answered(route, job, response, duration))
+                .send(Signal::Answered(route.clone(), job, response, duration))
                 .map_err(|_| Error::Offline)?;
         }
         Err::<(), Error>(Error::Offline)

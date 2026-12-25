@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import uniffi.latchat.CallState
 import uniffi.latchat.CallStatus
@@ -37,9 +38,8 @@ class ConnectionService : Service() {
         show(latchat.connection.value, null)
         wakeLock.acquire()
         scope.launch {
-            combine(latchat.connection, latchat.call, ::Pair).collect { (status, call) ->
-                show(status, call)
-            }
+            combine(latchat.connection, latchat.call, latchat.isLocked, ::Triple)
+                .collect { (status, call) -> show(status, call) }
         }
         scope.launch(Dispatchers.IO) { connect() }
     }
@@ -53,6 +53,7 @@ class ConnectionService : Service() {
     }
 
     private suspend fun connect() {
+        latchat.isLocked.first { latchat.unlockWithoutPrompt() || !it }
         try {
             latchat.core.connect()
         } catch (error: LatchatException) {
@@ -61,7 +62,9 @@ class ConnectionService : Service() {
     }
 
     private fun show(status: ConnectionStatus, call: CallStatus?) {
-        val notification = notifications.connection(describe(status))
+        val isClosed = latchat.vault.lock != Lock.NONE && latchat.settings.value == null
+        val text = if (isClosed) getString(R.string.closed) else describe(status)
+        val notification = notifications.connection(text)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(CONNECTION_NOTIFICATION, notification)
             return
@@ -100,7 +103,10 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pending = goAsync()
         context.latchat.scope.launch {
-            if (context.latchat.core.hasBridges()) ConnectionService.start(context)
+            val application = context.latchat
+            val isClosed = !application.unlockWithoutPrompt()
+            val isUsed = isClosed || application.core.hasBridges()
+            if (isUsed) ConnectionService.start(context)
             pending.finish()
         }
     }

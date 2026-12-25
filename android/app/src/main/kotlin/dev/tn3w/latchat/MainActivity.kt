@@ -4,8 +4,10 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -24,6 +26,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -44,11 +48,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (!BuildConfig.DEBUG) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
         if (savedInstanceState == null) opened.value = intent
-        setContent { Theme { Surface { App(opened) } } }
+        setContent { Theme { Surface { Protected { App(opened) } } } }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -58,16 +59,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        setForeground(true)
+        latchat.enterForeground()
     }
 
     override fun onStop() {
-        setForeground(false)
+        latchat.leaveForeground()
         super.onStop()
-    }
-
-    private fun setForeground(isForeground: Boolean) {
-        latchat.scope.launch { latchat.core.setForeground(isForeground) }
     }
 }
 
@@ -84,8 +81,46 @@ private fun Theme(content: @Composable () -> Unit) {
     MaterialTheme(colors, content = content)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun Protected(content: @Composable () -> Unit) {
+    val application = LocalContext.current.latchat
+    val window = LocalActivity.current?.window
+    val settings by application.settings.collectAsState()
+    val hidesScreen = !BuildConfig.DEBUG && settings?.allowsScreenshots != true
+    LaunchedEffect(hidesScreen) {
+        val flag = WindowManager.LayoutParams.FLAG_SECURE
+        window?.setFlags(if (hidesScreen) flag else 0, flag)
+    }
+
+    val allowsLearning = settings?.allowsKeyboardLearning == true
+    InterceptPlatformTextInput(
+        interceptor = { request, next ->
+            next.startInputMethod { information ->
+                request.createInputConnection(information).also {
+                    if (!allowsLearning) {
+                        information.imeOptions = information.imeOptions or
+                            EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                    }
+                }
+            }
+        },
+        content = content,
+    )
+}
+
 @Composable
 private fun App(opened: MutableStateFlow<Intent?>) {
+    val application = LocalContext.current.latchat
+    val isLocked by application.isLocked.collectAsState()
+    val call by application.call.collectAsState()
+
+    if (isLocked) UnlockScreen() else Unlocked(opened)
+    call?.let { CallScreen(it) }
+}
+
+@Composable
+private fun Unlocked(opened: MutableStateFlow<Intent?>) {
     val application = LocalContext.current.latchat
     var isReady by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(Unit) {
@@ -104,7 +139,6 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
     val context = LocalContext.current
     val navigation = rememberNavController()
     val intent by opened.collectAsState()
-    val call by context.latchat.call.collectAsState()
 
     LaunchedEffect(Unit) { ConnectionService.start(context) }
     LaunchedEffect(intent) {
@@ -116,7 +150,6 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
     }
 
     Screens(navigation)
-    call?.let { CallScreen(it) }
 }
 
 @Composable
@@ -132,6 +165,11 @@ private fun Screens(navigation: NavHostController) {
             InviteScreen(entry.arguments?.getString("received"), back)
         }
         composable("bridges") { SetupScreen(back) }
+        composable("settings") { SettingsScreen(back, navigation::navigate) }
+        composable("key") { KeyScreen(back) }
+        composable("devices") { DevicesScreen(back) }
+        composable("servers") { ServersScreen(back) }
+        composable("lock") { LockSettingsScreen(back) }
         composable("group") { NewGroupScreen(back) }
         composable("chat/{id}", id) { entry ->
             ChatScreen(entry.arguments!!.getLong("id"), back, navigation::navigate)
