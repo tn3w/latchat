@@ -133,14 +133,17 @@ pub fn hash(blob: &[u8]) -> Identifier {
         .expect("a digest is longer than an identifier")
 }
 
-pub fn due(connection: &Connection, limit: usize) -> Result<Vec<Due>> {
+pub fn due(connection: &Connection, limit_per_contact: usize) -> Result<Vec<Due>> {
     let mut statement = connection.prepare_cached(
-        "SELECT outbox.id, contact, writes_to
-         FROM outbox JOIN contacts ON contacts.id = contact
-         WHERE stored_at IS NULL OR stored_at < ? ORDER BY outbox.id LIMIT ?",
+        "SELECT id, contact, writes_to FROM (
+             SELECT outbox.id, contact, writes_to, row_number()
+                 OVER (PARTITION BY contact ORDER BY outbox.id) AS position
+             FROM outbox JOIN contacts ON contacts.id = contact
+             WHERE stored_at IS NULL OR stored_at < ?
+         ) WHERE position <= ? ORDER BY position, id",
     )?;
     let oldest = now() - STORED_LIFETIME;
-    let rows = statement.query_map(params![oldest, limit as i64], |row| {
+    let rows = statement.query_map(params![oldest, limit_per_contact as i64], |row| {
         Ok(Due {
             id: row.get(0)?,
             contact: row.get(1)?,

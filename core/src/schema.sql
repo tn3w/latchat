@@ -106,6 +106,7 @@ CREATE TABLE outbox (
 );
 
 CREATE INDEX outbox_message ON outbox (message);
+CREATE INDEX outbox_contact ON outbox (contact, stored_at);
 
 CREATE TABLE receipts (
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,

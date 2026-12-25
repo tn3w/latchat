@@ -184,7 +184,7 @@ impl Relay {
             Ok((
                 database::read_servers(connection)?,
                 database::hosted_seeds(connection)?,
-                outbox::due(connection, 2 * MAX_IN_FLIGHT)?,
+                outbox::due(connection, MAX_UNANSWERED)?,
             ))
         })?;
 
@@ -211,7 +211,7 @@ impl Relay {
         if self.core.is_talking() {
             return Ok(self.pace.talking);
         }
-        if due.len() > BULK_THRESHOLD || self.is_receiving_bulk {
+        if self.is_sending_bulk(&due) || self.is_receiving_bulk {
             return Ok(self.pace.bulk);
         }
         let is_foreground = *self.is_foreground.borrow();
@@ -281,6 +281,14 @@ impl Relay {
                 Err(_) => sleep(retry).await,
             }
         }));
+    }
+
+    fn is_sending_bulk(&self, due: &[outbox::Due]) -> bool {
+        let is_sendable = |row: &&outbox::Due| {
+            let route = self.senders.get(&(row.server.clone(), row.contact));
+            route.is_some_and(|route| self.is_open(route))
+        };
+        due.iter().filter(is_sendable).count() > BULK_THRESHOLD
     }
 
     fn put(&mut self, due: &[outbox::Due]) -> Result<bool> {

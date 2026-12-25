@@ -485,6 +485,30 @@ async fn phones_talk_without_any_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_offline_contact_does_not_hold_up_the_others() {
+    let server = Server::start("127.0.0.1:0").await;
+    let network = server.network();
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let carol = Phone::new("Carol");
+    let carol_online = carol.connect(&network);
+    carol.use_only_hidden_service();
+    let (to_bob, _) = introduce(&alice, &bob).await;
+    let (to_carol, _) = introduce(&alice, &carol).await;
+
+    carol_online.abort();
+    let file = vec![1; 1024 * 1024];
+    let mime = "application/octet-stream".into();
+    alice
+        .app
+        .send_file(to_carol, "large.bin".into(), mime, file)
+        .unwrap();
+    alice.app.send_text(to_bob, "Still here".into()).unwrap();
+    eventually("Bob gets his message", || alice.is_delivered(to_bob)).await;
+    assert!(!alice.is_delivered(to_carol));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn contacts_follow_to_another_server() {
     let old = Server::start("127.0.0.1:0").await;
     let new = Server::start("127.0.0.1:0").await;
