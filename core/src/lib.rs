@@ -951,6 +951,12 @@ impl Core {
             .expect("no code panics while it holds the call")
     }
 
+    fn is_talking(&self) -> bool {
+        self.call()
+            .as_ref()
+            .is_some_and(|call| call.status.state == CallState::Connected)
+    }
+
     fn begin_call(
         &self,
         id: Identifier,

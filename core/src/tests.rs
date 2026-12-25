@@ -20,6 +20,7 @@ use crate::{
 const FAST: Pace = Pace {
     foreground: Duration::from_millis(5),
     background: Duration::from_millis(5),
+    talking: Duration::from_millis(5),
     bulk: Duration::from_millis(1),
     retry: Duration::from_millis(50),
 };

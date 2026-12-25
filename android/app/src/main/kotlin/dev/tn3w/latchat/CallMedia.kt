@@ -210,6 +210,7 @@ private class Camera(
     fun close() {
         handler.post {
             device?.close()
+            encoder.stop()
             encoder.release()
             worker.quitSafely()
         }

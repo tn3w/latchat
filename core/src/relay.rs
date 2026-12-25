@@ -42,6 +42,7 @@ const LOCAL_BUFFER: usize = 4 * FRAME_SIZE;
 pub struct Pace {
     pub foreground: Duration,
     pub background: Duration,
+    pub talking: Duration,
     pub bulk: Duration,
     pub retry: Duration,
 }
@@ -51,6 +52,7 @@ impl Default for Pace {
         Self {
             foreground: Duration::from_millis(500),
             background: Duration::from_secs(10),
+            talking: Duration::from_secs(2),
             bulk: Duration::from_millis(50),
             retry: Duration::from_secs(10),
         }
@@ -195,6 +197,9 @@ impl Relay {
             self.take()?;
         }
 
+        if self.core.is_talking() {
+            return Ok(self.pace.talking);
+        }
         if due.len() > BULK_THRESHOLD || self.is_receiving_bulk {
             return Ok(self.pace.bulk);
         }
