@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const FRAME_SIZE: usize = 4096;
+pub const TOR_CELL_SIZE: usize = 498;
+pub const TLS_OVERHEAD: usize = 22;
+pub const FRAME_SIZE: usize = 8 * TOR_CELL_SIZE - TLS_OVERHEAD;
 pub const BLOB_SIZE: usize = FRAME_SIZE - 96;
 pub const MAX_KEYS: usize = 90;
 pub const MAX_ACKNOWLEDGED: usize = 100;

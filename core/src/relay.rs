@@ -27,6 +27,7 @@ const PREPARE_CHANCE: f64 = 0.02;
 const MAX_IN_FLIGHT: usize = 128;
 const MAX_UNANSWERED: usize = 32;
 const MAX_UNANSWERED_POLLS: usize = 4;
+const MAX_FRAMES_UNDERWAY: usize = 5;
 const MAX_VISITORS: usize = 256;
 const MAX_FAILURES: usize = 2;
 const USUAL_EFFORT: u32 = 16;
@@ -36,7 +37,7 @@ const LOCAL_BUFFER: usize = 64 * 1024;
 const CALL_SLOWDOWN: u32 = 4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
-const BRIDGE_CHANGE_PAUSE: Duration = Duration::from_secs(10 * 60);
+const BRIDGE_CHANGE_PAUSE: Duration = Duration::from_secs(3 * 60);
 const UNUSED_CIRCUIT_LIFETIME: Duration = Duration::from_secs(3 * 60);
 const LEAVING_DELAY: Duration = Duration::from_secs(3 * 60);
 const CALL_START_DELAY: Duration = Duration::from_secs(15);
@@ -304,6 +305,10 @@ impl Relay {
                 self.open(Route::Receive(server, lane));
             }
         }
+        if self.is_line_full() {
+            return Ok(());
+        }
+
         let mut idle = self
             .idle_routes(|route| matches!(route, Route::Receive(_, of) if *of == lane));
         idle.sort();
@@ -345,7 +350,7 @@ impl Relay {
             .into_iter()
             .partition(|row| self.servers.is_hosted(&row.server));
         while self.put(&local)? {}
-        if !self.put(&remote)? {
+        if !self.is_line_full() && !self.put(&remote)? {
             self.send_cover();
         }
         Ok(())
@@ -406,7 +411,10 @@ impl Relay {
             .call_host
             .as_ref()
             .is_some_and(|task| !task.is_finished());
-        if is_preparing || !*self.is_foreground.borrow() || self.core.has_call_host() {
+        let is_needed = *self.is_foreground.borrow()
+            && self.core.call().is_none()
+            && !self.core.has_call_host();
+        if is_preparing || !is_needed {
             return;
         }
         let core = self.core.clone();
@@ -581,12 +589,14 @@ impl Relay {
         match signal {
             Signal::Opened(route, challenge) => {
                 self.redials.remove(route.server());
+                let is_shared = self.servers.is_shared(route.server());
+                let effort = if is_shared { USUAL_EFFORT } else { 0 };
                 if let Some(circuit) = self.circuits.get_mut(&route) {
                     circuit.is_open = true;
                     circuit.puzzle = challenge.map(|challenge| Puzzle {
                         challenge,
                         number: 0,
-                        effort: USUAL_EFFORT,
+                        effort,
                     });
                     circuit.proof = challenge.is_none().then(Proof::default);
                 }
@@ -816,6 +826,15 @@ impl Relay {
         self.circuits
             .get(route)
             .is_some_and(|circuit| circuit.is_open)
+    }
+
+    fn is_line_full(&self) -> bool {
+        let remote = self
+            .circuits
+            .iter()
+            .filter(|(route, _)| !self.servers.is_hosted(route.server()));
+        let underway: usize = remote.map(|(_, circuit)| circuit.unanswered).sum();
+        underway >= MAX_FRAMES_UNDERWAY
     }
 
     fn request(&mut self, route: &Route, request: Request, job: Job) -> bool {

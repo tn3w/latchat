@@ -22,7 +22,7 @@ use tor_cell::relaycell::msg::Connected;
 use tor_config::{ExplicitOrAuto, Reconfigure};
 use tor_guardmgr::{ExternalActivity, VanguardMode};
 use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
-use tor_hsservice::config::OnionServiceConfigBuilder;
+use tor_hsservice::config::{OnionServiceConfigBuilder, TokenBucketConfig};
 use tor_hsservice::{RunningOnionService, handle_rend_requests};
 use tor_keymgr::config::ArtiKeystoreKind;
 use tor_llcrypto::pk::ed25519::{ExpandedKeypair, Keypair};
@@ -42,6 +42,9 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 const DEAD_BRIDGE_TIMEOUT: Duration = Duration::from_secs(20);
 const SLOW_BRIDGE_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_REACHED_PERCENT: u32 = 15;
+const VISITS_PER_SECOND: u32 = 10;
+const MAX_VISITS_AT_ONCE: u32 = 50;
+const MAX_STREAMS_PER_VISIT: u32 = 4;
 
 pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
@@ -188,7 +191,11 @@ impl Dialer for Tor {
         let nickname = format!("latchat{:032x}", rand::random::<u128>());
         let config = OnionServiceConfigBuilder::default()
             .nickname(nickname.parse().map_err(|_| Error::Offline)?)
-            .enable_pow(true)
+            .rate_limit_at_intro(Some(TokenBucketConfig::new(
+                VISITS_PER_SECOND,
+                MAX_VISITS_AT_ONCE,
+            )))
+            .max_concurrent_streams_per_circuit(MAX_STREAMS_PER_VISIT)
             .build()
             .map_err(|_| Error::Offline)?;
         let (service, requests) = self

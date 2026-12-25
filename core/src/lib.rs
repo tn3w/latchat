@@ -969,7 +969,7 @@ impl Core {
         if let Some(mailboxes) = hosted.get(address) {
             return Ok(mailboxes.clone());
         }
-        let mailboxes = Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS, 1)?);
+        let mailboxes = Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS, 0)?);
         hosted.insert(address.to_owned(), mailboxes.clone());
         Ok(mailboxes)
     }

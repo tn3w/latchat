@@ -17,6 +17,9 @@ pub struct Puzzle {
 
 impl Puzzle {
     pub fn solve(&self) -> Proof {
+        if self.effort == 0 {
+            return Proof::default();
+        }
         (0..)
             .filter_map(|nonce| Some((nonce, EquiX::new(&self.seed(nonce)).ok()?)))
             .flat_map(|(nonce, equix)| {
@@ -30,6 +33,9 @@ impl Puzzle {
     }
 
     pub fn accepts(&self, proof: &Proof) -> bool {
+        if self.effort == 0 {
+            return true;
+        }
         self.is_worth(proof)
             && Solution::try_from_bytes(&proof.solution).is_ok_and(|solution| {
                 equix::verify(&self.seed(proof.nonce), &solution).is_ok()
@@ -88,5 +94,11 @@ mod tests {
             assert!(!other.accepts(&proof));
         }
         assert!(!PUZZLE.accepts(&Proof::default()));
+
+        let free = Puzzle {
+            effort: 0,
+            ..PUZZLE
+        };
+        assert!(free.accepts(&free.solve()));
     }
 }

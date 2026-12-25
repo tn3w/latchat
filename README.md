@@ -43,6 +43,7 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 - **Spam** costs work: every stored blob needs the solution of an Equi-X puzzle, which takes
   a phone a moment and gains little from graphics cards or special chips. The price doubles
   with every eighth of the server that is full. The app solves puzzles in advance.
+  Calls and servers on phones ask for no puzzles, as only contacts know their addresses.
 - **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore
   and can be locked with a password (Argon2id), a fingerprint or the screen lock.
 - **Pictures and videos** are always encoded again before sending, which shrinks them and
