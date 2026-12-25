@@ -36,7 +36,7 @@ pub const DEFAULT_SERVER: &str =
 
 const PORT: u16 = 80;
 const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 20000;
-const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 const SECOND_ATTEMPT_DELAY: Duration = Duration::from_secs(8);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const STALL_TIMEOUT: Duration = Duration::from_secs(20);
