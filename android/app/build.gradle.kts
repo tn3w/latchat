@@ -162,6 +162,8 @@ dependencies {
     implementation(libs.compose.icons)
     implementation(libs.activity.compose)
     implementation(libs.navigation.compose)
+    implementation(libs.media3.effect)
+    implementation(libs.media3.transformer)
     implementation(libs.zxing.embedded)
     implementation(variantOf(libs.jna) { artifactType("aar") })
 }

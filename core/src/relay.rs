@@ -21,7 +21,10 @@ const PREPARE_CHANCE: f64 = 0.02;
 const BULK_THRESHOLD: usize = 8;
 const MAX_IN_FLIGHT: usize = 64;
 const RECEIPT_THRESHOLD: usize = 100;
+const MAX_UNANSWERED: usize = 16;
 const MAX_FAILURES: usize = 3;
+const MAX_SLOW_ANSWERS: usize = 30;
+const SLOW_ANSWER: Duration = Duration::from_secs(8);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
@@ -58,7 +61,7 @@ enum Job {
 enum Signal {
     Opened(Route),
     Closed(Route),
-    Answered(Route, Job, Response),
+    Answered(Route, Job, Response, Duration),
     Retry(i64),
 }
 
@@ -85,6 +88,7 @@ pub struct Relay {
     turn: usize,
     takes: usize,
     failures: usize,
+    slow_answers: usize,
 }
 
 pub async fn run(
@@ -122,6 +126,7 @@ pub async fn run(
         turn: 0,
         takes: 0,
         failures: 0,
+        slow_answers: 0,
     };
 
     let mut last = Instant::now();
@@ -255,8 +260,9 @@ impl Relay {
             Signal::Retry(row) => {
                 self.in_flight.remove(&row);
             }
-            Signal::Answered(route, job, response) => {
-                self.answer(route, job, response)?
+            Signal::Answered(route, job, response, duration) => {
+                self.watch_speed(duration)?;
+                self.answer(route, job, response)?;
             }
         }
         Ok(())
@@ -265,8 +271,7 @@ impl Relay {
     fn close(&mut self, route: Route) -> Result<()> {
         self.failures += 1;
         if self.failures >= MAX_FAILURES {
-            self.failures = 0;
-            self.core.use_next_bridge(&*self.dialer)?;
+            self.use_next_bridge()?;
         }
 
         self.circuits.remove(&route);
@@ -282,6 +287,24 @@ impl Relay {
             self.core.listener.connection_changed(status);
         }
         Ok(())
+    }
+
+    fn watch_speed(&mut self, duration: Duration) -> Result<()> {
+        if duration < SLOW_ANSWER {
+            self.slow_answers = self.slow_answers.saturating_sub(1);
+            return Ok(());
+        }
+        self.slow_answers += 1;
+        if self.slow_answers >= MAX_SLOW_ANSWERS {
+            self.use_next_bridge()?;
+        }
+        Ok(())
+    }
+
+    fn use_next_bridge(&mut self) -> Result<()> {
+        self.failures = 0;
+        self.slow_answers = 0;
+        self.core.use_next_bridge(&*self.dialer)
     }
 
     fn answer(&mut self, route: Route, job: Job, response: Response) -> Result<()> {
@@ -370,7 +393,7 @@ impl Relay {
         if self.circuits.contains_key(&route) {
             return;
         }
-        let (requests, waiting) = mpsc::channel(MAX_IN_FLIGHT);
+        let (requests, waiting) = mpsc::channel(1);
         self.circuits.insert(
             route,
             Circuit {
@@ -406,12 +429,13 @@ async fn exchange(
     signals: &mpsc::UnboundedSender<Signal>,
 ) -> Result<()> {
     let (mut reader, mut writer) = split(stream);
-    let (sent, mut unanswered) = mpsc::unbounded_channel();
+    let (sent, mut unanswered) = mpsc::channel(MAX_UNANSWERED);
 
     let write = async {
         while let Some((request, job)) = waiting.recv().await {
             write_frame(&mut writer, &request).await?;
             sent.send((job, Instant::now()))
+                .await
                 .map_err(|_| Error::Offline)?;
         }
         Err::<(), Error>(Error::Offline)
@@ -420,9 +444,10 @@ async fn exchange(
         while let Some((job, sent_at)) = unanswered.recv().await {
             let answer = timeout(ANSWER_TIMEOUT, read_frame(&mut reader)).await;
             let response = answer.map_err(|_| Error::Offline)??;
-            debug!("{route:?} answered after {:?}", sent_at.elapsed());
+            let duration = sent_at.elapsed();
+            debug!("{route:?} answered after {duration:?}");
             signals
-                .send(Signal::Answered(route, job, response))
+                .send(Signal::Answered(route, job, response, duration))
                 .map_err(|_| Error::Offline)?;
         }
         Err::<(), Error>(Error::Offline)

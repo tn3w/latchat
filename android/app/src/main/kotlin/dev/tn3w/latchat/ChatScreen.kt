@@ -1,36 +1,37 @@
 package dev.tn3w.latchat
 
-import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.net.Uri
-import android.provider.OpenableColumns
+import android.Manifest
 import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.GetContent
-import androidx.compose.foundation.Image
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,25 +45,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import java.io.ByteArrayOutputStream
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.delay
 import uniffi.latchat.Conversation
 import uniffi.latchat.ConversationState
 import uniffi.latchat.MessageState
 import uniffi.latchat.StoredMessage
-
-private const val MAX_FILE_SIZE = 1024 * 1024
-private const val MAX_PICTURE_SIDE = 2048
 
 @Composable
 fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
@@ -78,7 +75,11 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
         Notifications(application).cancelMessages(id)
         onDispose { application.openConversation = null }
     }
-    LaunchedEffect(messages.size) { action { it.markRead(id) } }
+    val list = rememberLazyListState()
+    LaunchedEffect(messages.size) {
+        action { it.markRead(id) }
+        list.animateScrollToItem(0)
+    }
 
     val open = conversation ?: return
     val isConnected = open.state == ConversationState.CONNECTED
@@ -97,6 +98,7 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
     ) { padding ->
         LazyColumn(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp),
+            list,
             reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -118,14 +120,35 @@ private fun CallButtons(id: Long) {
 
 @Composable
 private fun MessageField(id: Long) {
+    var recorder by remember { mutableStateOf<VoiceRecorder?>(null) }
+    val latest by rememberUpdatedState(recorder)
+    DisposableEffect(Unit) { onDispose { latest?.cancel() } }
+
+    Row(
+        Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val active = recorder
+        if (active == null) {
+            AttachButton(id)
+            TextField(id) { recorder = it }
+        } else {
+            Recording(id, active) { recorder = null }
+        }
+    }
+}
+
+@Composable
+private fun AttachButton(id: Long) {
     val application = LocalContext.current.latchat
     val action = rememberAction()
-    var text by rememberSaveable { mutableStateOf("") }
-
+    var isPreparing by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        isPreparing = true
         action { core ->
             val file = application.readAttachment(uri)
+            isPreparing = false
             if (file == null) {
                 application.toast(application.getString(R.string.file_too_large))
             } else {
@@ -134,30 +157,71 @@ private fun MessageField(id: Long) {
         }
     }
 
-    Row(
-        Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton({ picker.launch("*/*") }) {
+    IconButton({ picker.launch("*/*") }, enabled = !isPreparing) {
+        if (isPreparing) {
+            CircularProgressIndicator(Modifier.size(24.dp))
+        } else {
             Icon(Icons.Default.AttachFile, stringResource(R.string.attach))
         }
-        OutlinedTextField(
-            value = text,
-            onValueChange = { text = it },
-            placeholder = { Text(stringResource(R.string.message)) },
-            maxLines = 5,
-            modifier = Modifier.weight(1f),
-        )
-        IconButton(
-            onClick = {
-                val message = text.trim()
-                text = ""
-                action { it.sendText(id, message) }
-            },
-            enabled = text.isNotBlank(),
-        ) {
-            Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.send))
+    }
+}
+
+@Composable
+private fun RowScope.TextField(id: Long, onRecord: (VoiceRecorder) -> Unit) {
+    val context = LocalContext.current
+    val action = rememberAction()
+    var text by rememberSaveable { mutableStateOf("") }
+    val permission = rememberLauncherForActivityResult(RequestPermission()) { isGranted ->
+        if (isGranted) onRecord(VoiceRecorder(context))
+    }
+
+    OutlinedTextField(
+        value = text,
+        onValueChange = { text = it },
+        placeholder = { Text(stringResource(R.string.message)) },
+        maxLines = 5,
+        modifier = Modifier.weight(1f),
+    )
+    if (text.isBlank()) {
+        IconButton({ permission.launch(Manifest.permission.RECORD_AUDIO) }) {
+            Icon(Icons.Default.Mic, stringResource(R.string.record))
         }
+        return
+    }
+    IconButton({
+        val message = text.trim()
+        text = ""
+        action { it.sendText(id, message) }
+    }) {
+        Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.send))
+    }
+}
+
+@Composable
+private fun RowScope.Recording(id: Long, recorder: VoiceRecorder, onEnd: () -> Unit) {
+    val action = rememberAction()
+    val name = stringResource(R.string.voice_message)
+    val seconds by produceState(0L) {
+        while (true) {
+            delay(1.seconds)
+            value++
+        }
+    }
+
+    IconButton({
+        recorder.cancel()
+        onEnd()
+    }) {
+        Icon(Icons.Default.Delete, stringResource(R.string.cancel))
+    }
+    Text("$name  ${DateUtils.formatElapsedTime(seconds)}", Modifier.weight(1f))
+    IconButton({
+        onEnd()
+        action { core ->
+            recorder.finish()?.let { core.sendFile(id, "$name.ogg", "audio/ogg", it) }
+        }
+    }) {
+        Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.send))
     }
 }
 
@@ -217,12 +281,11 @@ private fun Attachment(message: StoredMessage) {
             }
         }
     }
-    val picture by produceState<ImageBitmap?>(null, message.id) {
-        if (message.mime?.startsWith("image/") != true) return@produceState
-        value = withContext(Dispatchers.IO) { decode(application.core.file(message.id)) }
+    when (message.mime?.substringBefore('/')) {
+        "image" -> Picture(message)
+        "audio" -> AudioPlayer(message)
+        "video" -> VideoPlayer(message)
     }
-
-    picture?.let { Image(it, message.text, Modifier.fillMaxWidth()) }
     Row(
         Modifier.clickable { saver.launch(message.text) },
         Arrangement.spacedBy(8.dp),
@@ -231,51 +294,4 @@ private fun Attachment(message: StoredMessage) {
         Icon(Icons.Default.Save, stringResource(R.string.save))
         Text(message.text)
     }
-}
-
-private fun decode(bytes: ByteArray): ImageBitmap? {
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    val longest = maxOf(options.outWidth, options.outHeight)
-    options.inSampleSize = longest / MAX_PICTURE_SIDE + 1
-    options.inJustDecodeBounds = false
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
-}
-
-private class AttachmentFile(val name: String, val mime: String, val bytes: ByteArray)
-
-private fun Context.readAttachment(uri: Uri): AttachmentFile? {
-    val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-    if (mime.startsWith("image/")) {
-        return AttachmentFile("picture.jpg", "image/jpeg", compressPicture(uri))
-    }
-
-    val stream = contentResolver.openInputStream(uri)
-    val bytes = stream?.use { it.readNBytes(MAX_FILE_SIZE + 1) }
-    if (bytes == null || bytes.size > MAX_FILE_SIZE) return null
-    return AttachmentFile(fileName(uri), mime, bytes)
-}
-
-private fun Context.compressPicture(uri: Uri): ByteArray {
-    val source = ImageDecoder.createSource(contentResolver, uri)
-    val picture = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-        val longest = maxOf(info.size.width, info.size.height)
-        if (longest > MAX_PICTURE_SIDE) {
-            decoder.setTargetSampleSize(longest / MAX_PICTURE_SIDE + 1)
-        }
-    }
-    return (85 downTo 5 step 10).asSequence()
-        .map { quality ->
-            val output = ByteArrayOutputStream()
-            picture.compress(Bitmap.CompressFormat.JPEG, quality, output)
-            output.toByteArray()
-        }
-        .first { it.size <= MAX_FILE_SIZE }
-}
-
-private fun Context.fileName(uri: Uri): String {
-    val columns = arrayOf(OpenableColumns.DISPLAY_NAME)
-    val cursor = contentResolver.query(uri, columns, null, null, null)
-    return cursor?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "file"
 }

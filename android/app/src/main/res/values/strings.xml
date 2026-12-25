@@ -13,6 +13,7 @@
     <string name="call_incoming">Incoming call</string>
     <string name="call_preparing">Setting up a private onion service…</string>
     <string name="call_ringing">Ringing…</string>
+    <string name="cancel">Cancel</string>
     <string name="captcha">Text in the picture</string>
     <string name="connect">Connect</string>
     <string name="connected">Connected through Tor</string>
@@ -26,7 +27,7 @@
     <string name="delete_question">Delete this and all its messages?</string>
     <string name="empty">No chats yet. Invite somebody to start.</string>
     <string name="failed">That did not work: %1$s</string>
-    <string name="file_too_large">Files can have at most 1 MB</string>
+    <string name="file_too_large">This does not fit into 1 MB or cannot be read</string>
     <string name="group_name">Group name</string>
     <string name="hang_up">Hang up</string>
     <string name="invalid_invite">This is not a valid invite</string>
@@ -50,6 +51,9 @@
     <string name="own_bridges">Own WebTunnel bridges (optional)</string>
     <string name="own_bridges_explanation">Leave this empty to get bridges automatically.</string>
     <string name="paste_invite">Paste an invite</string>
+    <string name="pause">Pause</string>
+    <string name="play">Play</string>
+    <string name="record">Record a voice message</string>
     <string name="remove">Remove</string>
     <string name="safety_number">Safety number</string>
     <string name="safety_explanation">Compare this number with your contact in person or by voice. If both phones show the same number, nobody is between you.</string>
@@ -64,4 +68,5 @@
     <string name="verified">Verified</string>
     <string name="video_call">Video call</string>
     <string name="voice_call">Voice call</string>
+    <string name="voice_message">Voice message</string>
 </resources>

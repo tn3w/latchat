@@ -131,7 +131,7 @@ private fun Video(
     )
 }
 
-private class SurfaceReady(private val onReady: (android.view.Surface) -> Unit) :
+class SurfaceReady(private val onReady: (android.view.Surface) -> Unit) :
     SurfaceHolder.Callback {
     override fun surfaceCreated(holder: SurfaceHolder) = onReady(holder.surface)
 
@@ -140,8 +140,7 @@ private class SurfaceReady(private val onReady: (android.view.Surface) -> Unit) 
         format: Int,
         width: Int,
         height: Int,
-    ) =
-        Unit
+    ) = Unit
 
     override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
 }
