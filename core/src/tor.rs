@@ -39,7 +39,9 @@ const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 20000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 const SECOND_ATTEMPT_DELAY: Duration = Duration::from_secs(8);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
-const STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const DEAD_BRIDGE_TIMEOUT: Duration = Duration::from_secs(20);
+const SLOW_BRIDGE_TIMEOUT: Duration = Duration::from_secs(60);
+const BRIDGE_REACHED_PERCENT: u32 = 15;
 
 pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
@@ -133,13 +135,18 @@ impl Dialer for Tor {
         let mut events = self.client.bootstrap_events();
         let watch = async {
             let mut reached = 0;
-            let mut deadline = Instant::now() + STALL_TIMEOUT;
+            let mut deadline = Instant::now() + DEAD_BRIDGE_TIMEOUT;
             while let Ok(Some(status)) = timeout_at(deadline, events.next()).await {
                 let percent = (status.as_frac() * 100.0) as u32;
                 listener.connection_changed(ConnectionStatus::Connecting { percent });
                 if percent > reached {
                     reached = percent;
-                    deadline = Instant::now() + STALL_TIMEOUT;
+                    let patience = if percent < BRIDGE_REACHED_PERCENT {
+                        DEAD_BRIDGE_TIMEOUT
+                    } else {
+                        SLOW_BRIDGE_TIMEOUT
+                    };
+                    deadline = Instant::now() + patience;
                 }
             }
             Err(Error::Offline)
