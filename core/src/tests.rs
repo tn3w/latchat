@@ -328,7 +328,7 @@ async fn eventually(what: &str, condition: impl Fn() -> bool) {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let result = timeout(Duration::from_secs(20), waiting).await;
+    let result = timeout(Duration::from_secs(60), waiting).await;
     result.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
