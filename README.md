@@ -11,7 +11,7 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 | Directory | Content |
 | --- | --- |
 | [core](core) | The package that every client uses: Signal, Tor, bridges, chats, groups, calls |
-| [server](server) | A blind mailbox that keeps sealed blobs in memory |
+| [server](server) | A blind mailbox that keeps sealed blobs in memory, also built into every client |
 | [wire](wire) | The frames that the package and the server exchange |
 | [android](android) | The Android app, in Kotlin and Compose |
 | [lyrebird](lyrebird) | Pins the WebTunnel client of the Tor Project |
@@ -31,11 +31,34 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
   protection are refused. A second layer hides the Signal headers from the server.
 - **Traffic** has a constant pace. An idle client sends the same frames as a chatting one.
   Every contact is written to over a separate Tor circuit.
+- **Devices** have their own Signal identity each. An empty app joins yours with a one-time
+  code. Contacts are told about every new device and lose the verified mark.
 - **Calls** run over a temporary onion service on the phone of the caller, never over the
   server. Packets have one size and leave every 40 ms, also in silence.
 - **The server** has no accounts, logs or database. It forgets blobs after delivery, after
   7 days, or when it restarts. Senders then send again.
-- **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore.
+- **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore
+  and can be locked with a password (Argon2id), a fingerprint or the screen lock.
+- **Pictures and videos** are always encoded again before sending, which shrinks them and
+  removes the location and other metadata. Audio is encoded again above 1 MB. Other files
+  are sent unchanged and can have up to 1 MB.
+
+## Settings
+
+| Setting | Effect |
+| --- | --- |
+| Disappearing messages | Both sides delete messages after the chosen time, per chat or for all new chats |
+| Read receipts, delivery | Decide what your contacts see |
+| Lockdown | No receipts, previews or message texts in notifications, no calls or groups from unverified contacts. With an app lock, the app also closes after you leave it |
+| App lock | The database key is only released after you unlock |
+| Servers | Add your own servers, or use none at all |
+
+## Without a shared server
+
+Every client can host hidden services and share them with its contacts, who then write to it
+directly. Add one under Settings → Servers and remove the shared server. Your contacts move
+along on their own. Two clients that both do this need no server, but both have to be online
+at the same time to exchange messages.
 
 ## Limits
 
@@ -43,6 +66,12 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 - Post-quantum means hybrid: ML-KEM together with X25519, so both must break. The identity
   keys of Signal are classical. Tor circuits are classical too, but carry only
   post-quantum encrypted content.
+- A new device starts without the old messages. A group is managed on the device that
+  created it.
+- Hiding the delivery state only hides it: the app still confirms messages, because the
+  sender would otherwise repeat them.
+- Free WebTunnel bridges are often slow. Calls then lose some sound, and connecting can take
+  half a minute.
 - Somebody who watches both ends for long can still notice when a client is online, transfers
   a large file or is in a call.
 - Constant traffic costs about 59 MB per hour each way with the app open and 71 MB per day
@@ -71,7 +100,7 @@ cd android && ./gradlew assembleDebug
 ```
 
 To run your own server, start `cargo run --release -p latchat-server`, point a Tor onion
-service with port 80 at it and change `SERVER` in [core/src/tor.rs](core/src/tor.rs).
+service with port 80 at it and add its address under Settings → Servers.
 
 ## License
 
