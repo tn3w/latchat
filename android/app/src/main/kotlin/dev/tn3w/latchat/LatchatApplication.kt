@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
 import java.io.File
+import java.util.UUID
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uniffi.latchat.CallState
@@ -40,6 +42,7 @@ class LatchatApplication :
     val isLocked = MutableStateFlow(true)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val vault by lazy { Vault(this) }
+    val intentToken = "${UUID.randomUUID()}"
 
     lateinit var core: Latchat
         private set
@@ -66,6 +69,11 @@ class LatchatApplication :
         get() = preferences.getInt(LOCK_DELAY, 1)
         set(value) = preferences.edit().putInt(LOCK_DELAY, value).apply()
 
+    override fun onCreate() {
+        super.onCreate()
+        cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+    }
+
     @Synchronized
     fun unlockWithoutPrompt(): Boolean {
         if (::core.isInitialized) return true
@@ -91,7 +99,8 @@ class LatchatApplication :
         closing?.cancel()
         val away = SystemClock.elapsedRealtime() - leftAt
         val isExpired = away >= lockMinutes.minutes.inWholeMilliseconds
-        if (vault.lock != Lock.NONE && isExpired) isLocked.value = true
+        val isCalling = call.value?.let { it.state != CallState.INCOMING } == true
+        if (vault.lock != Lock.NONE && isExpired && !isCalling) isLocked.value = true
         setForeground(true)
     }
 
@@ -101,7 +110,8 @@ class LatchatApplication :
         if (vault.lock == Lock.NONE || settings.value?.lockdown != true) return
         closing = scope.launch {
             delay(lockMinutes.minutes)
-            if (call.value == null) close()
+            call.first { it == null }
+            close()
         }
     }
 
@@ -119,14 +129,17 @@ class LatchatApplication :
     }
 
     override fun dataChanged() {
-        if (::core.isInitialized) settings.value = core.settings()
         changes.update { it + 1 }
+        if (!::core.isInitialized) return
+        settings.value = core.settings()
+        if (!notifications.hasMessages()) return
+        core.conversations().filter { it.unread == 0u }
+            .forEach { notifications.cancelMessages(it.id) }
     }
 
     override fun messageReceived(conversation: Long, sender: String, text: String) {
         if (openConversation == conversation && !isLocked.value) return
-        val detail = core.settings().notifications
-        notifications.showMessage(conversation, sender, text, detail)
+        notifications.showMessage(conversation, sender, text, core.settings())
     }
 
     override fun callChanged(status: CallStatus) {
@@ -135,7 +148,7 @@ class LatchatApplication :
         }
         call.value = status.takeIf { it.state != CallState.ENDED }
         endedCall.value = status.takeIf { it.state == CallState.ENDED }
-        notifications.showCall(status)
+        notifications.showCall(status, core.settings())
         scope.launch {
             delay(2.seconds)
             endedCall.compareAndSet(status, null)

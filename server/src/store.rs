@@ -1,10 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use latchat_wire::{Address, BLOB_SIZE, Outcome, ReadKey, address_of};
 
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_BLOBS_PER_MAILBOX: usize = 2_000;
+const EFFORT_DOUBLINGS: usize = 8;
 
 struct Stored {
     id: u64,
@@ -16,21 +17,37 @@ pub type Delivered = HashMap<u64, Address>;
 
 pub struct Store {
     capacity: usize,
+    effort: u32,
     mailboxes: HashMap<Address, VecDeque<Stored>>,
     blobs: usize,
+    expected: Option<HashSet<Address>>,
 }
 
 impl Store {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, effort: u32) -> Self {
         Self {
             capacity,
+            effort,
             mailboxes: HashMap::new(),
             blobs: 0,
+            expected: None,
         }
     }
 
+    pub fn accept_only(&mut self, expected: HashSet<Address>) {
+        self.expected = Some(expected);
+    }
+
+    pub fn effort(&self) -> u32 {
+        self.effort << (EFFORT_DOUBLINGS * self.blobs / self.capacity)
+    }
+
     pub fn put(&mut self, address: Address, blob: Vec<u8>, now: Instant) -> Outcome {
-        if self.blobs >= self.capacity || blob.len() != BLOB_SIZE {
+        let is_expected = self
+            .expected
+            .as_ref()
+            .is_none_or(|expected| expected.contains(&address));
+        if !is_expected || self.blobs >= self.capacity || blob.len() != BLOB_SIZE {
             return Outcome::Full;
         }
 
@@ -60,25 +77,26 @@ impl Store {
             }
         }
 
-        let addresses: Vec<Address> = keys.iter().map(address_of).collect();
-        let mut waiting = addresses
-            .iter()
-            .filter_map(|address| Some((address, self.mailboxes.get(address)?)))
-            .flat_map(|(address, mailbox)| {
-                mailbox.iter().map(move |stored| (address, stored))
+        let addresses: HashSet<Address> = keys.iter().map(address_of).collect();
+        let oldest = addresses
+            .into_iter()
+            .filter_map(|address| {
+                let mut mailbox = self.mailboxes.get(&address)?.iter();
+                let stored =
+                    mailbox.find(|stored| !delivered.contains_key(&stored.id))?;
+                Some((address, stored))
             })
-            .filter(|(_, stored)| !delivered.contains_key(&stored.id));
-        let Some((address, stored)) = waiting.next() else {
+            .min_by_key(|(_, stored)| stored.expires);
+        let Some((address, stored)) = oldest else {
             return Outcome::Empty;
         };
 
         let outcome = Outcome::Blob {
             id: stored.id,
-            address: *address,
-            remaining: waiting.count() as u32,
+            address,
             blob: stored.blob.to_vec(),
         };
-        delivered.insert(stored.id, *address);
+        delivered.insert(stored.id, address);
         outcome
     }
 
@@ -124,7 +142,7 @@ mod tests {
 
     #[test]
     fn delivers_in_order_and_deletes_only_after_acknowledgement() {
-        let mut store = Store::new(CAPACITY);
+        let mut store = Store::new(CAPACITY, 1);
         let now = Instant::now();
         store.put(address_of(&KEY), blob(1), now);
         store.put(address_of(&KEY), blob(2), now);
@@ -147,7 +165,7 @@ mod tests {
 
     #[test]
     fn acknowledges_mailboxes_that_are_no_longer_read() {
-        let mut store = Store::new(CAPACITY);
+        let mut store = Store::new(CAPACITY, 1);
         store.put(address_of(&KEY), blob(1), Instant::now());
 
         let mut connection = Delivered::new();
@@ -158,7 +176,7 @@ mod tests {
 
     #[test]
     fn the_address_alone_cannot_read_or_delete() {
-        let mut store = Store::new(CAPACITY);
+        let mut store = Store::new(CAPACITY, 1);
         let address = address_of(&KEY);
         store.put(address, blob(1), Instant::now());
 
@@ -173,7 +191,7 @@ mod tests {
 
     #[test]
     fn refuses_wrong_sizes_and_full_mailboxes() {
-        let mut store = Store::new(CAPACITY);
+        let mut store = Store::new(CAPACITY, 1);
         let now = Instant::now();
         assert_eq!(store.put([0; 32], vec![0; 5], now), Outcome::Full);
 
@@ -184,8 +202,42 @@ mod tests {
     }
 
     #[test]
+    fn hands_out_the_oldest_blob_of_all_mailboxes() {
+        let mut store = Store::new(CAPACITY, 1);
+        let now = Instant::now();
+        let other: ReadKey = [2; 32];
+        store.put(address_of(&KEY), blob(2), now + Duration::from_secs(1));
+        store.put(address_of(&other), blob(1), now);
+
+        let first = id_of(store.take(&[KEY, other], &[], &mut Delivered::new()));
+        assert_eq!(
+            first,
+            id_of(store.take(&[other], &[], &mut Delivered::new()))
+        );
+    }
+
+    #[test]
+    fn a_fuller_store_asks_for_more_effort() {
+        let mut store = Store::new(8, 16);
+        let efforts = [1, 2, 3].map(|number| {
+            store.put([number; 32], blob(0), Instant::now());
+            store.effort()
+        });
+        assert_eq!(efforts, [32, 64, 128]);
+    }
+
+    #[test]
+    fn accepts_only_expected_addresses() {
+        let mut store = Store::new(CAPACITY, 1);
+        store.accept_only(HashSet::from([[1; 32]]));
+        let now = Instant::now();
+        assert_eq!(store.put([1; 32], blob(0), now), Outcome::Stored);
+        assert_eq!(store.put([2; 32], blob(0), now), Outcome::Full);
+    }
+
+    #[test]
     fn forgets_expired_blobs() {
-        let mut store = Store::new(CAPACITY);
+        let mut store = Store::new(CAPACITY, 1);
         let now = Instant::now();
         store.put([0; 32], blob(0), now);
         store.remove_expired(now + LIFETIME);

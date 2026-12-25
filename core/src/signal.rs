@@ -16,6 +16,7 @@ use rand::{Rng, TryRngCore, rand_core::UnwrapErr};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::content::Standing;
 use crate::database::{setting, store_setting};
 use crate::{Error, Result, now};
 
@@ -30,6 +31,7 @@ type SignalResult<T> = std::result::Result<T, SignalProtocolError>;
 pub struct Card {
     pub name: String,
     pub identity: Vec<u8>,
+    pub standing: Standing,
     registration: u32,
     pre_key: (u32, Vec<u8>),
     signed_pre_key: (u32, Vec<u8>, Vec<u8>),
@@ -48,7 +50,25 @@ pub fn own_identity(connection: &Connection) -> Result<IdentityKeyPair> {
     Ok(IdentityKeyPair::try_from(bytes.as_slice())?)
 }
 
-pub fn create_card(connection: &Connection, contact: i64, name: String) -> Result<Card> {
+pub fn endorse(connection: &Connection, identity: &[u8]) -> Result<Vec<u8>> {
+    let identity = IdentityKey::decode(identity)?;
+    let own = own_identity(connection)?;
+    Ok(own
+        .sign_alternate_identity(&identity, &mut random())?
+        .into())
+}
+
+pub fn is_endorsed(identity: &[u8], by: &[u8], endorsement: &[u8]) -> Result<bool> {
+    let endorsed = IdentityKey::decode(identity)?;
+    Ok(IdentityKey::decode(by)?.verify_alternate_identity(&endorsed, endorsement)?)
+}
+
+pub fn create_card(
+    connection: &Connection,
+    contact: i64,
+    name: String,
+    standing: Standing,
+) -> Result<Card> {
     let mut random = random();
     let identity = own_identity(connection)?;
     let id: u32 = random.random_range(1..0xff_ffff);
@@ -86,6 +106,7 @@ pub fn create_card(connection: &Connection, contact: i64, name: String) -> Resul
     Ok(Card {
         name,
         identity: identity.identity_key().serialize().to_vec(),
+        standing,
         registration: registration(connection)?,
         pre_key: (id, pre_key.public_key.serialize().to_vec()),
         signed_pre_key: (id, signed_public, signed_signature.to_vec()),

@@ -59,16 +59,11 @@ private fun Timer(conversation: Conversation) {
 private fun SafetyNumber(contact: Conversation) {
     val action = rememberAction()
     val number by observe("", contact.id) { it.safetyNumber(contact.id) }
-    val lines = number.chunked(5).chunked(4).joinToString("\n") { it.joinToString("  ") }
+    val application = LocalContext.current.latchat
 
     Title(R.string.safety_number)
-    Text(
-        lines,
-        fontFamily = FontFamily.Monospace,
-        style = MaterialTheme.typography.titleMedium,
-    )
+    SafetyDigits(number)
     Text(stringResource(R.string.safety_explanation))
-    val application = LocalContext.current.latchat
     val scan = rememberScanner { key ->
         action { core ->
             val isRight = core.verifyKey(contact.id, key)
@@ -79,9 +74,23 @@ private fun SafetyNumber(contact: Conversation) {
     ScanButton(R.string.scan_key, scan)
     Rows {
         Toggle(R.string.verified, R.string.verified_hint, contact.isVerified) { isOn ->
-            action { it.setVerified(contact.id, isOn) }
+            action { core ->
+                if (!isOn) return@action core.removeVerification(contact.id)
+                if (core.verifyNumber(contact.id, number)) return@action
+                application.toast(application.getString(R.string.number_changed))
+            }
         }
     }
+}
+
+@Composable
+fun SafetyDigits(number: String) {
+    val lines = number.chunked(5).chunked(4).joinToString("\n") { it.joinToString("  ") }
+    Text(
+        lines,
+        fontFamily = FontFamily.Monospace,
+        style = MaterialTheme.typography.titleMedium,
+    )
 }
 
 @Composable

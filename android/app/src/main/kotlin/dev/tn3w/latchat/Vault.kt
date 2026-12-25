@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
 import android.util.AtomicFile
 import java.io.File
 import java.security.GeneralSecurityException
@@ -11,6 +12,7 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -18,6 +20,7 @@ import uniffi.latchat.deriveKey
 
 private const val STORE = "AndroidKeyStore"
 private const val TRANSFORMATION = "AES/GCM/NoPadding"
+private const val MAC = KeyProperties.KEY_ALGORITHM_HMAC_SHA256
 private const val KEY_SIZE = 32
 private const val SALT_SIZE = 16
 private const val NONCE_SIZE = 12
@@ -39,8 +42,7 @@ class Vault(context: Context) {
     fun open(password: String): ByteArray? {
         val content = content()
         val salt = content.copyOf(SALT_SIZE)
-        val wrapped = content.copyOfRange(SALT_SIZE, content.size)
-        val sealed = openCipher(storeKey(Lock.PASSWORD), wrapped).decrypt(wrapped)
+        val sealed = content.copyOfRange(SALT_SIZE, content.size)
         return try {
             openCipher(passwordKey(password, salt), sealed).decrypt(sealed)
         } catch (_: GeneralSecurityException) {
@@ -63,8 +65,7 @@ class Vault(context: Context) {
     fun lockWithPassword(key: ByteArray, password: String) {
         val salt = random(SALT_SIZE)
         val sealed = sealCipher(passwordKey(password, salt)).encrypt(key)
-        val wrapped = sealCipher(storeKey(Lock.PASSWORD)).encrypt(sealed)
-        write(Lock.PASSWORD, salt + wrapped)
+        write(Lock.PASSWORD, salt + sealed)
     }
 
     private fun exists() = file.baseFile.exists()
@@ -75,13 +76,17 @@ class Vault(context: Context) {
         val output = file.startWrite()
         output.write(byteArrayOf(lock.ordinal.toByte()) + content)
         file.finishWrite(output)
+        Lock.entries.filter { it != lock }.forEach { keyStore().deleteEntry(it.name) }
     }
 }
 
 private fun random(size: Int) = ByteArray(size).also(SecureRandom()::nextBytes)
 
-private fun passwordKey(password: String, salt: ByteArray) =
-    SecretKeySpec(deriveKey(password, salt), KeyProperties.KEY_ALGORITHM_AES)
+private fun passwordKey(password: String, salt: ByteArray): SecretKey {
+    val derived = deriveKey(password, salt)
+    val mac = Mac.getInstance(MAC).apply { init(storeKey(Lock.PASSWORD)) }
+    return SecretKeySpec(mac.doFinal(derived), KeyProperties.KEY_ALGORITHM_AES)
+}
 
 private fun sealCipher(key: SecretKey) =
     Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
@@ -97,23 +102,43 @@ private fun Cipher.encrypt(plain: ByteArray): ByteArray = iv + doFinal(plain)
 private fun Cipher.decrypt(sealed: ByteArray): ByteArray =
     doFinal(sealed, NONCE_SIZE, sealed.size - NONCE_SIZE)
 
-private fun storeKey(lock: Lock): SecretKey {
-    val alias = lock.name
-    val store = KeyStore.getInstance(STORE).apply { load(null) }
-    (store.getKey(alias, null) as SecretKey?)?.let { return it }
+private fun keyStore() = KeyStore.getInstance(STORE).apply { load(null) }
 
-    val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-    val specification = KeyGenParameterSpec.Builder(alias, purposes)
+private fun storeKey(lock: Lock): SecretKey {
+    (keyStore().getKey(lock.name, null) as SecretKey?)?.let { return it }
+    return try {
+        createKey(lock, isInStrongBox = true)
+    } catch (_: StrongBoxUnavailableException) {
+        createKey(lock, isInStrongBox = false)
+    }
+}
+
+private fun createKey(lock: Lock, isInStrongBox: Boolean): SecretKey {
+    val isMac = lock == Lock.PASSWORD
+    val algorithm = if (isMac) MAC else KeyProperties.KEY_ALGORITHM_AES
+    val purposes = if (isMac) {
+        KeyProperties.PURPOSE_SIGN
+    } else {
+        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+    }
+    val specification = KeyGenParameterSpec.Builder(lock.name, purposes)
         .setKeySize(KEY_SIZE * 8)
-        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .setIsStrongBoxBacked(isInStrongBox)
+    if (!isMac) {
+        specification.setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        specification.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+    }
+    val isReliable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
+    if (lock != Lock.NONE && isReliable) {
+        specification.setUnlockedDeviceRequired(true)
+    }
     if (lock == Lock.PHONE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         val methods =
             KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL
         specification.setUserAuthenticationRequired(true)
         specification.setUserAuthenticationParameters(0, methods)
     }
-    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE)
+    val generator = KeyGenerator.getInstance(algorithm, STORE)
     generator.init(specification.build())
     return generator.generateKey()
 }

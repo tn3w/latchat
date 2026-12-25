@@ -2,9 +2,12 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FILE_SIZE: usize = 1024 * 1024;
 pub const MAX_TEXT_SIZE: usize = 64 * 1024;
+pub const MAX_NAME_LENGTH: usize = 64;
+pub const MAX_ENTRIES: usize = 200;
 pub const FRAGMENT_SIZE: usize = 3600;
 pub const HANDSHAKE_FRAGMENT_SIZE: usize = 1900;
-pub const MAX_FRAGMENTS: usize = MAX_FILE_SIZE / HANDSHAKE_FRAGMENT_SIZE + 10;
+pub const MAX_FRAGMENTS: usize =
+    (MAX_FILE_SIZE + MAX_FILE_SIZE / 8) / HANDSHAKE_FRAGMENT_SIZE + 10;
 
 pub type Identifier = [u8; 16];
 
@@ -19,7 +22,14 @@ pub struct Fragment {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Message {
     pub sent_at: i64,
+    pub sequence: i64,
     pub content: Content,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Standing {
+    pub is_primary: bool,
+    pub endorsement: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -28,6 +38,10 @@ pub enum Content {
         name: String,
         secret: [u8; 32],
         server: String,
+        standing: Standing,
+    },
+    Renew {
+        secret: [u8; 32],
     },
     Receipt {
         hashes: Vec<Identifier>,
@@ -73,6 +87,7 @@ pub enum Content {
     },
     Account {
         name: String,
+        standing: Standing,
     },
     JoinDevice(Introduction),
     InviteContact {
@@ -97,6 +112,7 @@ pub struct Introduction {
     pub identity: Vec<u8>,
     pub secret: [u8; 32],
     pub server: String,
+    pub standing: Standing,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

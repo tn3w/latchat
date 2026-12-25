@@ -1,18 +1,25 @@
+use std::collections::HashSet;
+
 use libsignal_protocol::SignalProtocolError;
 use rusqlite::{Connection, params};
+use tracing::debug;
 
 use crate::content::{
-    CallOffer, Content, File, Fragment, Identifier, MAX_FRAGMENTS, Message,
-    SharedConversation,
+    CallOffer, Content, File, Fragment, Identifier, MAX_ENTRIES, MAX_FILE_SIZE,
+    MAX_FRAGMENTS, MAX_TEXT_SIZE, Message, SharedConversation,
 };
 use crate::database::{
-    Contact, ContactState, NewMessage, connect_contact, contact,
-    conversation_by_identifier, is_verified, mark_message_read, pick_mailbox, settings,
-    store_message, store_notice,
+    Contact, ContactState, NewMessage, clean_name, connect_contact, contact,
+    conversation_by_identifier, is_newest, is_verified, mark_message_read, pick_mailbox,
+    settings, shared_conversation, store_message, store_notice,
 };
-use crate::secret::Secret;
+use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
+
+const IDENTITY_SIZE: usize = 33;
+const MAX_UNFINISHED_MESSAGES: i64 = 32;
+const MAX_EARLY_MESSAGES: i64 = 16;
 
 pub enum Event {
     Changed,
@@ -25,6 +32,7 @@ pub enum Event {
         conversation: i64,
         sent_at: i64,
         offer: CallOffer,
+        is_trusted: bool,
     },
     CallAnswered {
         call: Identifier,
@@ -36,16 +44,19 @@ pub enum Event {
     Unlinked,
 }
 
-pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Option<Event>> {
+pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Event>> {
     let contact = contact(connection, id)?;
-    let Some(sealed) = contact.secret.open(contact.side, blob) else {
-        return Ok(None);
+    let Some(sealed) = contact.open(blob) else {
+        return Ok(Vec::new());
     };
     if contact.state == ContactState::Joining {
-        join(connection, contact, &sealed)?;
-        return Ok(Some(Event::Changed));
+        return isolate(connection, || {
+            join(connection, contact, &sealed)?;
+            Ok(vec![Event::Changed])
+        });
     }
 
+    let hash = outbox::hash(blob);
     let decrypted = signal::decrypt(connection, id, &sealed);
     let is_duplicate = matches!(
         decrypted,
@@ -54,20 +65,120 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Option<E
     if is_duplicate || decrypted.is_ok() {
         connection.execute(
             "INSERT OR IGNORE INTO receipts (contact, hash) VALUES (?, ?)",
-            params![id, outbox::hash(blob)],
+            params![id, hash],
         )?;
     }
     if is_duplicate {
-        return Ok(None);
+        return Ok(Vec::new());
+    }
+    let plain = decrypted?;
+    isolate(connection, || {
+        let fragment: Fragment = postcard::from_bytes(&plain)?;
+        let identifier = fragment.message;
+        let Some(bytes) = assemble(connection, id, fragment)? else {
+            return Ok(Vec::new());
+        };
+        let message: Message = postcard::from_bytes(&bytes)?;
+        if matches!(message.content, Content::Receipt { .. }) {
+            connection.execute(
+                "DELETE FROM receipts WHERE contact = ? AND hash = ?",
+                params![id, hash],
+            )?;
+        }
+        apply_or_keep(connection, id, identifier, &bytes)
+    })
+}
+
+fn isolate(
+    connection: &Connection,
+    work: impl FnOnce() -> Result<Vec<Event>>,
+) -> Result<Vec<Event>> {
+    connection.execute_batch("SAVEPOINT content")?;
+    let result = work();
+    if result.is_err() {
+        connection.execute_batch("ROLLBACK TO content")?;
+    }
+    connection.execute_batch("RELEASE content")?;
+    match result {
+        Err(error) if !error.is_storage() => {
+            debug!("ignored a message: {error}");
+            Ok(Vec::new())
+        }
+        other => other,
+    }
+}
+
+fn apply_or_keep(
+    connection: &Connection,
+    id: i64,
+    identifier: Identifier,
+    bytes: &[u8],
+) -> Result<Vec<Event>> {
+    let message: Message = postcard::from_bytes(bytes)?;
+    require_limits(&message.content)?;
+    let opens_conversation = matches!(
+        message.content,
+        Content::Hello { .. } | Content::Group { .. } | Content::InviteContact { .. }
+    );
+    let applied = apply(connection, contact(connection, id)?, identifier, message);
+    if matches!(applied, Err(Error::UnknownConversation)) {
+        connection.execute(
+            "INSERT OR IGNORE INTO early_messages
+             (contact, identifier, bytes, received_at) SELECT ?1, ?2, ?3, ?4
+             WHERE (SELECT count(*) FROM early_messages WHERE contact = ?1) < ?5",
+            params![id, identifier, bytes, now(), MAX_EARLY_MESSAGES],
+        )?;
+        return Ok(Vec::new());
     }
 
-    let fragment: Fragment = postcard::from_bytes(&decrypted?)?;
-    let identifier = fragment.message;
-    let Some(bytes) = assemble(connection, id, fragment)? else {
-        return Ok(None);
+    let mut events: Vec<Event> = applied?.into_iter().collect();
+    if opens_conversation {
+        events.extend(apply_early_messages(connection)?);
+    }
+    Ok(events)
+}
+
+fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
+    let mut statement = connection.prepare_cached(
+        "DELETE FROM early_messages RETURNING contact, identifier, bytes",
+    )?;
+    let early: Vec<(i64, Identifier, Vec<u8>)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut events = Vec::new();
+    for (contact, identifier, bytes) in early {
+        events.extend(isolate(connection, || {
+            apply_or_keep(connection, contact, identifier, &bytes)
+        })?);
+    }
+    Ok(events)
+}
+
+fn require_limits(content: &Content) -> Result<()> {
+    let is_within = match content {
+        Content::Text { text, file, .. } => {
+            let size = file.as_ref().map_or(0, |file| file.bytes.len());
+            text.len() <= MAX_TEXT_SIZE && size <= MAX_FILE_SIZE
+        }
+        Content::Receipt { hashes, .. } => hashes.len() <= MAX_ENTRIES,
+        Content::Read { messages, .. } => messages.len() <= MAX_ENTRIES,
+        Content::Group { members, .. } => {
+            let identities: HashSet<&[u8]> = members
+                .iter()
+                .map(|member| member.identity.as_slice())
+                .collect();
+            identities.len() == members.len()
+                && members.len() <= groups::MAX_LISTED_MEMBERS
+                && identities.iter().all(|identity| is_identity(identity))
+        }
+        Content::JoinDevice(device) => is_identity(&device.identity),
+        _ => true,
     };
-    let message: Message = postcard::from_bytes(&bytes)?;
-    apply(connection, contact, identifier, message)
+    is_within.then_some(()).ok_or(Error::TooLarge)
+}
+
+fn is_identity(identity: &[u8]) -> bool {
+    identity.len() == IDENTITY_SIZE
 }
 
 fn join(connection: &Connection, mut contact: Contact, sealed: &[u8]) -> Result<()> {
@@ -80,9 +191,11 @@ fn join(connection: &Connection, mut contact: Contact, sealed: &[u8]) -> Result<
         name: groups::own_name_for(connection, &contact)?,
         secret: secret.0,
         server: server.clone(),
+        standing: devices::own_standing(connection, &contact)?,
     };
     outbox::send_hello(connection, &contact, hello)?;
 
+    devices::accept_standing(connection, &mut contact, card.standing)?;
     contact.name = card.name;
     contact.secret = secret;
     contact.reads_at = server;
@@ -103,6 +216,17 @@ fn assemble(
         return Ok(Some(fragment.bytes));
     }
 
+    let count = |statement| -> Result<i64> {
+        let values = params![contact, fragment.message];
+        Ok(connection.query_row(statement, values, |row| row.get(0))?)
+    };
+    let unfinished = count(
+        "SELECT count(DISTINCT message) FROM fragments
+         WHERE contact = ? AND message != ?",
+    )?;
+    if unfinished >= MAX_UNFINISHED_MESSAGES {
+        return Err(Error::TooLarge);
+    }
     connection.execute(
         "INSERT OR IGNORE INTO fragments (contact, message, position, bytes, received_at)
          VALUES (?, ?, ?, ?, ?)",
@@ -114,16 +238,18 @@ fn assemble(
             now()
         ],
     )?;
+    let received =
+        count("SELECT count(*) FROM fragments WHERE contact = ? AND message = ?")?;
+    if received < total as i64 {
+        return Ok(None);
+    }
+
     let mut statement = connection.prepare_cached(
         "SELECT bytes FROM fragments WHERE contact = ? AND message = ? ORDER BY position",
     )?;
     let parts: Vec<Vec<u8>> = statement
         .query_map(params![contact, fragment.message], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    if parts.len() < total {
-        return Ok(None);
-    }
-
     connection.execute(
         "DELETE FROM fragments WHERE contact = ? AND message = ?",
         params![contact, fragment.message],
@@ -139,29 +265,44 @@ fn apply(
 ) -> Result<Option<Event>> {
     let is_hello = matches!(message.content, Content::Hello { .. });
     if is_hello != (contact.state == ContactState::Invited) {
-        return Err(Error::InvalidMessage);
+        return Err(if is_hello {
+            Error::InvalidMessage
+        } else {
+            Error::UnknownConversation
+        });
     }
     let is_receipt = matches!(message.content, Content::Receipt { .. });
-    if contact.state == ContactState::Leaving && !is_receipt {
+    let is_limited =
+        matches!(contact.state, ContactState::Leaving | ContactState::Waiting);
+    if is_limited && !is_receipt {
         return Ok(None);
     }
     connection.execute(
-        "DELETE FROM outbox WHERE contact = ? AND secret != ?",
-        params![contact.id, contact.secret],
+        "DELETE FROM outbox WHERE contact = ? AND secret NOT IN (?, coalesce(?, x''))",
+        params![contact.id, contact.secret, contact.old_secret],
     )?;
+    let is_newest =
+        |subject: &[u8]| is_newest(connection, contact.id, subject, message.sequence);
 
     match message.content {
         Content::Hello {
             name,
             secret,
             server,
+            standing,
         } => {
             connection.execute("DELETE FROM outbox WHERE contact = ?", [contact.id])?;
+            devices::accept_standing(connection, &mut contact, standing)?;
             contact.name = name;
             contact.secret = Secret(secret);
             contact.writes_to = tor::parse_address(&server)?;
             connect_contact(connection, &contact)?;
             devices::connected(connection, contact.id)?;
+        }
+        Content::Renew { secret } => {
+            if contact.side == Side::Joiner && is_newest(b"secret")? {
+                outbox::replace_secret(connection, &contact, &Secret(secret))?;
+            }
         }
         Content::Receipt { hashes, is_shown } => {
             outbox::confirm(connection, contact.id, &hashes, is_shown)?;
@@ -194,10 +335,16 @@ fn apply(
             seconds,
         } => {
             let conversation = locate(connection, &contact, conversation)?;
-            store_timer(connection, conversation, seconds)?;
+            let subject = [b"timer", conversation.to_be_bytes().as_slice()].concat();
+            if is_newest(&subject)? {
+                store_timer(connection, conversation, seconds)?;
+            }
         }
         Content::Moved { server } => {
-            outbox::move_to(connection, contact.id, &tor::parse_address(&server)?)?;
+            let server = tor::parse_address(&server)?;
+            if is_newest(b"server")? {
+                outbox::move_to(connection, contact.id, &server)?;
+            }
         }
         Content::Group {
             group,
@@ -215,7 +362,7 @@ fn apply(
                 || !settings(connection)?.lockdown
                 || groups::find(connection, &group)?.is_some()
                 || is_verified(connection, contact.conversation)?;
-            if is_allowed {
+            if is_allowed && is_newest(&group)? {
                 groups::receive_update(connection, &contact, &conversation, &members)?;
             }
         }
@@ -243,7 +390,9 @@ fn apply(
                 connection, &contact, group, &from, secret, &server,
             )?;
         }
-        Content::Account { name } => devices::adopt_account(connection, &contact, &name)?,
+        Content::Account { name, standing } => {
+            devices::adopt_account(connection, &mut contact, &name, standing)?;
+        }
         Content::JoinDevice(device) => {
             tor::parse_address(&device.server)?;
             devices::join_device(connection, &contact, &device)?;
@@ -265,13 +414,15 @@ fn apply(
             }
         }
         Content::Call(offer) => {
-            let conversation = contact.conversation.ok_or(Error::InvalidMessage)?;
-            let is_refused = settings(connection)?.lockdown
-                && !is_verified(connection, contact.conversation)?;
-            return Ok((!is_refused).then_some(Event::Call {
+            tor::parse_address(&offer.onion)?;
+            let conversation = locate(connection, &contact, None)?;
+            let is_verified = is_verified(connection, contact.conversation)?;
+            let is_lockdown = settings(connection)?.lockdown;
+            return Ok((is_verified || !is_lockdown).then_some(Event::Call {
                 conversation,
                 sent_at: message.sent_at,
                 offer,
+                is_trusted: is_verified && !is_lockdown,
             }));
         }
         Content::CallAnswered { call } => return Ok(Some(Event::CallAnswered { call })),
@@ -289,13 +440,18 @@ fn locate(
     identifier: Option<Identifier>,
 ) -> Result<i64> {
     let Some(identifier) = identifier else {
-        return sender.conversation.ok_or(Error::InvalidMessage);
+        let conversation = sender.conversation.ok_or(Error::InvalidMessage)?;
+        if shared_conversation(connection, conversation)?.is_hidden {
+            return Err(Error::InvalidMessage);
+        }
+        return Ok(conversation);
     };
     if sender.is_own_device() {
         let known = conversation_by_identifier(connection, &identifier)?;
-        return known.ok_or(Error::InvalidMessage);
+        return known.ok_or(Error::UnknownConversation);
     }
-    let group = groups::find(connection, &identifier)?.ok_or(Error::InvalidMessage)?;
+    let group =
+        groups::find(connection, &identifier)?.ok_or(Error::UnknownConversation)?;
     if !groups::has_member(connection, group.id, sender)? {
         return Err(Error::InvalidMessage);
     }
@@ -339,20 +495,37 @@ struct Received {
     timer: u32,
 }
 
+fn recognized_type(file: &File) -> &'static str {
+    let is_audio = file.mime.starts_with("audio/");
+    match file.bytes.as_slice() {
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'O', b'g', b'g', b'S', ..] => "audio/ogg",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] if is_audio => "audio/mp4",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
 fn store(
     connection: &Connection,
     sender: &Contact,
     received: Received,
 ) -> Result<Option<Event>> {
     let is_own = sender.is_own_device();
+    let is_file = received.file.is_some();
+    let text = if is_file {
+        clean_name(&received.text)
+    } else {
+        received.text
+    };
     let is_new = store_message(
         connection,
         &NewMessage {
             conversation: received.conversation,
             identifier: received.identifier,
-            sender: (!is_own).then_some(&sender.name),
-            text: &received.text,
-            mime: received.file.as_ref().map(|file| file.mime.as_str()),
+            sender: (!is_own).then_some(sender),
+            text: &text,
+            mime: received.file.as_ref().map(recognized_type),
             file: received.file.as_ref().map(|file| file.bytes.as_slice()),
             sent_at: received.sent_at,
             timer: received.timer,
@@ -365,6 +538,6 @@ fn store(
     Ok(is_new.then(|| Event::Message {
         conversation: received.conversation,
         sender: sender.name.clone(),
-        text: received.text,
+        text,
     }))
 }

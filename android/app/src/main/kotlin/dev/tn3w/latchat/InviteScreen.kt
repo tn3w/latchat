@@ -80,7 +80,7 @@ fun BackBar(title: String, onBack: () -> Unit, actions: @Composable () -> Unit =
 @Composable
 fun InviteScreen(received: String?, onBack: () -> Unit) {
     val action = rememberAction()
-    var own by rememberSaveable { mutableStateOf<String?>(null) }
+    var own by remember { mutableStateOf<String?>(null) }
     val join: suspend (Latchat, String) -> Unit = { core, invite ->
         core.acceptInvite(invite)
         withContext(Dispatchers.Main) { onBack() }

@@ -188,6 +188,7 @@ impl Dialer for Tor {
         let nickname = format!("latchat{:032x}", rand::random::<u128>());
         let config = OnionServiceConfigBuilder::default()
             .nickname(nickname.parse().map_err(|_| Error::Offline)?)
+            .enable_pow(true)
             .build()
             .map_err(|_| Error::Offline)?;
         let (service, requests) = self
@@ -221,6 +222,13 @@ async fn bootstrap(
         sleep(RETRY_DELAY).await;
     }
     let _ = finished.send(true);
+}
+
+pub fn check_bridges(bridges: &[String]) -> Result<()> {
+    bridges.iter().try_for_each(|line| {
+        let bridge: BridgeConfigBuilder = line.parse().map_err(|_| Error::NoBridges)?;
+        bridge.build().map(|_| ()).map_err(|_| Error::NoBridges)
+    })
 }
 
 fn configure(

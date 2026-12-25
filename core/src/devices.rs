@@ -1,25 +1,80 @@
 use rusqlite::{Connection, params};
 
-use crate::content::{Content, Introduction, SharedConversation};
+use crate::content::{Content, Introduction, SharedConversation, Standing};
 use crate::database::{
-    Contact, ContactState, NewContact, contact, conversation_by_identifier,
-    create_contact, create_conversation, devices, has_device, own_name, set_verified,
-    settings, shared_conversation, store_notice, store_setting,
+    Contact, ContactState, NewContact, all_devices, clean_name, contact,
+    conversation_by_identifier, create_contact, create_conversation, devices, own_name,
+    set_verified, setting, settings, shared_conversation, store_notice, store_setting,
 };
 use crate::outbox::{send, send_to_devices};
 use crate::secret::{Secret, Side};
-use crate::signal::own_identity;
+use crate::signal::{endorse, is_endorsed, own_identity};
 use crate::{Error, Notice, Result, change_timer, groups};
 
 const MAX_DEVICES: usize = 10;
+const PRIMARY: &str = "primary";
+
+pub fn is_primary(connection: &Connection) -> Result<bool> {
+    Ok(setting(connection, PRIMARY)?.is_none())
+}
+
+pub fn follow_primary(connection: &Connection, identity: &[u8]) -> Result<()> {
+    store_setting(connection, PRIMARY, identity)
+}
+
+fn has_primary(connection: &Connection, conversation: Option<i64>) -> Result<bool> {
+    if conversation.is_none() && is_primary(connection)? {
+        return Ok(true);
+    }
+    let devices = all_devices(connection, conversation)?;
+    Ok(devices.iter().any(|device| device.is_primary))
+}
+
+pub fn own_standing(connection: &Connection, contact: &Contact) -> Result<Standing> {
+    let endorsement = match &contact.identity {
+        Some(identity) if contact.is_own_device() => Some(endorse(connection, identity)?),
+        _ => None,
+    };
+    Ok(Standing {
+        is_primary: is_primary(connection)?,
+        endorsement,
+    })
+}
+
+pub fn accept_standing(
+    connection: &Connection,
+    contact: &mut Contact,
+    standing: Standing,
+) -> Result<()> {
+    if standing.is_primary && !has_primary(connection, contact.conversation)? {
+        contact.is_primary = true;
+    }
+    let Some(endorsement) = standing.endorsement.filter(|_| contact.is_own_device())
+    else {
+        return Ok(());
+    };
+    let own = own_identity(connection)?.identity_key().serialize();
+    let identity = contact.identity.as_ref().ok_or(Error::NotConnected)?;
+    if !is_endorsed(&own, identity, &endorsement)? {
+        return Err(Error::InvalidMessage);
+    }
+    contact.endorsement = Some(endorsement);
+    Ok(())
+}
 
 pub fn connected(connection: &Connection, id: i64) -> Result<()> {
     let contact = contact(connection, id)?;
+    if contact.is_own_device() && contact.side == Side::Inviter && !contact.is_synced {
+        return set_state(connection, id, "waiting");
+    }
     groups::add_device(connection, &contact)?;
     let Some(conversation) = contact.conversation else {
-        return link(connection, &contact);
+        return Ok(());
     };
 
+    if devices(connection, Some(conversation))?.len() > 1 {
+        announce_change(connection, conversation, &Notice::DeviceAdded)?;
+    }
     let shared = shared_conversation(connection, conversation)?;
     if contact.is_synced || shared.is_hidden {
         return Ok(());
@@ -36,12 +91,27 @@ pub fn connected(connection: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-fn link(connection: &Connection, device: &Contact) -> Result<()> {
-    if device.is_synced || device.side == Side::Joiner {
-        return Ok(());
+fn set_state(connection: &Connection, id: i64, state: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE contacts SET state = ? WHERE id = ?",
+        params![state, id],
+    )?;
+    Ok(())
+}
+
+pub fn confirm(connection: &Connection, id: i64) -> Result<()> {
+    let device = contact(connection, id)?;
+    if device.state != ContactState::Waiting {
+        return Err(Error::NotConnected);
     }
-    let name = own_name(connection)?;
-    send(connection, device.id, Content::Account { name })?;
+    set_state(connection, id, "connected")?;
+    groups::add_device(connection, &device)?;
+
+    let account = Content::Account {
+        name: own_name(connection)?,
+        standing: own_standing(connection, &device)?,
+    };
+    send(connection, id, account)?;
 
     let mut statement = connection.prepare_cached(
         "SELECT min(contacts.id) FROM contacts
@@ -51,10 +121,10 @@ fn link(connection: &Connection, device: &Contact) -> Result<()> {
          GROUP BY identity",
     )?;
     let known: Vec<i64> = statement
-        .query_map([device.id], |row| row.get(0))?
+        .query_map([id], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in known {
-        introduce(connection, device, &contact(connection, id)?)?;
+        introduce(connection, &device, &contact(connection, id)?)?;
     }
     Ok(())
 }
@@ -67,6 +137,10 @@ fn introduce(connection: &Connection, device: &Contact, contact: &Contact) -> Re
             identity: of.identity.clone().ok_or(Error::NotConnected)?,
             secret,
             server: device.writes_to.clone(),
+            standing: Standing {
+                is_primary: of.is_primary,
+                endorsement: of.endorsement.clone(),
+            },
         })
     };
     let conversation = contact
@@ -92,10 +166,23 @@ pub fn join_device(
     device: &Introduction,
 ) -> Result<()> {
     let conversation = sender.conversation;
-    if has_device(connection, conversation, &device.identity)? {
+    let introducer = sender.identity.as_ref().ok_or(Error::NotConnected)?;
+    let endorsement = device.standing.endorsement.as_ref();
+    let is_agreed = is_endorsed(
+        introducer,
+        &device.identity,
+        endorsement.ok_or(Error::InvalidMessage)?,
+    )?;
+    let has_primary = has_primary(connection, conversation)?;
+    if !is_agreed || has_primary && !sender.is_primary {
+        return Err(Error::InvalidMessage);
+    }
+
+    let known = all_devices(connection, conversation)?;
+    if is_listed(&known, &device.identity) {
         return Ok(());
     }
-    if devices(connection, conversation)?.len() >= MAX_DEVICES {
+    if known.len() >= MAX_DEVICES {
         return Err(Error::TooLarge);
     }
     create_contact(
@@ -108,9 +195,16 @@ pub fn join_device(
             server: &device.server,
             identity: Some(&device.identity),
             is_synced: sender.is_own_device(),
+            is_primary: device.standing.is_primary && !has_primary,
         },
     )?;
-    announce_change(connection, conversation, &Notice::DeviceAdded)
+    Ok(())
+}
+
+fn is_listed(devices: &[Contact], identity: &[u8]) -> bool {
+    devices
+        .iter()
+        .any(|device| device.identity.as_deref() == Some(identity))
 }
 
 pub fn invite_contact(
@@ -125,7 +219,8 @@ pub fn invite_contact(
     let conversation = conversation
         .map(|shared| find_or_create(connection, shared))
         .transpose()?;
-    if has_device(connection, conversation, &introduced.identity)? {
+    let known = all_devices(connection, conversation)?;
+    if is_listed(&known, &introduced.identity) {
         return Ok(());
     }
     groups::invite(
@@ -138,6 +233,7 @@ pub fn invite_contact(
             server: &introduced.server,
             identity: Some(&introduced.identity),
             is_synced: true,
+            is_primary: introduced.standing.is_primary,
         },
     )?;
     Ok(())
@@ -151,6 +247,9 @@ fn find_or_create(connection: &Connection, shared: &SharedConversation) -> Resul
 }
 
 pub fn remove(connection: &Connection, id: i64) -> Result<()> {
+    if !is_primary(connection)? {
+        return Err(Error::NotPrimary);
+    }
     let device = contact(connection, id)?;
     if !device.is_own_device() {
         return Err(Error::UnknownConversation);
@@ -189,40 +288,54 @@ pub fn receive_removal(
     sender: &Contact,
     identity: &[u8],
 ) -> Result<bool> {
+    if !sender.is_primary {
+        return Err(Error::InvalidMessage);
+    }
     let own = own_identity(connection)?.identity_key().serialize();
     if sender.is_own_device() && *identity == *own {
         return Ok(true);
     }
+    connection.execute(
+        "DELETE FROM members WHERE identity = ?1 AND EXISTS
+         (SELECT 1 FROM members AS other WHERE other.group_id = members.group_id AND other.person = members.person
+         AND other.identity = ?2)",
+        params![identity, sender.identity],
+    )?;
     let removed = connection.execute(
         "DELETE FROM contacts WHERE conversation IS ? AND identity = ? AND id != ?",
         params![sender.conversation, identity, sender.id],
     )?;
     if removed > 0 {
         groups::remove_identity(connection, identity)?;
-        announce_change(connection, sender.conversation, &Notice::DeviceRemoved)?;
+        if let Some(conversation) = sender.conversation {
+            announce_change(connection, conversation, &Notice::DeviceRemoved)?;
+        }
     }
     Ok(false)
 }
 
 fn announce_change(
     connection: &Connection,
-    conversation: Option<i64>,
+    conversation: i64,
     notice: &Notice,
 ) -> Result<()> {
-    let Some(conversation) = conversation else {
-        return Ok(());
-    };
     set_verified(connection, conversation, false)?;
     store_notice(connection, conversation, notice)
 }
 
 pub fn adopt_account(
     connection: &Connection,
-    sender: &Contact,
+    sender: &mut Contact,
     name: &str,
+    standing: Standing,
 ) -> Result<()> {
     if !sender.is_own_device() {
         return Err(Error::InvalidMessage);
     }
-    store_setting(connection, "name", name.as_bytes())
+    accept_standing(connection, sender, standing)?;
+    connection.execute(
+        "UPDATE contacts SET endorsement = ? WHERE id = ?",
+        params![sender.endorsement, sender.id],
+    )?;
+    store_setting(connection, "name", clean_name(name).as_bytes())
 }

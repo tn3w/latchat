@@ -1,44 +1,83 @@
 mod store;
 
+use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use latchat_wire::proof::Puzzle;
 use latchat_wire::{
-    MAX_ACKNOWLEDGED, MAX_KEYS, Request, Response, read_frame, write_frame,
+    Address, MAX_ACKNOWLEDGED, MAX_KEYS, Outcome, Request, Response, read_frame, tls,
+    write_frame,
 };
 use store::{Delivered, Store};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::time::{interval, sleep, timeout};
+use tokio_rustls::TlsAcceptor;
 
 const MAX_BLOBS: usize = 120_000;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Mailboxes {
     store: Mutex<Store>,
+    acceptor: TlsAcceptor,
     instance: u64,
 }
 
 impl Mailboxes {
-    pub fn new(max_blobs: usize) -> Self {
-        Self {
-            store: Mutex::new(Store::new(max_blobs)),
+    pub fn new(max_blobs: usize, effort: u32) -> Result<Self> {
+        let (acceptor, _) = tls::create_acceptor()?;
+        Ok(Self {
+            store: Mutex::new(Store::new(max_blobs, effort)),
+            acceptor,
             instance: rand::random(),
-        }
+        })
+    }
+
+    pub fn accept_only(&self, expected: HashSet<Address>) {
+        self.store().accept_only(expected);
+    }
+
+    pub async fn welcome(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+    ) -> Result<()> {
+        let handshake = self.acceptor.accept(stream);
+        let stream = timeout(HANDSHAKE_TIMEOUT, handshake).await??;
+        let challenge = tls::challenge(stream.get_ref().1)?;
+        self.handle(stream, Some(challenge)).await
     }
 
     pub async fn handle(
         &self,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        challenge: Option<[u8; 32]>,
     ) -> Result<()> {
         let mut delivered = Delivered::new();
+        let mut numbers = 0..;
         loop {
             let request = timeout(IDLE_TIMEOUT, read_frame(&mut stream)).await??;
             let outcome = match request {
-                Request::Put { address, blob } => {
-                    self.store().put(address, blob, Instant::now())
+                Request::Put {
+                    address,
+                    proof,
+                    blob,
+                } => {
+                    let number = numbers.next().ok_or(ErrorKind::InvalidInput)?;
+                    let effort = self.store().effort();
+                    let puzzle = challenge.map(|challenge| Puzzle {
+                        challenge,
+                        number,
+                        effort,
+                    });
+                    if puzzle.is_none_or(|puzzle| puzzle.accepts(&proof)) {
+                        self.store().put(address, blob, Instant::now())
+                    } else {
+                        Outcome::Unpaid
+                    }
                 }
                 Request::Take { keys, acknowledged }
                     if keys.len() <= MAX_KEYS
@@ -51,6 +90,7 @@ impl Mailboxes {
 
             let response = Response {
                 instance: self.instance,
+                effort: self.store().effort(),
                 outcome,
             };
             timeout(WRITE_TIMEOUT, write_frame(&mut stream, &response)).await??;
@@ -68,8 +108,8 @@ impl Mailboxes {
     }
 }
 
-pub async fn serve(listener: TcpListener) {
-    let mailboxes = Arc::new(Mailboxes::new(MAX_BLOBS));
+pub async fn serve(listener: TcpListener, effort: u32) -> Result<()> {
+    let mailboxes = Arc::new(Mailboxes::new(MAX_BLOBS, effort)?);
     tokio::spawn(remove_expired(mailboxes.clone()));
 
     loop {
@@ -80,7 +120,7 @@ pub async fn serve(listener: TcpListener) {
         let mailboxes = mailboxes.clone();
         tokio::spawn(async move {
             stream.set_nodelay(true)?;
-            mailboxes.handle(stream).await
+            mailboxes.welcome(stream).await
         });
     }
 }
@@ -90,5 +130,43 @@ async fn remove_expired(mailboxes: Arc<Mailboxes>) {
     loop {
         minutes.tick().await;
         mailboxes.remove_expired();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use latchat_wire::BLOB_SIZE;
+    use latchat_wire::proof::Proof;
+    use tokio::io::duplex;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_paid_blobs_are_stored() {
+        let mailboxes = Mailboxes::new(1_000, 16).unwrap();
+        let (near, far) = duplex(64 * 1024);
+        tokio::spawn(async move { mailboxes.welcome(far).await });
+        let mut stream = tls::connect(near, None).await.unwrap();
+        let puzzle = Puzzle {
+            challenge: tls::challenge(stream.get_ref().1).unwrap(),
+            number: 1,
+            effort: 16,
+        };
+
+        let paid = puzzle.solve();
+        for (proof, expected) in [
+            (Proof::default(), Outcome::Unpaid),
+            (paid, Outcome::Stored),
+            (paid, Outcome::Unpaid),
+        ] {
+            let request = Request::Put {
+                address: [1; 32],
+                proof,
+                blob: vec![0; BLOB_SIZE],
+            };
+            write_frame(&mut stream, &request).await.unwrap();
+            let response: Response = read_frame(&mut stream).await.unwrap();
+            assert_eq!(response.outcome, expected);
+        }
     }
 }

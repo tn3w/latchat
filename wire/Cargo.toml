@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+equix = "0.8"
 postcard.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true

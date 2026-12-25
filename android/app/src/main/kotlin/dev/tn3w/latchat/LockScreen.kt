@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -52,7 +51,7 @@ private const val MIN_PASSWORD_LENGTH = 6
 private val LOCK_MINUTES = listOf(0, 1, 5, 30)
 
 @Composable
-fun UnlockScreen() {
+fun UnlockScreen(isRinging: Boolean) {
     val application = LocalContext.current.latchat
     val lock = remember { application.vault.lock }
 
@@ -67,6 +66,7 @@ fun UnlockScreen() {
     ) {
         val title = stringResource(R.string.locked)
         Text(title, style = MaterialTheme.typography.headlineMedium)
+        if (isRinging) Text(stringResource(R.string.call_incoming))
         when (lock) {
             Lock.NONE -> LaunchedEffect(Unit) {
                 withContext(Dispatchers.IO) { application.unlockWithoutPrompt() }
@@ -82,7 +82,7 @@ fun UnlockScreen() {
 private fun PasswordUnlock() {
     val application = LocalContext.current.latchat
     val scope = rememberCoroutineScope()
-    val password = rememberTextFieldState()
+    val password = remember { TextFieldState() }
     var isWrong by remember { mutableStateOf(false) }
     var isChecking by remember { mutableStateOf(false) }
 
@@ -160,6 +160,55 @@ private fun Activity.confirm(createCipher: () -> Cipher, onConfirmed: (Cipher) -
 }
 
 @Composable
+fun rememberConfirmation(): (() -> Unit) -> Unit {
+    val activity = LocalActivity.current ?: return {}
+    val vault = activity.latchat.vault
+    var waiting by remember { mutableStateOf<(() -> Unit)?>(null) }
+    waiting?.let { work ->
+        ConfirmPassword({ waiting = null }) {
+            waiting = null
+            work()
+        }
+    }
+    return { work ->
+        when (vault.lock) {
+            Lock.NONE -> work()
+            Lock.PASSWORD -> waiting = work
+            Lock.PHONE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.confirm({ vault.openingCipher() }) { work() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfirmPassword(onCancel: () -> Unit, onConfirmed: () -> Unit) {
+    val vault = LocalContext.current.latchat.vault
+    val scope = rememberCoroutineScope()
+    val password = remember { TextFieldState() }
+    var isWrong by remember { mutableStateOf(false) }
+    val check = {
+        scope.launch {
+            val key = withContext(Dispatchers.IO) { vault.open("${password.text}") }
+            if (key == null) isWrong = true else onConfirmed()
+        }
+        Unit
+    }
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(stringResource(R.string.confirm_password)) },
+        text = { PasswordField(password, R.string.password, isWrong, check) },
+        dismissButton = {
+            TextButton(onCancel) { Text(stringResource(R.string.cancel)) }
+        },
+        confirmButton = {
+            TextButton(check) { Text(stringResource(R.string.confirm)) }
+        },
+    )
+}
+
+@Composable
 fun EraseButton() {
     val context = LocalContext.current
     var isAsking by remember { mutableStateOf(false) }
@@ -202,6 +251,7 @@ fun LockSettingsScreen(onBack: () -> Unit) {
             isChoosingPassword = false
         }
     }
+    val confirm = rememberConfirmation()
     val choose: (Lock) -> Unit = { chosen ->
         when (chosen) {
             Lock.NONE -> change { vault.removeLock(application.key) }
@@ -217,11 +267,17 @@ fun LockSettingsScreen(onBack: () -> Unit) {
     Page(stringResource(R.string.app_lock), onBack) {
         Text(stringResource(R.string.app_lock_explanation))
         Section(R.string.unlock_with) {
-            Choice(R.string.lock_none, lock == Lock.NONE) { choose(Lock.NONE) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Choice(R.string.lock_phone, lock == Lock.PHONE) { choose(Lock.PHONE) }
+            Choice(R.string.lock_none, lock == Lock.NONE) {
+                confirm { choose(Lock.NONE) }
             }
-            Choice(R.string.password, lock == Lock.PASSWORD) { choose(Lock.PASSWORD) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Choice(R.string.lock_phone, lock == Lock.PHONE) {
+                    confirm { choose(Lock.PHONE) }
+                }
+            }
+            Choice(R.string.password, lock == Lock.PASSWORD) {
+                confirm { choose(Lock.PASSWORD) }
+            }
         }
         if (isChoosingPassword) {
             NewPassword({ isChoosingPassword = false }) {
@@ -234,8 +290,8 @@ fun LockSettingsScreen(onBack: () -> Unit) {
 
 @Composable
 private fun NewPassword(onCancel: () -> Unit, onChosen: (String) -> Unit) {
-    val password = rememberTextFieldState()
-    val repeated = rememberTextFieldState()
+    val password = remember { TextFieldState() }
+    val repeated = remember { TextFieldState() }
     val chosen = "${password.text}"
     val isValid = chosen.length >= MIN_PASSWORD_LENGTH && chosen == "${repeated.text}"
     val save = { if (isValid) onChosen(chosen) }

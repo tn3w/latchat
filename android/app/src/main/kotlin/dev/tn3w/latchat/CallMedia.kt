@@ -17,6 +17,7 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
 import android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Bundle
@@ -24,6 +25,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Display
 import android.view.Surface
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
@@ -70,8 +72,8 @@ class CallMedia(
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         @Suppress("DEPRECATION")
         audioManager.isSpeakerphoneOn = hasVideo
-        thread(name = "record audio", block = ::recordAudio)
-        thread(name = "play audio", block = ::playAudio)
+        run("record audio", ::recordAudio)
+        run("play audio", ::playAudio)
     }
 
     fun stop() {
@@ -86,7 +88,17 @@ class CallMedia(
     }
 
     fun showRemoteVideo(surface: Surface) {
-        thread(name = "play video") { playVideo(surface) }
+        run("play video") { playVideo(surface) }
+    }
+
+    private fun run(name: String, work: () -> Unit) = thread(name = name) {
+        try {
+            work()
+        } catch (_: RuntimeException) {
+            core.endCall()
+        } catch (_: IOException) {
+            core.endCall()
+        }
     }
 
     fun showOwnVideo(preview: Surface) {
@@ -136,7 +148,7 @@ class CallMedia(
             setByteBuffer("csd-1", nanoseconds(PRE_SKIP * 1_000_000_000L / SAMPLE_RATE))
             setByteBuffer("csd-2", nanoseconds(SEEK_PRE_ROLL_NANOSECONDS))
         }
-        val decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+        val decoder = createSoftwareDecoder(MediaFormat.MIMETYPE_AUDIO_OPUS)
         decoder.configure(format, null, null, 0)
         decoder.start()
         val track = AudioTrack.Builder()
@@ -171,6 +183,7 @@ class CallMedia(
         var rotation: Byte = 0
         while (isRunning && surface.isValid) {
             val frame = receivedVideo.poll(100, TimeUnit.MILLISECONDS) ?: continue
+            if (frame[0] !in 0..3) continue
             val picture = frame.copyOfRange(1, frame.size)
             if (frame[0] != rotation) {
                 decoder?.release()
@@ -190,7 +203,7 @@ class CallMedia(
         val type = MediaFormat.MIMETYPE_VIDEO_AVC
         val format = MediaFormat.createVideoFormat(type, VIDEO_WIDTH, VIDEO_HEIGHT)
         format.setInteger(MediaFormat.KEY_ROTATION, rotation)
-        return MediaCodec.createDecoderByType(type).apply {
+        return createSoftwareDecoder(type).apply {
             configure(format, surface, null, 0)
             start()
         }
@@ -313,6 +326,17 @@ private class Camera(
         override fun onDisconnected(device: CameraDevice) = device.close()
 
         override fun onError(device: CameraDevice, error: Int) = device.close()
+    }
+}
+
+private fun createSoftwareDecoder(type: String): MediaCodec {
+    val software = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.find {
+        !it.isEncoder && it.isSoftwareOnly && type in it.supportedTypes
+    }
+    return if (software == null) {
+        MediaCodec.createDecoderByType(type)
+    } else {
+        MediaCodec.createByCodecName(software.name)
     }
 }
 

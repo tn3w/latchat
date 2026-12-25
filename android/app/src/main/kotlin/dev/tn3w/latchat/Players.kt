@@ -1,7 +1,6 @@
 package dev.tn3w.latchat
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
@@ -18,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.graphics.createBitmap
+import java.nio.ByteBuffer
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -62,6 +64,7 @@ import kotlinx.coroutines.withContext
 import uniffi.latchat.Latchat
 import uniffi.latchat.LatchatException
 import uniffi.latchat.StoredMessage
+import uniffi.latchat.decodePicture
 
 private class BytesSource(private val bytes: ByteArray) : MediaDataSource() {
     override fun getSize() = bytes.size.toLong()
@@ -76,6 +79,8 @@ private class BytesSource(private val bytes: ByteArray) : MediaDataSource() {
 
     override fun close() = Unit
 }
+
+private val MAX_PREVIEW_HEIGHT = 400.dp
 
 private var playingMessage by mutableStateOf<Long?>(null)
 
@@ -128,7 +133,7 @@ private fun Fullscreen(onClose: () -> Unit, content: @Composable () -> Unit) {
 @Composable
 fun Picture(message: StoredMessage) {
     var isOpen by remember { mutableStateOf(false) }
-    val decoded by rememberBitmap(message.id, ::decodePicture)
+    val decoded by rememberBitmap(message.id, ::decodeBitmap)
     val picture = decoded?.asImageBitmap() ?: return
 
     Image(
@@ -137,8 +142,9 @@ fun Picture(message: StoredMessage) {
         Modifier
             .clip(MaterialTheme.shapes.medium)
             .clickable { isOpen = true }
-            .fillMaxWidth(),
-        contentScale = ContentScale.FillWidth,
+            .fillMaxWidth()
+            .heightIn(max = MAX_PREVIEW_HEIGHT),
+        contentScale = ContentScale.Fit,
     )
     if (!isOpen) return
     Fullscreen({ isOpen = false }) {
@@ -146,13 +152,11 @@ fun Picture(message: StoredMessage) {
     }
 }
 
-private fun decodePicture(bytes: ByteArray): Bitmap? {
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    val longest = maxOf(options.outWidth, options.outHeight)
-    options.inSampleSize = longest / MAX_PICTURE_SIDE + 1
-    options.inJustDecodeBounds = false
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+fun decodeBitmap(bytes: ByteArray): Bitmap? {
+    val picture = decodePicture(bytes) ?: return null
+    return createBitmap(picture.width.toInt(), picture.height.toInt()).apply {
+        copyPixelsFromBuffer(ByteBuffer.wrap(picture.pixels))
+    }
 }
 
 @Composable
@@ -235,8 +239,8 @@ fun VideoPlayer(message: StoredMessage) {
             Image(
                 it.asImageBitmap(),
                 null,
-                Modifier.fillMaxWidth(),
-                contentScale = ContentScale.FillWidth,
+                Modifier.fillMaxWidth().heightIn(max = MAX_PREVIEW_HEIGHT),
+                contentScale = ContentScale.Fit,
             )
         }
         Icon(
@@ -250,22 +254,27 @@ fun VideoPlayer(message: StoredMessage) {
 }
 
 private fun decodeFirstFrame(bytes: ByteArray): Bitmap? =
-    MediaMetadataRetriever().use { retriever ->
-        retriever.setDataSource(BytesSource(bytes))
-        retriever.frameAtTime
+    try {
+        MediaMetadataRetriever().use { retriever ->
+            retriever.setDataSource(BytesSource(bytes))
+            retriever.frameAtTime
+        }
+    } catch (_: RuntimeException) {
+        null
     }
 
 @Composable
 private fun FullscreenVideo(id: Long, onClose: () -> Unit) {
     val player by rememberPlayer(id)
     Fullscreen(onClose) {
-        val open = player ?: return@Fullscreen
+        val open = player?.takeIf { it.videoHeight > 0 } ?: return@Fullscreen
         DisposableEffect(open) {
             open.setOnCompletionListener { onClose() }
             onDispose { open.setOnCompletionListener(null) }
         }
         AndroidExternalSurface(
             Modifier.aspectRatio(open.videoWidth.toFloat() / open.videoHeight),
+            isSecure = hidesScreen(),
         ) {
             onSurface { surface, _, _ ->
                 open.setSurface(surface)

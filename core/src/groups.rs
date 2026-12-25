@@ -2,16 +2,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::content::{Content, Identifier, Member, SharedConversation};
 use crate::database::{
-    Contact, ContactState, NewContact, connected_contact, contact,
+    Contact, ContactState, NewContact, clean_name, connected_contact, contact,
     conversation_by_identifier, create_contact, create_conversation, devices, own_name,
-    pick_mailbox, settings, shared_conversation, text_setting,
+    pick_mailbox, settings, shared_conversation, store_notice, text_setting,
 };
+use crate::devices::own_standing;
 use crate::outbox::{send, send_card};
 use crate::secret::{Secret, Side};
 use crate::signal::{create_card, own_identity};
-use crate::{Error, Result};
+use crate::{Error, Notice, Result};
 
 const MAX_MEMBERS: usize = 32;
+const MAX_PENDING_MEMBERS: i64 = 64;
+pub const MAX_LISTED_MEMBERS: usize = MAX_MEMBERS + 1;
 
 pub struct Group {
     pub id: i64,
@@ -120,6 +123,9 @@ pub fn add_device(connection: &Connection, device: &Contact) -> Result<()> {
     }
 
     for (id, person) in memberships {
+        if members(connection, id)?.len() >= MAX_MEMBERS {
+            continue;
+        }
         insert_member(connection, id, person, device)?;
         announce(connection, id)?;
     }
@@ -200,13 +206,14 @@ pub fn receive_update(
 
     let own = own_identity(connection)?.identity_key().serialize();
     let is_member = listed.iter().any(|member| *member.identity == *own);
-    if !is_member || listed.len() > MAX_MEMBERS + 1 {
+    if !is_member || listed.is_empty() {
         if let Some(group) = known {
             connection.execute("DELETE FROM members WHERE group_id = ?", [group.id])?;
         }
         return Ok(());
     }
 
+    let is_new = known.is_none();
     let id = match known {
         Some(group) => group.id,
         None => insert(connection, conversation, sender.identity.as_deref())?,
@@ -237,6 +244,10 @@ pub fn receive_update(
                 &own,
                 member,
             )?;
+            if !is_new {
+                let name = clean_name(&member.name);
+                store_notice(connection, id, &Notice::MemberAdded { name })?;
+            }
         }
     }
     Ok(())
@@ -252,7 +263,9 @@ fn meet(
 ) -> Result<()> {
     let known =
         connected_contact(connection, &member.identity)?.map(|contact| contact.id);
-    let invites = known.is_none() && *own < *member.identity;
+    let invites = known.is_none()
+        && *own < *member.identity
+        && pending_members(connection)? < MAX_PENDING_MEMBERS;
     let contact = if invites {
         let secret = Secret::random();
         let server = pick_mailbox(connection)?;
@@ -266,6 +279,7 @@ fn meet(
                 server: &server,
                 identity: Some(&member.identity),
                 is_synced: false,
+                is_primary: false,
             },
         )?;
         let introduction = Content::Introduction {
@@ -283,9 +297,22 @@ fn meet(
     connection.execute(
         "INSERT INTO members (group_id, identity, person, name, contact)
          VALUES (?, ?, ?, ?, ?)",
-        params![id, member.identity, member.person, member.name, contact],
+        params![
+            id,
+            member.identity,
+            member.person,
+            clean_name(&member.name),
+            contact
+        ],
     )?;
     Ok(())
+}
+
+fn pending_members(connection: &Connection) -> Result<i64> {
+    let statement = "SELECT count(*) FROM contacts
+         JOIN conversations ON conversations.id = conversation
+         WHERE is_hidden AND state != 'connected'";
+    Ok(connection.query_row(statement, [], |row| row.get(0))?)
 }
 
 fn hidden_conversation(connection: &Connection, name: &str) -> Result<i64> {
@@ -301,7 +328,9 @@ fn hidden_conversation(connection: &Connection, name: &str) -> Result<i64> {
 pub fn invite(connection: &Connection, invited: &NewContact) -> Result<i64> {
     let id = create_contact(connection, invited)?;
     let created = contact(connection, id)?;
-    let card = create_card(connection, id, own_name_for(connection, &created)?)?;
+    let name = own_name_for(connection, &created)?;
+    let standing = own_standing(connection, &created)?;
+    let card = create_card(connection, id, name, standing)?;
     send_card(connection, &created, &card)?;
     Ok(id)
 }
@@ -358,7 +387,11 @@ pub fn receive_introduction(
     };
     let members = members(connection, group.id)?;
     let known = members.iter().find(|known| known.member.identity == from);
-    let Some(KnownMember { member, .. }) = known else {
+    let Some(KnownMember {
+        member,
+        contact: None,
+    }) = known
+    else {
         return Ok(());
     };
 
@@ -372,6 +405,7 @@ pub fn receive_introduction(
             server,
             identity: Some(from),
             is_synced: false,
+            is_primary: false,
         },
     )?;
     connection.execute(

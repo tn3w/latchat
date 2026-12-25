@@ -13,25 +13,34 @@ mod signal;
 mod tests;
 mod tor;
 
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
+use futures::FutureExt;
 use latchat_server::Mailboxes;
 use libsignal_core::curve::CurveError;
 use libsignal_protocol::SignalProtocolError;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::sleep;
 use tracing::debug;
+use zeroize::Zeroizing;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 use call::{Host, Microphone, Outgoing, RING_TIMEOUT, media_queue};
 use content::{
-    CallOffer, Content, File, Identifier, MAX_FILE_SIZE, MAX_TEXT_SIZE,
+    CallOffer, Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_TEXT_SIZE,
     SharedConversation,
 };
 use database::{
@@ -47,11 +56,17 @@ use tor::{Dialer, Tor};
 uniffi::setup_scaffolding!();
 
 const INVITE_PREFIX: &str = "latchat:";
-const MAX_CALL_OFFER_AGE: i64 = 2 * 60 * 1000;
+const MAX_CALL_OFFER_AGE: u64 = 2 * 60 * 1000;
 const MAX_BRIDGES: usize = 6;
 const MAX_HOSTED_BLOBS: usize = 8_000;
 const KEY_PREFIX: &str = "latchat-key:";
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const CLEANING_INTERVAL: Duration = Duration::from_secs(5);
+const THOROUGH_CLEANINGS: usize = 12;
+const PASSWORD_MEMORY_KIBIBYTES: u32 = 64 * 1024;
+const PASSWORD_PASSES: u32 = 3;
+const PASSWORD_LANES: u32 = 4;
+const MAX_PICTURE_SIDE: usize = 2048;
 
 use LatchatError as Error;
 
@@ -63,7 +78,7 @@ pub enum LatchatError {
     #[error("the database is damaged or locked")]
     Storage,
     #[error("database: {0}")]
-    Database(#[from] rusqlite::Error),
+    Database(rusqlite::Error),
     #[error("signal protocol: {0}")]
     Signal(SignalProtocolError),
     #[error("the message is invalid")]
@@ -100,10 +115,27 @@ pub enum LatchatError {
     InvalidServer,
     #[error("one server or hidden service is needed to receive messages")]
     LastMailbox,
+    #[error("only the first device can link and remove devices")]
+    NotPrimary,
     #[error("only an app without chats can become another device")]
     NotEmpty,
     #[error("the call could not be set up")]
     Call,
+}
+
+impl Error {
+    fn is_storage(&self) -> bool {
+        matches!(self, Self::Database(_) | Self::Storage)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            None | Some(ErrorCode::ConstraintViolation) => Self::InvalidMessage,
+            Some(_) => Self::Database(error),
+        }
+    }
 }
 
 impl From<SignalProtocolError> for Error {
@@ -160,6 +192,7 @@ pub struct GroupMember {
     pub contact: Option<i64>,
     pub conversation: Option<i64>,
     pub is_connected: bool,
+    pub is_verified: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
@@ -175,6 +208,7 @@ pub enum MessageState {
 pub enum Notice {
     DeviceAdded,
     DeviceRemoved,
+    MemberAdded { name: String },
     TimerChanged { seconds: u32 },
 }
 
@@ -237,11 +271,14 @@ pub struct Mailbox {
 pub struct Device {
     pub id: i64,
     pub name: String,
+    pub safety_number: String,
+    pub is_confirmed: bool,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Invite {
     secret: [u8; 32],
+    identity: Vec<u8>,
     server: Option<String>,
     is_device: bool,
 }
@@ -301,6 +338,7 @@ struct ActiveCall {
     id: Identifier,
     status: CallStatus,
     offer: Option<CallOffer>,
+    is_trusted: bool,
     microphone: Microphone,
     outgoing: Option<Outgoing>,
     reaching: JoinSet<Result<Box<dyn tor::Connection>>>,
@@ -310,7 +348,7 @@ struct ActiveCall {
 struct Core {
     database: Database,
     listener: Arc<dyn Listener>,
-    mailboxes: Arc<Mailboxes>,
+    mailboxes: Mutex<HashMap<String, Arc<Mailboxes>>>,
     call: Mutex<Option<ActiveCall>>,
     call_host: Mutex<Option<Host>>,
 }
@@ -342,15 +380,19 @@ impl Latchat {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let directory = PathBuf::from(directory);
         std::fs::create_dir_all(&directory)?;
-        let database = Database::open(&directory.join("latchat.db"), &key)?;
+        let database =
+            Database::open(&directory.join("latchat.db"), &Zeroizing::new(key))?;
+        let core = Arc::new(Core {
+            database,
+            listener,
+            mailboxes: Mutex::default(),
+            call: Mutex::default(),
+            call_host: Mutex::default(),
+        });
+        let cleaned = Arc::downgrade(&core);
+        thread::spawn(move || clean_regularly(&cleaned));
         Ok(Arc::new(Self {
-            core: Arc::new(Core {
-                database,
-                listener,
-                mailboxes: Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS)),
-                call: Mutex::default(),
-                call_host: Mutex::default(),
-            }),
+            core,
             directory,
             lyrebird,
             is_foreground: watch::Sender::new(true),
@@ -360,14 +402,12 @@ impl Latchat {
     }
 
     pub fn name(&self) -> Result<String> {
-        self.core
-            .database
-            .transact(|connection| own_name(connection))
+        self.core.database.transact(own_name)
     }
 
     pub fn set_name(&self, name: String) -> Result<()> {
         self.core.database.transact(|connection| {
-            store_setting(connection, "name", name.trim().as_bytes())
+            store_setting(connection, "name", database::clean_name(&name).as_bytes())
         })
     }
 
@@ -502,6 +542,9 @@ impl Latchat {
 
     pub fn create_device_invite(&self) -> Result<String> {
         self.change(|connection| {
+            if !devices::is_primary(connection)? {
+                return Err(Error::NotPrimary);
+            }
             for unused in database::invited_devices(connection)? {
                 devices::remove(connection, unused.id)?;
             }
@@ -518,7 +561,9 @@ impl Latchat {
             if !database::contacts(connection)?.is_empty() {
                 return Err(Error::NotEmpty);
             }
-            store_setting(connection, "device", device.as_bytes())?;
+            let name = database::clean_name(&device);
+            store_setting(connection, "device", name.as_bytes())?;
+            devices::follow_primary(connection, &invite.identity)?;
             join(connection, None, &invite)
         })
     }
@@ -529,14 +574,34 @@ impl Latchat {
 
     pub fn devices(&self) -> Result<Vec<Device>> {
         self.read(|connection| {
-            let devices = database::devices(connection, None)?.into_iter();
-            Ok(devices
-                .map(|device| Device {
+            let own = own_identity(connection)?;
+            let mut devices = Vec::new();
+            for device in database::all_devices(connection, None)? {
+                let is_confirmed = device.state == ContactState::Connected;
+                let Some(identity) = device.identity else {
+                    continue;
+                };
+                if !is_confirmed && device.state != ContactState::Waiting {
+                    continue;
+                }
+                let own = std::slice::from_ref(&own);
+                devices.push(Device {
                     id: device.id,
                     name: device.name,
-                })
-                .collect())
+                    safety_number: signal::safety_number(own, &[identity])?,
+                    is_confirmed,
+                });
+            }
+            Ok(devices)
         })
+    }
+
+    pub fn is_primary_device(&self) -> Result<bool> {
+        self.read(devices::is_primary)
+    }
+
+    pub fn confirm_device(&self, id: i64) -> Result<()> {
+        self.change(|connection| devices::confirm(connection, id))
     }
 
     pub fn remove_device(&self, id: i64) -> Result<()> {
@@ -544,9 +609,10 @@ impl Latchat {
     }
 
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
-        self.core
-            .database
-            .transact(|connection| database::conversations(connection))
+        self.read(|connection| {
+            database::forget_messages(connection)?;
+            database::conversations(connection)
+        })
     }
 
     pub fn messages(&self, conversation: i64) -> Result<Vec<StoredMessage>> {
@@ -562,21 +628,20 @@ impl Latchat {
                 return Ok(false);
             }
             let shared = shared_conversation(connection, conversation)?;
-            let mut content = Content::Read {
-                conversation: Some(shared.identifier),
-                messages: messages.clone(),
-            };
-            outbox::send_to_devices(connection, None, rand::random(), &content)?;
-
             let is_group = groups::get(connection, conversation)?.is_some();
             let settings = database::settings(connection)?.in_effect();
+            let tell = |devices, conversation| {
+                messages.chunks(MAX_ENTRIES).try_for_each(|messages| {
+                    let content = Content::Read {
+                        conversation,
+                        messages: messages.to_vec(),
+                    };
+                    outbox::send_to_devices(connection, devices, rand::random(), &content)
+                })
+            };
+            tell(None, Some(shared.identifier))?;
             if !is_group && settings.sends_read_receipts {
-                content = Content::Read {
-                    conversation: None,
-                    messages,
-                };
-                let devices = Some(conversation);
-                outbox::send_to_devices(connection, devices, rand::random(), &content)?;
+                tell(Some(conversation), None)?;
             }
             Ok(true)
         })?;
@@ -645,49 +710,55 @@ impl Latchat {
     }
 
     pub fn safety_number(&self, conversation: i64) -> Result<String> {
-        self.read(|connection| {
-            let mut own = identities(connection, None)?;
-            own.push(own_identity(connection)?);
-            own.sort();
-            signal::safety_number(&own, &identities(connection, Some(conversation))?)
+        self.read(|connection| safety_number(connection, conversation))
+    }
+
+    pub fn verify_number(&self, conversation: i64, number: String) -> Result<bool> {
+        self.change(|connection| {
+            let is_right = safety_number(connection, conversation)? == number;
+            if is_right {
+                database::set_verified(connection, conversation, true)?;
+            }
+            Ok(is_right)
         })
     }
 
-    pub fn set_verified(&self, conversation: i64, is_verified: bool) -> Result<()> {
-        self.change(|connection| {
-            database::set_verified(connection, conversation, is_verified)
-        })
+    pub fn remove_verification(&self, conversation: i64) -> Result<()> {
+        self.change(|connection| database::set_verified(connection, conversation, false))
     }
 
     pub fn public_key(&self) -> Result<String> {
-        let identity = self.read(own_identity)?;
-        Ok(format!(
-            "{KEY_PREFIX}{}",
-            BASE64_URL_SAFE_NO_PAD.encode(identity)
-        ))
+        let identities = self.read(own_identities)?;
+        let encoded = BASE64_URL_SAFE_NO_PAD.encode(identities.concat());
+        Ok(format!("{KEY_PREFIX}{encoded}"))
     }
 
     pub fn verify_key(&self, conversation: i64, public_key: String) -> Result<bool> {
         let encoded = public_key.trim().trim_start_matches(KEY_PREFIX);
-        let Ok(identity) = BASE64_URL_SAFE_NO_PAD.decode(encoded) else {
+        let Ok(scanned) = BASE64_URL_SAFE_NO_PAD.decode(encoded) else {
             return Ok(false);
         };
         self.change(|connection| {
-            let devices = Some(conversation);
-            if !database::has_device(connection, devices, &identity)? {
-                return Ok(false);
+            let known = identities(connection, Some(conversation))?.concat();
+            let is_right = !known.is_empty() && known == scanned;
+            if is_right {
+                database::set_verified(connection, conversation, true)?;
             }
-            database::set_verified(connection, conversation, true)?;
-            Ok(true)
+            Ok(is_right)
         })
     }
 
     pub async fn start_call(&self, conversation: i64, video: bool) -> Result<()> {
         let tor = self.tor().await?;
         let id = rand::random();
-        let outgoing =
-            self.core
-                .begin_call(id, conversation, video, CallState::Preparing, None)?;
+        let outgoing = self.core.begin_call(
+            id,
+            conversation,
+            video,
+            CallState::Preparing,
+            None,
+            false,
+        )?;
 
         let core = self.core.clone();
         let outgoing = outgoing.ok_or(Error::Call)?;
@@ -710,6 +781,9 @@ impl Latchat {
 
     pub async fn accept_call(&self) -> Result<()> {
         let tor = self.tor().await?;
+        if let Some(call) = self.core.call().as_mut() {
+            call.is_trusted = true;
+        }
         self.core.reach_caller(&tor);
         let accepted = self.core.call().as_mut().and_then(|call| {
             let reaching = std::mem::take(&mut call.reaching);
@@ -753,8 +827,10 @@ impl Latchat {
                 let ended = match connected {
                     Ok(()) => {
                         let is_foreground = is_foreground.clone();
-                        relay::run(core.clone(), dialer.clone(), pace, is_foreground)
-                            .await
+                        let relay =
+                            relay::run(core.clone(), dialer.clone(), pace, is_foreground);
+                        let finished = AssertUnwindSafe(relay).catch_unwind().await;
+                        finished.unwrap_or(Err(Error::Offline))
                     }
                     Err(error) => Err(error),
                 };
@@ -790,6 +866,7 @@ impl Latchat {
         if bridges.is_empty() {
             return Err(Error::NoBridges);
         }
+        tor::check_bridges(bridges)?;
         self.core.store_bridges(bridges)?;
         if let Some(network) = self.network.lock().await.as_mut() {
             network.tor.use_bridges(bridges)?;
@@ -799,17 +876,14 @@ impl Latchat {
         Ok(())
     }
 
-    fn change<T>(
-        &self,
-        work: impl FnOnce(&rusqlite::Transaction) -> Result<T>,
-    ) -> Result<T> {
+    fn change<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let result = self.core.database.transact(work)?;
         self.core.listener.data_changed();
         Ok(result)
     }
 
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.core.database.transact(|transaction| work(transaction))
+        self.core.database.transact(work)
     }
 
     fn send(&self, conversation: i64, text: String, file: Option<File>) -> Result<()> {
@@ -848,7 +922,58 @@ impl Drop for Latchat {
     }
 }
 
+fn clean_regularly(core: &Weak<Core>) {
+    for round in 1.. {
+        thread::sleep(CLEANING_INTERVAL);
+        let Some(core) = core.upgrade() else {
+            return;
+        };
+        if let Err(error) = core.clean(round % THOROUGH_CLEANINGS == 0) {
+            debug!("cleaning failed: {error}");
+        }
+    }
+}
+
 impl Core {
+    fn clean(&self, is_thorough: bool) -> Result<()> {
+        let has_changed = self.database.transact(|connection| {
+            let mut has_changed = database::forget_messages(connection)?;
+            if is_thorough {
+                has_changed |= database::forget_expired(connection)?;
+                outbox::renew_secret(connection)?;
+            }
+            Ok(has_changed)
+        })?;
+        if is_thorough {
+            for mailboxes in self.mailboxes().values() {
+                mailboxes.remove_expired();
+            }
+        }
+        if has_changed {
+            self.listener.data_changed();
+        }
+        if has_changed || is_thorough {
+            self.database.empty_log()?;
+        }
+        Ok(())
+    }
+
+    fn mailboxes(&self) -> MutexGuard<'_, HashMap<String, Arc<Mailboxes>>> {
+        self.mailboxes
+            .lock()
+            .expect("no code panics while it holds the mailboxes")
+    }
+
+    fn hosted_mailboxes(&self, address: &str) -> Result<Arc<Mailboxes>> {
+        let mut hosted = self.mailboxes();
+        if let Some(mailboxes) = hosted.get(address) {
+            return Ok(mailboxes.clone());
+        }
+        let mailboxes = Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS, 1)?);
+        hosted.insert(address.to_owned(), mailboxes.clone());
+        Ok(mailboxes)
+    }
+
     fn bridges(&self) -> Result<Vec<String>> {
         let stored = self
             .database
@@ -878,34 +1003,37 @@ impl Core {
     }
 
     fn receive(self: &Arc<Self>, contact: i64, blob: &[u8]) -> Result<()> {
-        let event = self
+        let events = self
             .database
             .transact(|connection| inbox::receive(connection, contact, blob))?;
+        events.into_iter().try_for_each(|event| self.handle(event))
+    }
+
+    fn handle(self: &Arc<Self>, event: Event) -> Result<()> {
         match event {
-            None => {}
-            Some(Event::Changed) => self.listener.data_changed(),
-            Some(Event::Message {
+            Event::Changed => self.listener.data_changed(),
+            Event::Message {
                 conversation,
                 sender,
                 text,
-            }) => {
+            } => {
                 self.listener.data_changed();
                 self.listener.message_received(conversation, sender, text);
             }
-            Some(Event::Call {
+            Event::Call {
                 conversation,
                 sent_at,
                 offer,
-            }) => {
-                self.receive_call(conversation, sent_at, offer)?;
+                is_trusted,
+            } => {
+                self.receive_call(conversation, sent_at, offer, is_trusted)?;
             }
-            Some(Event::CallAnswered { call }) => self.dismiss_call(call),
-            Some(Event::Unlinked) => {
-                self.database
-                    .transact(|connection| database::erase(connection))?;
+            Event::CallAnswered { call } => self.dismiss_call(call),
+            Event::Unlinked => {
+                self.database.transact(database::erase)?;
                 self.listener.data_changed();
             }
-            Some(Event::CallEnded { conversation, call }) => {
+            Event::CallEnded { conversation, call } => {
                 let is_current = self
                     .call()
                     .as_ref()
@@ -923,17 +1051,19 @@ impl Core {
         conversation: i64,
         sent_at: i64,
         offer: CallOffer,
+        is_trusted: bool,
     ) -> Result<()> {
-        if now() - sent_at > MAX_CALL_OFFER_AGE {
+        if now().abs_diff(sent_at) > MAX_CALL_OFFER_AGE {
             return Ok(());
         }
 
         let call = offer.call;
         let video = offer.video;
-        let began =
-            self.begin_call(call, conversation, video, CallState::Incoming, Some(offer));
+        let state = CallState::Incoming;
+        let offer = Some(offer);
+        let began = self.begin_call(call, conversation, video, state, offer, is_trusted);
         if began.is_err() {
-            return self.tell(conversation, &Content::EndCall { call });
+            return Ok(());
         }
 
         let core = self.clone();
@@ -962,7 +1092,7 @@ impl Core {
 
     fn reach_caller(&self, dialer: &Arc<dyn Dialer>) {
         let mut active = self.call();
-        let Some(call) = active.as_mut() else {
+        let Some(call) = active.as_mut().filter(|call| call.is_trusted) else {
             return;
         };
         let onion = call.offer.as_ref().map(|offer| offer.onion.clone());
@@ -1000,6 +1130,7 @@ impl Core {
         video: bool,
         state: CallState,
         offer: Option<CallOffer>,
+        is_trusted: bool,
     ) -> Result<Option<Outgoing>> {
         let name = self.database.transact(|connection| {
             if database::devices(connection, Some(conversation))?.is_empty() {
@@ -1027,6 +1158,7 @@ impl Core {
             id,
             status: status.clone(),
             offer,
+            is_trusted,
             microphone,
             outgoing: kept,
             reaching: JoinSet::new(),
@@ -1100,14 +1232,20 @@ fn create_invite(connection: &Connection, conversation: Option<i64>) -> Result<S
             server: &server,
             identity: None,
             is_synced: false,
+            is_primary: false,
         },
     )?;
     let invite = Invite {
         secret: secret.0,
+        identity: own_identity(connection)?,
         server: Some(server).filter(|server| server != tor::DEFAULT_SERVER),
         is_device: conversation.is_none(),
     };
-    let encoded = BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&invite)?);
+    encode_invite(&invite)
+}
+
+fn encode_invite(invite: &Invite) -> Result<String> {
+    let encoded = BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(invite)?);
     Ok(format!("{INVITE_PREFIX}{encoded}"))
 }
 
@@ -1139,8 +1277,9 @@ fn join(
         side: Side::Joiner,
         secret: Secret(invite.secret),
         server: invite.server.as_deref().unwrap_or(tor::DEFAULT_SERVER),
-        identity: None,
+        identity: Some(&invite.identity),
         is_synced: false,
+        is_primary: false,
     };
     database::create_contact(connection, &contact)?;
     Ok(())
@@ -1181,6 +1320,18 @@ fn change_timer(connection: &Connection, conversation: i64, seconds: u32) -> Res
     })
 }
 
+fn safety_number(connection: &Connection, conversation: i64) -> Result<String> {
+    let others = identities(connection, Some(conversation))?;
+    signal::safety_number(&own_identities(connection)?, &others)
+}
+
+fn own_identities(connection: &Connection) -> Result<Vec<Vec<u8>>> {
+    let mut own = identities(connection, None)?;
+    own.push(own_identity(connection)?);
+    own.sort();
+    Ok(own)
+}
+
 fn own_identity(connection: &Connection) -> Result<Vec<u8>> {
     let identity = signal::own_identity(connection)?;
     Ok(identity.identity_key().serialize().into())
@@ -1202,10 +1353,41 @@ fn identities(
 #[uniffi::export]
 pub fn derive_key(password: String, salt: Vec<u8>) -> Result<Vec<u8>> {
     let mut key = vec![0; 32];
-    Argon2::default()
+    let password = Zeroizing::new(password);
+    let parameters = Params::new(
+        PASSWORD_MEMORY_KIBIBYTES,
+        PASSWORD_PASSES,
+        PASSWORD_LANES,
+        None,
+    );
+    let parameters = parameters.map_err(|_| Error::Storage)?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
         .hash_password_into(password.as_bytes(), &salt, &mut key)
         .map_err(|_| Error::Storage)?;
     Ok(key)
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[uniffi::export]
+pub fn decode_picture(jpeg: Vec<u8>) -> Option<Picture> {
+    let options = DecoderOptions::default()
+        .set_max_width(MAX_PICTURE_SIDE)
+        .set_max_height(MAX_PICTURE_SIDE)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let pixels = decoder.decode().ok()?;
+    let (width, height) = decoder.dimensions()?;
+    Some(Picture {
+        width: width as u32,
+        height: height as u32,
+        pixels,
+    })
 }
 
 fn now() -> i64 {

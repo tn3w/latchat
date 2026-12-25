@@ -20,28 +20,35 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 
 | Who watches | What they see |
 | --- | --- |
-| Phone network, ISP, state | HTTPS to the website of a WebTunnel bridge, in frames of one size at a steady pace |
+| Phone network, ISP, state | HTTPS to the website of a WebTunnel bridge, in frames of one size at random intervals that do not depend on your messages |
 | Bridge | Your IP address and that you use Tor, not what for |
-| Server | Random mailbox addresses that change every week, and sealed blobs of 4 KiB |
-| Contact | Your name and messages, not your IP address |
+| Server | Random mailbox addresses and sealed blobs of 4 KiB. It can tell which mailboxes one client reads, and when that client is online |
+| Contact | Your name, your messages and roughly when you are online, not your IP address |
 
-- **Contacts** meet through invites that work once. Nothing is registered anywhere. Compare
-  the safety number to rule out that somebody replaced an invite on its way.
+- **Contacts** meet through invites that work once and name the key of the inviter. Nothing
+  is registered anywhere. Compare the safety number to rule out that somebody replaced an
+  invite on its way or opened it first.
 - **Messages** use libsignal with PQXDH and the Triple Ratchet. Sessions without post-quantum
-  protection are refused. A second layer hides the Signal headers from the server.
-- **Traffic** has a constant pace. An idle client sends the same frames as a chatting one.
-  Every contact is written to over a separate Tor circuit.
+  protection are refused. A second layer hides the Signal headers from the server, and TLS
+  with ML-KEM protects the way to it.
+- **Traffic** follows random clocks. An idle client sends the same frames as a chatting one,
+  and a file does not speed them up. Every contact is written to over a separate Tor circuit.
 - **Devices** have their own Signal identity each. An empty app joins yours with a one-time
-  code. Contacts are told about every new device and lose the verified mark.
+  code, after you compared a number on both. Only your first device can add and remove
+  others. Contacts are told about every new device and lose the verified mark.
 - **Calls** run over a temporary onion service on the phone of the caller, never over the
   server. Packets have one size and leave at a constant pace, also in silence.
 - **The server** has no accounts, logs or database. It forgets blobs after delivery, after
   7 days, or when it restarts. Senders then send again.
+- **Spam** costs work: every stored blob needs the solution of an Equi-X puzzle, which takes
+  a phone a moment and gains little from graphics cards or special chips. The price doubles
+  with every eighth of the server that is full. The app solves puzzles in advance.
 - **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore
   and can be locked with a password (Argon2id), a fingerprint or the screen lock.
 - **Pictures and videos** are always encoded again before sending, which shrinks them and
   removes the location and other metadata. Audio is encoded again above 1 MB. Other files
-  are sent unchanged and can have up to 1 MB.
+  are sent unchanged and can have up to 1 MB. Received media is only opened when you tap it,
+  and pictures are decoded by memory-safe code.
 
 ## Settings
 
@@ -58,7 +65,8 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 Every client can host hidden services and share them with its contacts, who then write to it
 directly. Add one under Settings → Servers and remove the shared server. Your contacts move
 along on their own. Two clients that both do this need no server, but both have to be online
-at the same time to exchange messages.
+at the same time to exchange messages. Such a client sends no cover traffic, so an observer
+can see when it exchanges messages.
 
 ## Limits
 
@@ -67,15 +75,22 @@ at the same time to exchange messages.
   keys of Signal are classical. Tor circuits are classical too, but carry only
   post-quantum encrypted content.
 - A new device starts without the old messages. A group is managed on the device that
-  created it.
+  created it. Its admin introduces the members to each other and could replace their keys;
+  compare safety numbers with members who matter.
 - Hiding the delivery state only hides it: the app still confirms messages, because the
   sender would otherwise repeat them.
 - Free WebTunnel bridges are often slow. Calls then lose some sound, and connecting can take
   half a minute.
 - Somebody who watches both ends for long can still notice when a client is online, transfers
   a large file or is in a call.
-- Constant traffic costs about 59 MB per hour each way with the app open and 71 MB per day
+- Cover traffic costs about 70 MB per hour each way with the app open and 100 MB per day
   in the background.
+- Files are slow, because a faster pace would reveal them: 300 KB take about 40 seconds and
+  1 MB about 2.5 minutes.
+- Another app on the phone can register for `latchat:` links. Scan or paste invites if you do
+  not trust your other apps.
+- The state of Tor, such as its bridges and guards, is stored unencrypted beside the
+  database.
 - Bridges come from the Tor Project through domain fronting. Its captcha currently always
   shows the same word, so the app answers it. It asks you if that stops working.
 

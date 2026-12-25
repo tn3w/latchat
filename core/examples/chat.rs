@@ -7,7 +7,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
-    | device | link <invite> | devices | remove-device <id>
+    | device | link <invite> | devices | confirm <id> | remove-device <id>
     | servers | host | use-server <onion> | drop-server <onion>
     | send-file <id> <path> | save <id> <directory> | call <id>
     | answer | hang-up | bridge <line> | quit";
@@ -110,6 +110,7 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
         ["device"] => println!("{}", app.create_device_invite()?),
         ["link", invite] => app.link_to((*invite).into(), "Desktop".into())?,
         ["devices"] => println!("{:?}", app.devices()?),
+        ["confirm", id] => app.confirm_device(id.parse()?)?,
         ["remove-device", id] => app.remove_device(id.parse()?)?,
         ["servers"] => println!("{:?}", app.mailboxes()?),
         ["host"] => println!("{}", app.add_hidden_service()?),

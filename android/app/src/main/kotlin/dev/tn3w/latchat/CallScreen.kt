@@ -186,6 +186,7 @@ private fun Videos(media: CallMedia) {
     Box(Modifier.fillMaxSize(), Alignment.Center) {
         AndroidExternalSurface(
             Modifier.aspectRatio(if (isSideways) 1 / PORTRAIT else PORTRAIT),
+            isSecure = hidesScreen(),
         ) {
             onSurface { surface, _, _ -> media.showRemoteVideo(surface) }
         }

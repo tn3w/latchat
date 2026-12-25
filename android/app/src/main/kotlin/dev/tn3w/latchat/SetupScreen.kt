@@ -3,7 +3,6 @@ package dev.tn3w.latchat
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -47,7 +46,8 @@ import uniffi.latchat.LatchatException
 @Composable
 fun SetupScreen(onReady: () -> Unit) {
     val context = LocalContext.current
-    val core = context.latchat.core
+    val application = context.latchat
+    val core = application.core
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
     var captcha by remember { mutableStateOf<Captcha?>(null) }
@@ -91,7 +91,7 @@ fun SetupScreen(onReady: () -> Unit) {
             }
             if (captcha == null) complete()
         } catch (error: LatchatException) {
-            context.latchat.toast(context.getString(R.string.failed, error.message))
+            application.toast(application.getString(R.string.failed, error.message))
             captcha = null
             solution = ""
         }
@@ -145,8 +145,7 @@ private fun CaptchaFields(
     onChange: (String) -> Unit,
 ) {
     val picture = remember(captcha) {
-        val bitmap = BitmapFactory.decodeByteArray(captcha.image, 0, captcha.image.size)
-        bitmap?.asImageBitmap()
+        decodeBitmap(captcha.image)?.asImageBitmap()
     }
     picture?.let { Image(it, stringResource(R.string.captcha), Modifier.fillMaxWidth()) }
     OutlinedTextField(

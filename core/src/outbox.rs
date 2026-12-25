@@ -1,17 +1,23 @@
+use std::time::Duration;
+
 use latchat_wire::Address;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::content::{
-    Content, FRAGMENT_SIZE, Fragment, HANDSHAKE_FRAGMENT_SIZE, Identifier, Message,
+    Content, FRAGMENT_SIZE, Fragment, HANDSHAKE_FRAGMENT_SIZE, Identifier, MAX_ENTRIES,
+    Message,
 };
-use crate::database::{Contact, ContactState, contact, devices, settings};
+use crate::database::{
+    Contact, ContactState, UNDELIVERED_LIFETIME, contact, devices, settings,
+};
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Result, now};
 
 const STORED_LIFETIME: i64 = 7 * 24 * 60 * 60 * 1000;
-const RECEIPTS_PER_MESSAGE: usize = 200;
+const BULK_FRAGMENTS: usize = 8;
+const SECRET_LIFETIME: i64 = UNDELIVERED_LIFETIME;
 
 pub struct Due {
     pub id: i64,
@@ -57,13 +63,15 @@ pub fn send_hello(
 }
 
 pub fn send_card(connection: &Connection, contact: &Contact, card: &Card) -> Result<()> {
-    enqueue(
-        connection,
-        contact,
-        None,
-        false,
-        &postcard::to_stdvec(card)?,
-    )
+    let bytes = postcard::to_stdvec(card)?;
+    enqueue(connection, contact, None, Kind::Message, &bytes)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Message,
+    Bulk,
+    Receipt,
 }
 
 fn enqueue_content(
@@ -73,17 +81,32 @@ fn enqueue_content(
     content: Content,
 ) -> Result<()> {
     let is_receipt = matches!(content, Content::Receipt { .. });
+    let sequence = connection.query_row(
+        "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'outbox'",
+        [],
+        |row| row.get(0),
+    )?;
+    let shows_time = matches!(content, Content::Text { .. } | Content::Call(_));
     let message = Message {
-        sent_at: now(),
+        sent_at: if shows_time { now() } else { 0 },
+        sequence,
         content,
     };
-    let bytes = postcard::to_stdvec(&message)?;
+    let mut bytes = postcard::to_stdvec(&message)?;
+    bytes.resize(padded_length(bytes.len()), 0);
     let size = if signal::carries_handshake(connection, contact.id)? {
         HANDSHAKE_FRAGMENT_SIZE
     } else {
         FRAGMENT_SIZE
     };
     let chunks = bytes.chunks(size);
+    let kind = if is_receipt {
+        Kind::Receipt
+    } else if chunks.len() > BULK_FRAGMENTS {
+        Kind::Bulk
+    } else {
+        Kind::Message
+    };
     let total = chunks.len() as u16;
 
     for (position, chunk) in (0..).zip(chunks) {
@@ -95,31 +118,38 @@ fn enqueue_content(
         };
         let plain = postcard::to_stdvec(&fragment)?;
         let sealed = signal::encrypt(connection, contact.id, &plain)?;
-        enqueue(connection, contact, Some(identifier), is_receipt, &sealed)?;
+        enqueue(connection, contact, Some(identifier), kind, &sealed)?;
     }
     Ok(())
+}
+
+fn padded_length(length: usize) -> usize {
+    let exponent = length.max(2).ilog2();
+    let precision = exponent.ilog2() + 1;
+    length.next_multiple_of(1 << (exponent - precision))
 }
 
 fn enqueue(
     connection: &Connection,
     contact: &Contact,
     identifier: Option<Identifier>,
-    is_receipt: bool,
+    kind: Kind,
     plain: &[u8],
 ) -> Result<()> {
     let reader = contact.side.other();
     let blob = contact.secret.seal(reader, plain).ok_or(Error::TooLarge)?;
     connection.execute(
         "INSERT INTO outbox
-         (contact, message, secret, blob, hash, is_receipt, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (contact, message, secret, blob, hash, is_receipt, is_bulk, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             contact.id,
             identifier,
             contact.secret,
             blob,
             hash(&blob),
-            is_receipt,
+            kind == Kind::Receipt,
+            kind == Kind::Bulk,
             now(),
         ],
     )?;
@@ -136,11 +166,11 @@ pub fn hash(blob: &[u8]) -> Identifier {
 pub fn due(connection: &Connection, limit_per_contact: usize) -> Result<Vec<Due>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, contact, writes_to FROM (
-             SELECT outbox.id, contact, writes_to, row_number()
-                 OVER (PARTITION BY contact ORDER BY outbox.id) AS position
+             SELECT outbox.id, contact, writes_to, is_bulk, row_number()
+                 OVER (PARTITION BY contact ORDER BY is_bulk, outbox.id) AS position
              FROM outbox JOIN contacts ON contacts.id = contact
              WHERE stored_at IS NULL OR stored_at < ?
-         ) WHERE position <= ? ORDER BY position, id",
+         ) WHERE position <= ? ORDER BY is_bulk, position, random()",
     )?;
     let oldest = now() - STORED_LIFETIME;
     let rows = statement.query_map(params![oldest, limit_per_contact as i64], |row| {
@@ -184,13 +214,48 @@ pub fn mark_stored(
 
 pub fn resend_after_restart(
     connection: &Connection,
+    contact: i64,
     server: &str,
     instance: u64,
+    delay: Duration,
+) -> Result<()> {
+    let resent_at = now() + delay.as_millis() as i64;
+    connection.execute(
+        "UPDATE outbox SET stored_at = ?, instance = ? WHERE instance != ?
+         AND contact IN (SELECT id FROM contacts WHERE id = ? AND writes_to = ?)",
+        params![
+            resent_at - STORED_LIFETIME,
+            instance as i64,
+            instance as i64,
+            contact,
+            server
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn renew_secret(connection: &Connection) -> Result<()> {
+    let statement = "SELECT id FROM contacts WHERE state = 'connected' AND is_inviter
+         AND renewed_at < ? AND id NOT IN (SELECT contact FROM outbox) LIMIT 1";
+    let oldest = now() - SECRET_LIFETIME;
+    let found = connection.query_row(statement, [oldest], |row| row.get(0));
+    let Some(id) = found.optional()? else {
+        return Ok(());
+    };
+    let secret = Secret::random();
+    send(connection, id, Content::Renew { secret: secret.0 })?;
+    replace_secret(connection, &contact(connection, id)?, &secret)
+}
+
+pub fn replace_secret(
+    connection: &Connection,
+    contact: &Contact,
+    secret: &Secret,
 ) -> Result<()> {
     connection.execute(
-        "UPDATE outbox SET stored_at = NULL WHERE instance != ?
-         AND contact IN (SELECT id FROM contacts WHERE writes_to = ?)",
-        params![instance as i64, server],
+        "UPDATE contacts SET old_secret = secret, secret = ?, renewed_at = ?
+         WHERE id = ?",
+        params![secret, now(), contact.id],
     )?;
     Ok(())
 }
@@ -239,7 +304,7 @@ pub fn send_receipts(connection: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<_>>()?;
 
     for of_contact in receipts.chunk_by(|first, second| first.0 == second.0) {
-        for chunk in of_contact.chunks(RECEIPTS_PER_MESSAGE) {
+        for chunk in of_contact.chunks(MAX_ENTRIES) {
             let hashes = chunk.iter().map(|(_, hash)| *hash).collect();
             send(
                 connection,

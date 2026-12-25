@@ -105,7 +105,7 @@ abstract class BuildNative @Inject constructor(private val execution: ExecOperat
 
 val ndk = androidComponents.sdkComponents.ndkDirectory
 val rustSources = fileTree(repository) {
-    include("Cargo.*", "core/**", "wire/**")
+    include("Cargo.*", "core/**", "server/**", "wire/**")
 }
 
 val buildCore = tasks.register<BuildNative>("buildCore") {

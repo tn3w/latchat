@@ -1,9 +1,12 @@
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use latchat_wire::{Address, ReadKey};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use zeroize::Zeroizing;
 
-use crate::content::{Identifier, SharedConversation};
+use crate::content::{Identifier, MAX_NAME_LENGTH, SharedConversation};
 use crate::secret::{Secret, Side};
 use crate::{
     Conversation, ConversationState, Error, GroupMember, Mailbox, MessageState, Notice,
@@ -13,15 +16,21 @@ use crate::{
 const DAY: i64 = 24 * 60 * 60 * 1000;
 const INVITE_LIFETIME: i64 = 7 * DAY;
 const DEVICE_INVITE_LIFETIME: i64 = 10 * 60 * 1000;
-const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
+pub const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
 
 pub struct Database(Mutex<Connection>);
 
 impl Database {
     pub fn open(path: &Path, key: &[u8]) -> Result<Self> {
-        let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut literal = Zeroizing::new(String::with_capacity(2 * key.len() + 3));
+        literal.push_str("x'");
+        for byte in key {
+            write!(literal, "{byte:02x}").map_err(|_| Error::Storage)?;
+        }
+        literal.push('\'');
+
         let connection = Connection::open(path)?;
-        connection.pragma_update(None, "key", format!("x'{key}'"))?;
+        connection.pragma_update(None, "key", literal.as_str())?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "secure_delete", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -43,12 +52,18 @@ impl Database {
         Ok(database)
     }
 
-    pub fn transact<T>(&self, work: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+    pub fn transact<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut connection = self.0.lock().map_err(|_| Error::Storage)?;
         let transaction = connection.transaction()?;
         let result = work(&transaction)?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    pub fn empty_log(&self) -> Result<()> {
+        let connection = self.0.lock().map_err(|_| Error::Storage)?;
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 }
 
@@ -63,7 +78,8 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
     let oldest = now - INVITE_LIFETIME;
     let mut forgotten = connection.execute(
         "DELETE FROM contacts WHERE
-         (state IN ('invited', 'joining') AND identity IS NULL AND created_at < ?1)
+         ((state = 'joining' OR state = 'invited' AND identity IS NULL)
+             AND created_at < ?1)
          OR (state = 'invited' AND conversation IS NULL AND NOT is_synced
              AND created_at < ?2)
          OR (state != 'connected' AND created_at < ?3)
@@ -82,7 +98,15 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
          AND id NOT IN (SELECT conversation FROM messages)",
         [oldest],
     )?;
+    connection.execute(
+        "DELETE FROM conversations WHERE is_hidden AND id NOT IN
+             (SELECT conversation FROM contacts WHERE conversation NOT NULL
+              AND (id IN (SELECT contact FROM members WHERE contact NOT NULL)
+                   OR state = 'connected' AND id IN (SELECT contact FROM outbox)))",
+        [],
+    )?;
     connection.execute("DELETE FROM fragments WHERE received_at < ?", [oldest])?;
+    connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
     connection.execute(
         "DELETE FROM outbox WHERE created_at < ?",
         [now - UNDELIVERED_LIFETIME],
@@ -153,15 +177,55 @@ pub fn hosted_seeds(connection: &Connection) -> Result<Vec<(String, [u8; 32])>> 
     Ok(seeds.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn read_servers(connection: &Connection) -> Result<Vec<String>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT address FROM mailboxes WHERE is_active
-         UNION SELECT reads_at FROM contacts
-         UNION SELECT moved_from FROM contacts WHERE moved_from IS NOT NULL
-         ORDER BY 1",
-    )?;
-    let servers = statement.query_map([], |row| row.get(0))?;
-    Ok(servers.collect::<rusqlite::Result<_>>()?)
+#[derive(Default)]
+pub struct Servers {
+    pub shared: Vec<String>,
+    pub hosted: Vec<String>,
+    pub visited: Vec<String>,
+}
+
+impl Servers {
+    pub fn is_shared(&self, server: &str) -> bool {
+        self.shared.iter().any(|shared| shared == server)
+    }
+
+    pub fn is_hosted(&self, server: &str) -> bool {
+        self.hosted.iter().any(|hosted| hosted == server)
+    }
+
+    pub fn is_known(&self, server: &str) -> bool {
+        self.is_shared(server) || self.is_hosted(server)
+    }
+}
+
+pub fn servers(connection: &Connection) -> Result<Servers> {
+    let select = |statement| -> Result<Vec<String>> {
+        let mut statement = connection.prepare_cached(statement)?;
+        let servers = statement.query_map([], |row| row.get(0))?;
+        Ok(servers.collect::<rusqlite::Result<_>>()?)
+    };
+    Ok(Servers {
+        shared: select(
+            "SELECT address FROM mailboxes WHERE is_active AND seed IS NULL ORDER BY 1",
+        )?,
+        hosted: select(
+            "SELECT address FROM mailboxes WHERE seed IS NOT NULL ORDER BY 1",
+        )?,
+        visited: select(
+            "SELECT reads_at FROM contacts
+             UNION SELECT moved_from FROM contacts WHERE moved_from IS NOT NULL
+             EXCEPT SELECT address FROM mailboxes WHERE is_active OR seed IS NOT NULL",
+        )?,
+    })
+}
+
+pub fn decoy_secret(connection: &Connection) -> Result<Secret> {
+    if let Some(stored) = setting(connection, "decoys")? {
+        return Ok(Secret(stored.try_into().map_err(|_| Error::Storage)?));
+    }
+    let secret = Secret::random();
+    store_setting(connection, "decoys", &secret.0)?;
+    Ok(secret)
 }
 
 pub fn pick_mailbox(connection: &Connection) -> Result<String> {
@@ -211,10 +275,37 @@ pub fn retire_mailbox(connection: &Connection, address: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn clean_name(name: &str) -> String {
+    let is_visible = |letter: &char| {
+        !letter.is_control()
+            && !matches!(letter,
+                '\u{61c}' | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let visible: String = name.chars().filter(is_visible).collect();
+    visible.trim().chars().take(MAX_NAME_LENGTH).collect()
+}
+
+pub fn is_newest(
+    connection: &Connection,
+    contact: i64,
+    subject: &[u8],
+    sequence: i64,
+) -> Result<bool> {
+    let changed = connection.execute(
+        "INSERT INTO sequences (contact, subject, sequence) VALUES (?, ?, ?)
+         ON CONFLICT DO UPDATE SET sequence = excluded.sequence
+         WHERE excluded.sequence > sequence",
+        params![contact, subject, sequence],
+    )?;
+    Ok(changed > 0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ContactState {
     Invited,
     Joining,
+    Waiting,
     Connected,
     Leaving,
 }
@@ -226,9 +317,12 @@ pub struct Contact {
     pub name: String,
     pub state: ContactState,
     pub secret: Secret,
+    pub old_secret: Option<Secret>,
     pub side: Side,
     pub is_synced: bool,
+    pub is_primary: bool,
     pub identity: Option<Vec<u8>>,
+    pub endorsement: Option<Vec<u8>>,
     pub reads_at: String,
     pub moved_from: Option<String>,
     pub writes_to: String,
@@ -238,10 +332,30 @@ impl Contact {
     pub fn is_own_device(&self) -> bool {
         self.conversation.is_none()
     }
+
+    pub fn open(&self, blob: &[u8]) -> Option<Vec<u8>> {
+        self.secrets()
+            .find_map(|secret| secret.open(self.side, blob))
+    }
+
+    pub fn read_keys(&self) -> impl Iterator<Item = ReadKey> {
+        self.secrets().map(|secret| secret.read_key(self.side))
+    }
+
+    pub fn shared_addresses(&self) -> impl Iterator<Item = Address> {
+        self.secrets().flat_map(|secret| {
+            [Side::Inviter, Side::Joiner].map(|side| secret.write_address(side))
+        })
+    }
+
+    fn secrets(&self) -> impl Iterator<Item = Secret> {
+        [Some(self.secret), self.old_secret].into_iter().flatten()
+    }
 }
 
-const SELECT_CONTACTS: &str = "SELECT id, conversation, name, state, secret, is_inviter,
-     is_synced, identity, reads_at, moved_from, writes_to FROM contacts";
+const SELECT_CONTACTS: &str = "SELECT id, conversation, name, state, secret, old_secret,
+     is_inviter, is_synced, is_primary, identity, endorsement, reads_at, moved_from,
+     writes_to FROM contacts";
 
 fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
     let state: String = row.get(3)?;
@@ -252,16 +366,20 @@ fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
         state: match state.as_str() {
             "invited" => ContactState::Invited,
             "joining" => ContactState::Joining,
+            "waiting" => ContactState::Waiting,
             "leaving" => ContactState::Leaving,
             _ => ContactState::Connected,
         },
         secret: row.get(4)?,
-        side: row.get(5)?,
-        is_synced: row.get(6)?,
-        identity: row.get(7)?,
-        reads_at: row.get(8)?,
-        moved_from: row.get(9)?,
-        writes_to: row.get(10)?,
+        old_secret: row.get(5)?,
+        side: row.get(6)?,
+        is_synced: row.get(7)?,
+        is_primary: row.get(8)?,
+        identity: row.get(9)?,
+        endorsement: row.get(10)?,
+        reads_at: row.get(11)?,
+        moved_from: row.get(12)?,
+        writes_to: row.get(13)?,
     })
 }
 
@@ -306,15 +424,12 @@ pub fn devices(
     )
 }
 
-pub fn has_device(
+pub fn all_devices(
     connection: &Connection,
     conversation: Option<i64>,
-    identity: &[u8],
-) -> Result<bool> {
-    let devices = devices(connection, conversation)?;
-    Ok(devices
-        .iter()
-        .any(|device| device.identity.as_deref() == Some(identity)))
+) -> Result<Vec<Contact>> {
+    let condition = "conversation IS ? AND state != 'leaving'";
+    select_contacts(connection, condition, [conversation])
 }
 
 pub fn invited_devices(connection: &Connection) -> Result<Vec<Contact>> {
@@ -358,7 +473,7 @@ pub fn create_conversation(
          VALUES (?, ?, ?, ?, ?)",
         params![
             conversation.identifier,
-            conversation.name,
+            clean_name(&conversation.name),
             now(),
             conversation.is_hidden,
             conversation.timer,
@@ -375,6 +490,7 @@ pub struct NewContact<'a> {
     pub server: &'a str,
     pub identity: Option<&'a [u8]>,
     pub is_synced: bool,
+    pub is_primary: bool,
 }
 
 pub fn create_contact(connection: &Connection, contact: &NewContact) -> Result<i64> {
@@ -384,15 +500,16 @@ pub fn create_contact(connection: &Connection, contact: &NewContact) -> Result<i
     };
     connection.execute(
         "INSERT INTO contacts (conversation, name, state, secret, is_inviter, is_synced,
-         identity, reads_at, writes_to, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+         is_primary, identity, reads_at, writes_to, created_at, renewed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10)",
         params![
             contact.conversation,
-            contact.name,
+            clean_name(contact.name),
             state,
             contact.secret,
             contact.side,
             contact.is_synced,
+            contact.is_primary,
             contact.identity,
             contact.server,
             now(),
@@ -403,19 +520,23 @@ pub fn create_contact(connection: &Connection, contact: &NewContact) -> Result<i
 
 pub fn connect_contact(connection: &Connection, contact: &Contact) -> Result<()> {
     connection.execute(
-        "UPDATE contacts SET state = 'connected', name = ?, secret = ?, reads_at = ?,
-         writes_to = ? WHERE id = ?",
+        "UPDATE contacts SET state = 'connected', name = ?, secret = ?, is_primary = ?,
+         endorsement = ?, reads_at = ?, writes_to = ? WHERE id = ?",
         params![
-            contact.name,
+            clean_name(&contact.name),
             contact.secret,
+            contact.is_primary,
+            contact.endorsement,
             contact.reads_at,
             contact.writes_to,
             contact.id,
         ],
     )?;
     connection.execute(
-        "UPDATE conversations SET name = ? WHERE id = ?",
-        params![contact.name, contact.conversation],
+        "UPDATE conversations SET name = ?1 WHERE id = ?2 AND NOT EXISTS
+         (SELECT 1 FROM contacts
+          WHERE conversation = ?2 AND state = 'connected' AND id != ?3)",
+        params![clean_name(&contact.name), contact.conversation, contact.id],
     )?;
     Ok(())
 }
@@ -423,7 +544,7 @@ pub fn connect_contact(connection: &Connection, contact: &Contact) -> Result<()>
 pub struct NewMessage<'a> {
     pub conversation: i64,
     pub identifier: Identifier,
-    pub sender: Option<&'a str>,
+    pub sender: Option<&'a Contact>,
     pub text: &'a str,
     pub mime: Option<&'a str>,
     pub file: Option<&'a [u8]>,
@@ -437,13 +558,14 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     let expires_at =
         (is_own && message.timer > 0).then(|| message.sent_at + lifetime(message.timer));
     let stored = connection.execute(
-        "INSERT OR IGNORE INTO messages (conversation, identifier, sender, text, mime,
-         file, sent_at, is_read, timer, expires_at, hides_delivery)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
+         mime, file, sent_at, is_read, timer, expires_at, hides_delivery)
+         VALUES (?, ?, coalesce(?, x''), ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
-            message.sender,
+            message.sender.and_then(|sender| sender.identity.as_deref()),
+            message.sender.map(|sender| &sender.name),
             message.text,
             message.mime,
             message.file,
@@ -564,7 +686,7 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
          conversations.timer,
          (SELECT state FROM contacts WHERE conversation = conversations.id
           ORDER BY state = 'connected' DESC LIMIT 1),
-         last.text, coalesce(last.sent_at, created_at) AS last_at,
+         substr(last.text, 1, 200), coalesce(last.sent_at, created_at) AS last_at,
          (SELECT count(*) FROM messages
           WHERE conversation = conversations.id AND NOT is_read)
          FROM conversations
@@ -597,9 +719,10 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
 
 pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMember>> {
     let mut statement = connection.prepare_cached(
-        "SELECT members.name, min(contact), min(conversation),
-         max(coalesce(state = 'connected', 0))
+        "SELECT members.name, min(contact), min(iif(is_hidden, NULL, conversation)),
+         max(coalesce(state = 'connected', 0)), max(coalesce(is_verified, 0))
          FROM members LEFT JOIN contacts ON contacts.id = contact
+         LEFT JOIN conversations ON conversations.id = conversation
          WHERE group_id = ? GROUP BY person
          HAVING count(contact) = 0 OR count(conversation) > 0 ORDER BY members.name",
     )?;
@@ -609,6 +732,7 @@ pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMem
             contact: row.get(1)?,
             conversation: row.get(2)?,
             is_connected: row.get(3)?,
+            is_verified: row.get(4)?,
         })
     })?;
     Ok(members.collect::<rusqlite::Result<_>>()?)
@@ -649,7 +773,9 @@ pub fn delete_conversation(connection: &Connection, id: i64) -> Result<()> {
 
 pub fn erase(connection: &Connection) -> Result<()> {
     connection.execute_batch(
-        "DELETE FROM conversations; DELETE FROM contacts; DELETE FROM mailboxes;",
+        "DELETE FROM conversations; DELETE FROM contacts; DELETE FROM mailboxes;
+         DELETE FROM settings WHERE name != 'bridges';",
     )?;
+    signal::create_identity(connection)?;
     add_mailbox(connection, tor::DEFAULT_SERVER, None)
 }

@@ -13,10 +13,19 @@ latchat-server = { path = "server" }
 latchat-wire = { path = "wire" }
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+
+[profile.dev.package.equix]
+opt-level = 3
+
+[profile.dev.package.hashx]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

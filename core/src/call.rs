@@ -3,18 +3,13 @@ use std::time::Duration;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use futures::StreamExt;
-use rcgen::{CertificateParams, KeyPair, PKCS_ML_DSA_65};
-use rustls::crypto::CryptoProvider;
-use rustls::crypto::aws_lc_rs::{default_provider, kx_group::X25519MLKEM768};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::version::TLS13;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use latchat_wire::tls;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
 
 use crate::content::CallOffer;
 use crate::tor::{Connection, Dialer, OnionService};
@@ -23,7 +18,6 @@ use crate::{Error, Listener, Media, MediaKind, Result};
 pub const RING_TIMEOUT: Duration = Duration::from_secs(90);
 
 const REDIAL_DELAY: Duration = Duration::from_secs(1);
-const HOST: &str = "latchat";
 const VOICE_INTERVAL: Duration = Duration::from_millis(60);
 const VIDEO_INTERVAL: Duration = Duration::from_millis(40);
 const MAX_HANDSHAKES: usize = 16;
@@ -85,7 +79,7 @@ pub struct Host {
 impl Host {
     pub async fn open(dialer: &dyn Dialer) -> Result<Self> {
         let service = dialer.host(&rand::random()).await?;
-        let (acceptor, certificate) = create_acceptor()?;
+        let (acceptor, certificate) = tls::create_acceptor()?;
         Ok(Self {
             service,
             acceptor,
@@ -147,23 +141,6 @@ pub async fn reach(
         .map_err(|_| Error::Offline)
 }
 
-fn create_acceptor() -> Result<(TlsAcceptor, Vec<u8>)> {
-    let key = KeyPair::generate_for(&PKCS_ML_DSA_65).map_err(|_| Error::Call)?;
-    let certificate = CertificateParams::new([HOST.to_owned()])
-        .and_then(|parameters| parameters.self_signed(&key))
-        .map_err(|_| Error::Call)?;
-    let certificate = certificate.der().clone();
-
-    let config = ServerConfig::builder_with_provider(post_quantum())
-        .with_protocol_versions(&[&TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.clone()],
-            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        )?;
-    Ok((TlsAcceptor::from(Arc::new(config)), certificate.to_vec()))
-}
-
 async fn accept(
     acceptor: TlsAcceptor,
     stream: Box<dyn Connection>,
@@ -186,27 +163,10 @@ pub async fn connect(
     certificate: Vec<u8>,
     token: &[u8; 32],
 ) -> Result<Box<dyn Connection>> {
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(certificate))?;
-    let config = ClientConfig::builder_with_provider(post_quantum())
-        .with_protocol_versions(&[&TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-
-    let name = ServerName::try_from(HOST).map_err(|_| Error::Call)?;
-    let mut stream = TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
-        .await?;
+    let mut stream = tls::connect(stream, Some(certificate)).await?;
     stream.write_all(token).await?;
     stream.flush().await?;
     Ok(Box::new(stream))
-}
-
-fn post_quantum() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        kx_groups: vec![X25519MLKEM768],
-        ..default_provider()
-    })
 }
 
 pub async fn talk(
@@ -293,7 +253,7 @@ fn deliver(
     if frame.len() > MAX_VIDEO_FRAME {
         return Err(Error::InvalidMessage);
     }
-    if packet.ends_video_frame {
+    if packet.ends_video_frame && !frame.is_empty() {
         let bytes = std::mem::take(frame);
         listener.media_received(Media {
             kind: MediaKind::Video,
@@ -317,7 +277,7 @@ mod tests {
 
     #[tokio::test]
     async fn media_arrives_whole_and_in_order() {
-        let (acceptor, certificate) = create_acceptor().unwrap();
+        let (acceptor, certificate) = tls::create_acceptor().unwrap();
         let (caller, callee) = pair();
         let token = [7; 32];
         let (caller, callee) = tokio::join!(
@@ -357,8 +317,8 @@ mod tests {
 
     #[tokio::test]
     async fn strangers_cannot_join() {
-        let (acceptor, certificate) = create_acceptor().unwrap();
-        let (other_acceptor, _) = create_acceptor().unwrap();
+        let (acceptor, certificate) = tls::create_acceptor().unwrap();
+        let (other_acceptor, _) = tls::create_acceptor().unwrap();
 
         let (caller, callee) = pair();
         let (accepted, _) = tokio::join!(

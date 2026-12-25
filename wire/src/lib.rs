@@ -1,5 +1,9 @@
+pub mod proof;
+pub mod tls;
+
 use std::io::{Error, ErrorKind, Result};
 
+use proof::Proof;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -16,6 +20,7 @@ pub type Address = [u8; 32];
 pub enum Request {
     Put {
         address: Address,
+        proof: Proof,
         blob: Vec<u8>,
     },
     Take {
@@ -27,18 +32,19 @@ pub enum Request {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Response {
     pub instance: u64,
+    pub effort: u32,
     pub outcome: Outcome,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum Outcome {
     Stored,
+    Unpaid,
     Full,
     Empty,
     Blob {
         id: u64,
         address: Address,
-        remaining: u32,
         blob: Vec<u8>,
     },
 }
@@ -84,6 +90,10 @@ mod tests {
     async fn largest_messages_fill_exactly_one_frame() {
         let put = Request::Put {
             address: [255; 32],
+            proof: Proof {
+                nonce: u64::MAX,
+                solution: [255; 16],
+            },
             blob: vec![255; BLOB_SIZE],
         };
         let take = Request::Take {
@@ -92,10 +102,10 @@ mod tests {
         };
         let blob = Response {
             instance: u64::MAX,
+            effort: u32::MAX,
             outcome: Outcome::Blob {
                 id: u64::MAX,
                 address: [255; 32],
-                remaining: u32::MAX,
                 blob: vec![255; BLOB_SIZE],
             },
         };
@@ -109,6 +119,7 @@ mod tests {
     async fn frames_survive_the_round_trip() {
         let request = Request::Put {
             address: [7; 32],
+            proof: Proof::default(),
             blob: vec![1, 2, 3],
         };
         let mut frame = Vec::new();

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -77,6 +78,8 @@ import uniffi.latchat.ConversationState
 import uniffi.latchat.MessageState
 import uniffi.latchat.Notice
 import uniffi.latchat.StoredMessage
+
+private val PREVIEWED_KINDS = setOf("image", "video", "audio")
 
 @Composable
 fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
@@ -301,6 +304,7 @@ private fun RowScope.Recording(id: Long, recorder: VoiceRecorder, onEnd: () -> U
 private fun describe(notice: Notice) = when (notice) {
     is Notice.DeviceAdded -> stringResource(R.string.device_added)
     is Notice.DeviceRemoved -> stringResource(R.string.device_removed)
+    is Notice.MemberAdded -> stringResource(R.string.member_added, notice.name)
     is Notice.TimerChanged -> {
         val timer = stringResource(timerLabel(notice.seconds))
         stringResource(R.string.timer_changed, timer)
@@ -381,8 +385,10 @@ private fun Attachment(message: StoredMessage) {
         }
     }
     val settings by application.settings.collectAsState()
-    val hasPreview = settings?.lockdown == false
+    var isOpened by rememberSaveable { mutableStateOf(message.isOwn()) }
     val kind = message.mime?.substringBefore('/')
+    val isPlayable = settings?.lockdown == false && kind in PREVIEWED_KINDS
+    val hasPreview = isPlayable && isOpened
     val isVoice = kind == "audio" && message.text == VOICE_MESSAGE_FILE
 
     if (hasPreview) {
@@ -403,6 +409,11 @@ private fun Attachment(message: StoredMessage) {
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
             )
+            if (isPlayable && !isOpened) {
+                IconButton({ isOpened = true }) {
+                    Icon(Icons.Default.Visibility, stringResource(R.string.show))
+                }
+            }
         }
         IconButton({ saver.launch(message.text) }) {
             Icon(Icons.Default.Download, stringResource(R.string.save))

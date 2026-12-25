@@ -260,7 +260,9 @@ fun KeyScreen(onBack: () -> Unit) {
 @Composable
 fun DevicesScreen(onBack: () -> Unit) {
     val action = rememberAction()
+    val confirm = rememberConfirmation()
     val devices by observe<List<Device>?>(null) { it.devices() }
+    val isPrimary by observe(false) { it.isPrimaryDevice() }
     val conversations by observe(null) { it.conversations() }
     var invite by remember { mutableStateOf<String?>(null) }
     val scan = rememberScanner { code -> action { it.linkTo(code, Build.MODEL) } }
@@ -271,10 +273,13 @@ fun DevicesScreen(onBack: () -> Unit) {
         if (linked.isEmpty()) {
             Text(stringResource(R.string.no_devices))
         } else {
-            Section(R.string.linked_devices) { for (device in linked) DeviceRow(device) }
+            Section(R.string.linked_devices) {
+                for (device in linked) DeviceRow(device, isPrimary, confirm)
+            }
         }
+        if (!isPrimary) return@Page Text(stringResource(R.string.not_primary))
         invite?.let { SharedCode(it, isSecret = true) }
-            ?: Button({ action { invite = it.createDeviceInvite() } }) {
+            ?: Button({ confirm { action { invite = it.createDeviceInvite() } } }) {
                 Text(stringResource(R.string.add_device))
             }
 
@@ -289,10 +294,26 @@ fun DevicesScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun DeviceRow(device: Device) {
+private fun DeviceRow(
+    device: Device,
+    isManaged: Boolean,
+    confirm: (() -> Unit) -> Unit,
+) {
     val action = rememberAction()
     ListItem(
+        supportingContent = {
+            Column {
+                if (!device.isConfirmed) Text(stringResource(R.string.confirm_device))
+                SafetyDigits(device.safetyNumber)
+                if (!device.isConfirmed) {
+                    Button({ confirm { action { it.confirmDevice(device.id) } } }) {
+                        Text(stringResource(R.string.numbers_match))
+                    }
+                }
+            }
+        },
         trailingContent = {
+            if (!isManaged) return@ListItem
             TextButton({ action { it.removeDevice(device.id) } }) {
                 Text(stringResource(R.string.remove))
             }

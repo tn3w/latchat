@@ -8,3 +8,4 @@ license.workspace = true
 latchat-wire.workspace = true
 rand.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true

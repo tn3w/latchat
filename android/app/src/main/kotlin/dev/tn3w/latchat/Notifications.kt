@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.NotificationManager.IMPORTANCE_HIGH
+import android.app.NotificationManager.IMPORTANCE_LOW
 import android.app.NotificationManager.IMPORTANCE_MIN
 import android.app.PendingIntent
 import android.content.Context
@@ -11,13 +12,16 @@ import android.content.Intent
 import uniffi.latchat.CallState
 import uniffi.latchat.CallStatus
 import uniffi.latchat.NotificationDetail
+import uniffi.latchat.Settings
 
 const val CONNECTION_NOTIFICATION = 1
 const val EXTRA_CONVERSATION = "conversation"
+const val EXTRA_TOKEN = "token"
 private const val CALL_NOTIFICATION = 2
 private const val CONNECTION_CHANNEL = "connection"
 private const val MESSAGE_CHANNEL = "messages"
 private const val CALL_CHANNEL = "calls"
+private const val SILENT_CHANNEL = "silent"
 
 class Notifications(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java)
@@ -27,6 +31,7 @@ class Notifications(private val context: Context) {
             Triple(CONNECTION_CHANNEL, R.string.connection_channel, IMPORTANCE_MIN),
             Triple(MESSAGE_CHANNEL, R.string.message_channel, IMPORTANCE_HIGH),
             Triple(CALL_CHANNEL, R.string.call_channel, IMPORTANCE_HIGH),
+            Triple(SILENT_CHANNEL, R.string.silent_channel, IMPORTANCE_LOW),
         )
         for ((id, name, importance) in channels) {
             manager.createNotificationChannel(
@@ -45,13 +50,15 @@ class Notifications(private val context: Context) {
         conversation: Long,
         sender: String,
         text: String,
-        detail: NotificationDetail,
+        settings: Settings,
     ) {
+        val detail = settings.notifications
+        val channel = if (settings.lockdown) SILENT_CHANNEL else MESSAGE_CHANNEL
         val isNamed = detail != NotificationDetail.NOTHING
-        val public = builder(MESSAGE_CHANNEL)
+        val public = builder(channel)
             .setContentTitle(context.getString(R.string.new_message))
             .build()
-        val notification = builder(MESSAGE_CHANNEL)
+        val notification = builder(channel)
             .setContentTitle(
                 if (isNamed) sender else context.getString(R.string.new_message),
             )
@@ -66,19 +73,25 @@ class Notifications(private val context: Context) {
 
     fun cancelMessages(conversation: Long) = manager.cancel("$conversation", 0)
 
-    fun showCall(status: CallStatus) {
+    fun hasMessages() = manager.activeNotifications.any { it.tag != null }
+
+    fun showCall(status: CallStatus, settings: Settings) {
         if (status.state != CallState.INCOMING) return manager.cancel(CALL_NOTIFICATION)
 
-        val notification = builder(CALL_CHANNEL)
+        val isNamed = settings.notifications != NotificationDetail.NOTHING
+        val channel = if (settings.lockdown) SILENT_CHANNEL else CALL_CHANNEL
+        val notification = builder(channel)
             .setContentTitle(context.getString(R.string.call_incoming))
-            .setContentText(status.name)
+            .setContentText(status.name.takeIf { isNamed })
             .setCategory(Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setFullScreenIntent(open(null), true)
             .setContentIntent(open(null))
             .setOngoing(true)
             .build()
-        notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        if (!settings.lockdown) {
+            notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        }
         manager.notify(CALL_NOTIFICATION, notification)
     }
 
@@ -88,6 +101,7 @@ class Notifications(private val context: Context) {
     private fun open(conversation: Long?): PendingIntent {
         val intent = Intent(context, MainActivity::class.java)
         conversation?.let { intent.putExtra(EXTRA_CONVERSATION, it) }
+        intent.putExtra(EXTRA_TOKEN, context.latchat.intentToken)
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         return PendingIntent.getActivity(context, conversation.hashCode(), intent, flags)
     }

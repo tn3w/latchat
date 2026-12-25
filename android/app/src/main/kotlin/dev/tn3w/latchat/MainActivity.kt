@@ -48,6 +48,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setHideOverlayWindows(true)
+        }
         if (savedInstanceState == null) opened.value = intent
         setContent { Theme { Surface { Protected { App(opened) } } } }
     }
@@ -87,7 +90,7 @@ private fun Protected(content: @Composable () -> Unit) {
     val application = LocalContext.current.latchat
     val window = LocalActivity.current?.window
     val settings by application.settings.collectAsState()
-    val hidesScreen = !BuildConfig.DEBUG && settings?.allowsScreenshots != true
+    val hidesScreen = hidesScreen()
     LaunchedEffect(hidesScreen) {
         val flag = WindowManager.LayoutParams.FLAG_SECURE
         window?.setFlags(if (hidesScreen) flag else 0, flag)
@@ -110,13 +113,20 @@ private fun Protected(content: @Composable () -> Unit) {
 }
 
 @Composable
+fun hidesScreen(): Boolean {
+    val settings by LocalContext.current.latchat.settings.collectAsState()
+    return !BuildConfig.DEBUG && settings?.allowsScreenshots != true
+}
+
+@Composable
 private fun App(opened: MutableStateFlow<Intent?>) {
     val application = LocalContext.current.latchat
     val isLocked by application.isLocked.collectAsState()
     val call by application.call.collectAsState()
     val endedCall by application.endedCall.collectAsState()
 
-    if (isLocked) UnlockScreen() else Unlocked(opened)
+    if (isLocked) return UnlockScreen(call != null)
+    Unlocked(opened)
     call?.let { CallScreen(it) } ?: endedCall?.let { CallScreen(it) }
 }
 
@@ -143,7 +153,9 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
 
     LaunchedEffect(Unit) { ConnectionService.start(context) }
     LaunchedEffect(intent) {
-        val conversation = intent?.getLongExtra(EXTRA_CONVERSATION, 0) ?: 0
+        val isOwn = intent?.getStringExtra(EXTRA_TOKEN) == context.latchat.intentToken
+        val conversation =
+            intent?.takeIf { isOwn }?.getLongExtra(EXTRA_CONVERSATION, 0) ?: 0
         val invite = intent?.dataString
         opened.value = null
         if (conversation != 0L) navigation.navigate("chat/$conversation")

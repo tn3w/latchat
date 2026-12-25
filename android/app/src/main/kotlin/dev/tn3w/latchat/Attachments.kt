@@ -34,6 +34,7 @@ import androidx.media3.transformer.VideoEncoderSettings
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -73,13 +74,24 @@ private suspend fun Context.reencode(uri: Uri): AttachmentFile? {
     }
 
     val stream = contentResolver.openInputStream(uri)
-    val bytes = stream?.use { it.readNBytes(MAX_FILE_SIZE + 1) } ?: return null
+    val bytes = stream?.use { it.readUntil(MAX_FILE_SIZE) } ?: return null
     if (bytes.size <= MAX_FILE_SIZE) return AttachmentFile(fileName(uri), mime, bytes)
     if (!mime.startsWith("audio/")) return null
 
     val audio = reencodeMedia(uri, isVideo = false) ?: return null
     val name = File(fileName(uri)).nameWithoutExtension
     return AttachmentFile("$name.m4a", "audio/mp4", audio)
+}
+
+private fun InputStream.readUntil(limit: Int): ByteArray {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    while (output.size() <= limit) {
+        val length = read(buffer)
+        if (length < 0) break
+        output.write(buffer, 0, length)
+    }
+    return output.toByteArray()
 }
 
 private fun Context.reencodePicture(uri: Uri): ByteArray {

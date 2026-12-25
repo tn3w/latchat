@@ -5,12 +5,9 @@ use latchat_wire::{Address, BLOB_SIZE, ReadKey, address_of};
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use sha2::Sha256;
 
-use crate::now;
-
 const NONCE_SIZE: usize = 24;
 const TAG_SIZE: usize = 16;
 const PLAIN_SIZE: usize = BLOB_SIZE - NONCE_SIZE - TAG_SIZE;
-const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side {
@@ -43,12 +40,11 @@ impl Secret {
     }
 
     pub fn write_address(&self, reader: Side) -> Address {
-        address_of(&self.read_key(reader, now() / WEEK))
+        address_of(&self.read_key(reader))
     }
 
-    pub fn read_keys(&self, reader: Side) -> [ReadKey; 2] {
-        let week = now() / WEEK;
-        [self.read_key(reader, week), self.read_key(reader, week - 1)]
+    pub fn read_key(&self, reader: Side) -> ReadKey {
+        self.derive(&format!("latchat mailbox {}", reader.label()))
     }
 
     pub fn seal(&self, reader: Side, plain: &[u8]) -> Option<Vec<u8>> {
@@ -73,8 +69,10 @@ impl Secret {
         Some(plain)
     }
 
-    fn read_key(&self, reader: Side, week: i64) -> ReadKey {
-        self.derive(&format!("latchat mailbox {} {week}", reader.label()))
+    pub fn decoy_keys(&self, reader: &str) -> impl Iterator<Item = ReadKey> {
+        (0..).map(move |number: u32| {
+            self.derive(&format!("latchat decoy {reader} {number}"))
+        })
     }
 
     fn cipher(&self, reader: Side) -> XChaCha20Poly1305 {
@@ -141,9 +139,9 @@ mod tests {
     #[test]
     fn readers_find_what_writers_address() {
         let secret = Secret::random();
-        let [current, previous] = secret.read_keys(Side::Joiner);
-        assert_eq!(address_of(&current), secret.write_address(Side::Joiner));
-        assert_ne!(current, previous);
-        assert_ne!(current, secret.read_keys(Side::Inviter)[0]);
+        let key = secret.read_key(Side::Joiner);
+        assert_eq!(address_of(&key), secret.write_address(Side::Joiner));
+        assert_ne!(key, secret.read_key(Side::Inviter));
+        assert_ne!(key, Secret::random().read_key(Side::Joiner));
     }
 }
