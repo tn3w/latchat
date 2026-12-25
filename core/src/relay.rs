@@ -25,6 +25,7 @@ const COVER_CHANCE: f64 = 0.05;
 const BULK_THRESHOLD: usize = 8;
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_UNANSWERED: usize = 16;
+const MAX_UNANSWERED_POLLS: usize = 2;
 const MAX_VISITORS: usize = 64;
 const RECEIPT_THRESHOLD: usize = 100;
 const CLEANING_TURNS: usize = 20;
@@ -87,6 +88,7 @@ enum Signal {
 struct Circuit {
     requests: mpsc::Sender<(Request, Job)>,
     is_open: bool,
+    unanswered: usize,
 }
 
 pub struct Relay {
@@ -267,7 +269,7 @@ impl Relay {
     }
 
     fn take(&mut self) -> Result<bool> {
-        let mut open = self.open_routes(|route| matches!(route, Route::Receive(..)));
+        let mut open = self.idle_routes(|route| matches!(route, Route::Receive(..)));
         if open.is_empty() {
             return Ok(false);
         }
@@ -282,16 +284,15 @@ impl Relay {
         let request = Request::Take { keys, acknowledged };
         let is_sent = self.request(&route, request, Job::Take);
 
-        let is_local = self.hosted.contains_key(route.server());
-        if is_local || rand::random_bool(COVER_CHANCE) {
+        if self.is_local(&route) || rand::random_bool(COVER_CHANCE) {
             self.send_cover();
         }
         Ok(is_sent)
     }
 
-    fn send_cover(&self) {
-        let open = self.open_routes(|route| {
-            matches!(route, Route::Send(..)) && !self.hosted.contains_key(route.server())
+    fn send_cover(&mut self) {
+        let open = self.idle_routes(|route| {
+            matches!(route, Route::Send(..)) && !self.is_local(route)
         });
         if let Some(route) = open.choose(&mut rand::rng()) {
             let request = Request::Take {
@@ -302,10 +303,12 @@ impl Relay {
         }
     }
 
-    fn open_routes(&self, is_wanted: impl Fn(&Route) -> bool) -> Vec<Route> {
+    fn idle_routes(&self, is_wanted: impl Fn(&Route) -> bool) -> Vec<Route> {
         self.circuits
             .iter()
-            .filter(|(route, circuit)| circuit.is_open && is_wanted(route))
+            .filter(|(_, circuit)| circuit.is_open)
+            .filter(|(_, circuit)| circuit.unanswered < MAX_UNANSWERED_POLLS)
+            .filter(|(route, _)| is_wanted(route))
             .map(|(route, _)| route.clone())
             .collect()
     }
@@ -344,13 +347,16 @@ impl Relay {
     fn handle(&mut self, signal: Signal) -> Result<()> {
         match signal {
             Signal::Opened(route) => {
-                self.failures = self.failures.saturating_sub(RECEIVE_FAILURE);
                 if let Route::Send(_, contact) = route {
                     self.redials.remove(&contact);
                 }
                 if let Some(circuit) = self.circuits.get_mut(&route) {
                     circuit.is_open = true;
                 }
+                if !self.shows_connection(&route) {
+                    return Ok(());
+                }
+                self.failures = self.failures.saturating_sub(RECEIVE_FAILURE);
                 self.core
                     .listener
                     .connection_changed(ConnectionStatus::Online);
@@ -360,7 +366,12 @@ impl Relay {
                 self.in_flight.remove(&row);
             }
             Signal::Answered(route, job, response, duration) => {
-                self.watch_speed(duration)?;
+                if let Some(circuit) = self.circuits.get_mut(&route) {
+                    circuit.unanswered = circuit.unanswered.saturating_sub(1);
+                }
+                if !self.is_local(&route) {
+                    self.watch_speed(duration)?;
+                }
                 self.answer(route, job, response)?;
             }
         }
@@ -380,7 +391,10 @@ impl Relay {
             self.to_prepare.push_back(contact);
         }
 
-        let is_online = self.circuits.values().any(|circuit| circuit.is_open);
+        let is_online = self
+            .circuits
+            .iter()
+            .any(|(route, circuit)| circuit.is_open && self.shows_connection(route));
         if !is_online {
             let status = ConnectionStatus::Connecting { percent: 100 };
             self.core.listener.connection_changed(status);
@@ -496,15 +510,31 @@ impl Relay {
         Ok(())
     }
 
+    fn is_local(&self, route: &Route) -> bool {
+        self.hosted.contains_key(route.server())
+    }
+
+    fn shows_connection(&self, route: &Route) -> bool {
+        let reads_elsewhere = self
+            .circuits
+            .keys()
+            .any(|open| matches!(open, Route::Receive(..)) && !self.is_local(open));
+        !self.is_local(route) || !reads_elsewhere
+    }
+
     fn is_open(&self, route: &Route) -> bool {
         self.circuits
             .get(route)
             .is_some_and(|circuit| circuit.is_open)
     }
 
-    fn request(&self, route: &Route, request: Request, job: Job) -> bool {
-        let circuit = self.circuits.get(route);
-        circuit.is_some_and(|circuit| circuit.requests.try_send((request, job)).is_ok())
+    fn request(&mut self, route: &Route, request: Request, job: Job) -> bool {
+        let Some(circuit) = self.circuits.get_mut(route) else {
+            return false;
+        };
+        let is_sent = circuit.requests.try_send((request, job)).is_ok();
+        circuit.unanswered += usize::from(is_sent);
+        is_sent
     }
 
     fn open(&mut self, route: Route) {
@@ -517,14 +547,15 @@ impl Relay {
             Circuit {
                 requests,
                 is_open: false,
+                unanswered: 0,
             },
         );
 
         let dialer = self.dialer.clone();
         let signals = self.signals.clone();
-        let delay = self.redial_delay(&route);
-        let is_local = self.hosted.contains_key(route.server());
-        let mailboxes = is_local.then(|| self.core.mailboxes.clone());
+        let retry = self.pace.retry;
+        let offline_delay = self.redial_delay(&route);
+        let mailboxes = self.is_local(&route).then(|| self.core.mailboxes.clone());
         self.exchanges.spawn(async move {
             let dialed = match mailboxes {
                 Some(mailboxes) => Ok(connect_locally(mailboxes)),
@@ -540,10 +571,16 @@ impl Relay {
                 }
                 Err(error) => {
                     debug!("{route:?} failed: {error}");
-                    if !is_receiving && !matches!(error, Error::PeerOffline) {
+                    let is_peer_offline = matches!(error, Error::PeerOffline);
+                    if !is_receiving && !is_peer_offline {
                         failure = SEND_FAILURE;
                     }
-                    sleep(delay).await;
+                    sleep(if is_peer_offline {
+                        offline_delay
+                    } else {
+                        retry
+                    })
+                    .await;
                 }
             }
             let _ = signals.send(Signal::Closed(route, failure));

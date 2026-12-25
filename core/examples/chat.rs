@@ -98,6 +98,7 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
                 let sender = message.sender.unwrap_or("me".into());
                 println!("{sender}: {} ({:?})", message.text, message.state);
             }
+            app.mark_read(id.parse()?)?;
         }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
         ["group", name, ids] => {

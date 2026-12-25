@@ -12,14 +12,15 @@ use arti_client::{
     BootstrapBehavior, ErrorKind, HasKind, StreamPrefs, TorClient, TorClientConfig,
 };
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::future::select_ok;
+use futures::{FutureExt, Stream, StreamExt};
 use safelog::DisplayRedacted;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tor_cell::relaycell::msg::Connected;
 use tor_config::{ExplicitOrAuto, Reconfigure};
-use tor_guardmgr::VanguardMode;
+use tor_guardmgr::{ExternalActivity, VanguardMode};
 use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{RunningOnionService, handle_rend_requests};
@@ -34,8 +35,9 @@ pub const DEFAULT_SERVER: &str =
     "latchatu3pvrldfzhioxqqrxc55o2pk26q5uplcwl4yh565vfkez3fqd.onion";
 
 const PORT: u16 = 80;
-const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 6000;
+const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 20000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+const SECOND_ATTEMPT_DELAY: Duration = Duration::from_secs(8);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -101,6 +103,18 @@ impl Tor {
             lyrebird: lyrebird.to_owned(),
         })
     }
+
+    async fn connect(&self, server: &str) -> Result<Box<dyn Connection>> {
+        let mut preferences = StreamPrefs::new();
+        preferences.new_isolation_group();
+        preferences.connect_to_onion_services(BoolOrAuto::Explicit(true));
+        let target = (server, PORT);
+        match self.client.connect_with_prefs(target, &preferences).await {
+            Ok(stream) => Ok(Box::new(stream)),
+            Err(error) if is_peer_offline(&error) => Err(Error::PeerOffline),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 fn is_peer_offline(error: &arti_client::Error) -> bool {
@@ -142,20 +156,25 @@ impl Dialer for Tor {
         let config = configure(&self.directory, &self.lyrebird, bridges)?;
         self.client
             .reconfigure(&config, Reconfigure::AllOrNothing)?;
+
+        let active: BridgeConfigBuilder =
+            bridges[0].parse().map_err(|_| Error::NoBridges)?;
+        let active = active.build().map_err(|_| Error::NoBridges)?;
+        if let Ok(circuits) = self.client.circmgr() {
+            circuits.note_external_success(&active, ExternalActivity::DirCache);
+        }
         Ok(())
     }
 
     async fn dial(&self, server: &str) -> Result<Box<dyn Connection>> {
-        let mut preferences = StreamPrefs::new();
-        preferences.new_isolation_group();
-        preferences.connect_to_onion_services(BoolOrAuto::Explicit(true));
-        let connecting = self.client.connect_with_prefs((server, PORT), &preferences);
-        match timeout(DIAL_TIMEOUT, connecting).await {
-            Ok(Ok(stream)) => Ok(Box::new(stream)),
-            Ok(Err(error)) if is_peer_offline(&error) => Err(Error::PeerOffline),
-            Ok(Err(error)) => Err(error.into()),
-            Err(_) => Err(Error::Offline),
-        }
+        let second = async {
+            sleep(SECOND_ATTEMPT_DELAY).await;
+            self.connect(server).await
+        };
+        let fastest = select_ok([self.connect(server).boxed(), second.boxed()]);
+        let dialed = timeout(DIAL_TIMEOUT, fastest).await;
+        let (stream, _) = dialed.map_err(|_| Error::Offline)??;
+        Ok(stream)
     }
 
     async fn host(&self, seed: &[u8; 32]) -> Result<OnionService> {
