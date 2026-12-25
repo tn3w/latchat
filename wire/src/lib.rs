@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const FRAME_SIZE: usize = 8192;
+pub const FRAME_SIZE: usize = 4096;
 pub const BLOB_SIZE: usize = FRAME_SIZE - 96;
-pub const MAX_KEYS: usize = 200;
+pub const MAX_KEYS: usize = 90;
 pub const MAX_ACKNOWLEDGED: usize = 100;
 
 pub type ReadKey = [u8; 32];

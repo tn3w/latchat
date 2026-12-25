@@ -16,23 +16,25 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::debug;
 
 use crate::tor::{Connection, Dialer, OnionService};
-use crate::{ConnectionStatus, Core, Error, Result, database, outbox};
+use crate::{ConnectionStatus, Core, Error, Result, call, database, outbox};
 
 const RECEIVE_CIRCUITS: usize = 2;
 const PREPARED_CIRCUITS: usize = 16;
-const PREPARE_CHANCE: f64 = 0.02;
+const SPARE_CIRCUITS: usize = 2;
+const PREPARE_CHANCE: f64 = 0.01;
 const COVER_CHANCE: f64 = 0.05;
 const BULK_THRESHOLD: usize = 8;
-const MAX_IN_FLIGHT: usize = 64;
-const MAX_UNANSWERED: usize = 16;
-const MAX_UNANSWERED_POLLS: usize = 2;
+const MAX_IN_FLIGHT: usize = 128;
+const MAX_UNANSWERED: usize = 32;
+const MAX_UNANSWERED_POLLS: usize = 4;
 const MAX_VISITORS: usize = 64;
 const RECEIPT_THRESHOLD: usize = 100;
-const CLEANING_TURNS: usize = 20;
+const CLEANING_TURNS: usize = 40;
+const CALL_HOST_TURN: usize = 40;
 const RECEIVE_FAILURE: usize = 4;
 const SEND_FAILURE: usize = 1;
 const MAX_FAILURES: usize = 8;
-const MAX_SLOW_ANSWERS: usize = 30;
+const MAX_SLOW_ANSWERS: usize = 60;
 const SLOW_ANSWER: Duration = Duration::from_secs(8);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REDIAL_DOUBLINGS: u32 = 4;
@@ -50,10 +52,10 @@ pub struct Pace {
 impl Default for Pace {
     fn default() -> Self {
         Self {
-            foreground: Duration::from_millis(500),
-            background: Duration::from_secs(10),
-            talking: Duration::from_secs(2),
-            bulk: Duration::from_millis(50),
+            foreground: Duration::from_millis(250),
+            background: Duration::from_secs(5),
+            talking: Duration::from_secs(1),
+            bulk: Duration::from_millis(25),
             retry: Duration::from_secs(10),
         }
     }
@@ -62,7 +64,7 @@ impl Default for Pace {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Route {
     Receive(String, usize),
-    Send(String, i64),
+    Send(String, u64),
 }
 
 impl Route {
@@ -85,6 +87,7 @@ enum Signal {
     Closed(Route, usize),
     Answered(Route, Job, Response, Duration),
     Retry(i64),
+    PeerOffline(String),
 }
 
 struct Circuit {
@@ -102,8 +105,10 @@ pub struct Relay {
     circuits: HashMap<Route, Circuit>,
     exchanges: JoinSet<()>,
     hosted: HashMap<String, AbortHandle>,
+    call_host: Option<AbortHandle>,
     to_prepare: VecDeque<i64>,
-    redials: HashMap<i64, u32>,
+    redials: HashMap<String, u32>,
+    senders: HashMap<(String, i64), Route>,
     acknowledged: HashMap<Route, Vec<u64>>,
     in_flight: HashMap<i64, Route>,
     contacts: HashMap<Address, i64>,
@@ -140,8 +145,10 @@ pub async fn run(
         circuits: HashMap::new(),
         exchanges: JoinSet::new(),
         hosted: HashMap::new(),
+        call_host: None,
         to_prepare,
         redials: HashMap::new(),
+        senders: HashMap::new(),
         acknowledged: HashMap::new(),
         in_flight: HashMap::new(),
         contacts: HashMap::new(),
@@ -182,15 +189,19 @@ impl Relay {
         })?;
 
         self.host(&seeds);
-        for server in servers {
+        for server in &servers {
             for lane in 0..RECEIVE_CIRCUITS {
                 self.open(Route::Receive(server.clone(), lane));
             }
         }
         self.prepare_circuit()?;
         for row in &due {
-            self.open(Route::Send(row.server.clone(), row.contact));
+            self.assign_sender(&row.server, row.contact);
         }
+        for server in &servers {
+            self.open_spare(server);
+        }
+        self.prepare_call_host();
 
         let has_received = self.turn.is_multiple_of(4) && self.take()?;
         if !has_received && !self.put(&due)? {
@@ -249,14 +260,37 @@ impl Relay {
         }
     }
 
+    fn prepare_call_host(&mut self) {
+        let is_foreground = *self.is_foreground.borrow();
+        if !is_foreground || self.turn < CALL_HOST_TURN || self.core.has_call_host() {
+            return;
+        }
+        let is_preparing = self
+            .call_host
+            .as_ref()
+            .is_some_and(|task| !task.is_finished());
+        if is_preparing {
+            return;
+        }
+        let core = self.core.clone();
+        let dialer = self.dialer.clone();
+        let retry = self.pace.retry;
+        self.call_host = Some(self.exchanges.spawn(async move {
+            match call::Host::open(&*dialer).await {
+                Ok(host) => core.keep_call_host(host),
+                Err(_) => sleep(retry).await,
+            }
+        }));
+    }
+
     fn put(&mut self, due: &[outbox::Due]) -> Result<bool> {
         if self.in_flight.len() >= MAX_IN_FLIGHT {
             return Ok(false);
         }
         let ready = due.iter().find_map(|row| {
-            let route = Route::Send(row.server.clone(), row.contact);
-            let is_ready = !self.in_flight.contains_key(&row.id) && self.is_open(&route);
-            is_ready.then_some((row.id, route))
+            let route = self.senders.get(&(row.server.clone(), row.contact))?;
+            let is_ready = !self.in_flight.contains_key(&row.id) && self.is_open(route);
+            is_ready.then(|| (row.id, route.clone()))
         });
         let Some((row, route)) = ready else {
             return Ok(false);
@@ -352,9 +386,7 @@ impl Relay {
     fn handle(&mut self, signal: Signal) -> Result<()> {
         match signal {
             Signal::Opened(route) => {
-                if let Route::Send(_, contact) = route {
-                    self.redials.remove(&contact);
-                }
+                self.redials.remove(route.server());
                 if let Some(circuit) = self.circuits.get_mut(&route) {
                     circuit.is_open = true;
                 }
@@ -369,6 +401,10 @@ impl Relay {
             Signal::Closed(route, failure) => self.close(route, failure)?,
             Signal::Retry(row) => {
                 self.in_flight.remove(&row);
+            }
+            Signal::PeerOffline(server) => {
+                let doublings = self.redials.entry(server).or_default();
+                *doublings = (*doublings + 1).min(MAX_REDIAL_DOUBLINGS);
             }
             Signal::Answered(route, job, response, duration) => {
                 if let Some(circuit) = self.circuits.get_mut(&route) {
@@ -392,9 +428,12 @@ impl Relay {
         self.circuits.remove(&route);
         self.acknowledged.remove(&route);
         self.in_flight.retain(|_, used| *used != route);
-        if let Route::Send(_, contact) = route {
-            self.to_prepare.push_back(contact);
-        }
+        self.senders.retain(|(_, contact), used| {
+            if *used == route {
+                self.to_prepare.push_back(*contact);
+            }
+            *used != route
+        });
 
         let is_online = self
             .circuits
@@ -483,6 +522,7 @@ impl Relay {
                 Err(error @ (Error::Database(_) | Error::Storage)) => return Err(error),
                 Err(_) | Ok(()) => self.unsent_receipts += 1,
             }
+            self.core.reach_caller(&self.dialer);
             self.core.database.transact(|connection| {
                 database::finish_move(connection, *contact, route.server())
             })?;
@@ -510,9 +550,42 @@ impl Relay {
             .database
             .transact(|connection| database::contact(connection, id));
         if let Ok(contact) = contact {
-            self.open(Route::Send(contact.writes_to, id));
+            self.assign_sender(&contact.writes_to, id);
         }
         Ok(())
+    }
+
+    fn assign_sender(&mut self, server: &str, contact: i64) {
+        let key = (server.to_owned(), contact);
+        if self.senders.contains_key(&key) {
+            return;
+        }
+        let spares = self.spares(server);
+        let spare = spares.iter().find(|route| self.is_open(route));
+        let route = spare.or(spares.first()).cloned().unwrap_or_else(|| {
+            let route = Route::Send(server.to_owned(), rand::random());
+            self.open(route.clone());
+            route
+        });
+        self.senders.insert(key, route);
+    }
+
+    fn open_spare(&mut self, server: &str) {
+        let is_online = (0..RECEIVE_CIRCUITS)
+            .any(|lane| self.is_open(&Route::Receive(server.to_owned(), lane)));
+        let is_shared = !self.hosted.contains_key(server);
+        if is_shared && is_online && self.spares(server).len() < SPARE_CIRCUITS {
+            self.open(Route::Send(server.to_owned(), rand::random()));
+        }
+    }
+
+    fn spares(&self, server: &str) -> Vec<Route> {
+        self.circuits
+            .keys()
+            .filter(|route| matches!(route, Route::Send(of, _) if of == server))
+            .filter(|route| !self.senders.values().any(|used| used == *route))
+            .cloned()
+            .collect()
     }
 
     fn is_local(&self, route: &Route) -> bool {
@@ -577,6 +650,10 @@ impl Relay {
                 Err(error) => {
                     debug!("{route:?} failed: {error}");
                     let is_peer_offline = matches!(error, Error::PeerOffline);
+                    if is_peer_offline {
+                        let server = route.server().to_owned();
+                        let _ = signals.send(Signal::PeerOffline(server));
+                    }
                     if !is_receiving && !is_peer_offline {
                         failure = SEND_FAILURE;
                     }
@@ -592,14 +669,16 @@ impl Relay {
         });
     }
 
-    fn redial_delay(&mut self, route: &Route) -> Duration {
-        let Route::Send(_, contact) = route else {
+    fn redial_delay(&self, route: &Route) -> Duration {
+        if matches!(route, Route::Receive(..)) {
             return self.pace.retry;
-        };
-        let doublings = self.redials.entry(*contact).or_default();
-        let delay = self.pace.retry * 2u32.pow(*doublings);
-        *doublings = (*doublings + 1).min(MAX_REDIAL_DOUBLINGS);
-        delay
+        }
+        let doublings = self
+            .redials
+            .get(route.server())
+            .copied()
+            .unwrap_or_default();
+        self.pace.retry * 2u32.pow(doublings)
     }
 }
 

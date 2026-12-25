@@ -122,6 +122,12 @@ pub fn start_session(connection: &Connection, contact: i64, card: &Card) -> Resu
     Ok(())
 }
 
+pub fn carries_handshake(connection: &Connection, contact: i64) -> Result<bool> {
+    let session = finish(SignalStore(connection).load_session(&address_of(contact)))?;
+    let session = session.ok_or(Error::NotConnected)?;
+    Ok(session.get_kyber_ciphertext()?.is_some())
+}
+
 pub fn encrypt(connection: &Connection, contact: i64, plain: &[u8]) -> Result<Vec<u8>> {
     let message = finish(message_encrypt(
         plain,

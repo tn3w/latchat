@@ -22,7 +22,7 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 | --- | --- |
 | Phone network, ISP, state | HTTPS to the website of a WebTunnel bridge, in frames of one size at a steady pace |
 | Bridge | Your IP address and that you use Tor, not what for |
-| Server | Random mailbox addresses that change every week, and sealed blobs of 8 KiB |
+| Server | Random mailbox addresses that change every week, and sealed blobs of 4 KiB |
 | Contact | Your name and messages, not your IP address |
 
 - **Contacts** meet through invites that work once. Nothing is registered anywhere. Compare
@@ -34,7 +34,7 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 - **Devices** have their own Signal identity each. An empty app joins yours with a one-time
   code. Contacts are told about every new device and lose the verified mark.
 - **Calls** run over a temporary onion service on the phone of the caller, never over the
-  server. Packets have one size and leave every 40 ms, also in silence.
+  server. Packets have one size and leave at a constant pace, also in silence.
 - **The server** has no accounts, logs or database. It forgets blobs after delivery, after
   7 days, or when it restarts. Senders then send again.
 - **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore

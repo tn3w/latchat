@@ -12,6 +12,7 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -23,7 +24,9 @@ pub const RING_TIMEOUT: Duration = Duration::from_secs(90);
 
 const REDIAL_DELAY: Duration = Duration::from_secs(1);
 const HOST: &str = "latchat";
-const PACKET_INTERVAL: Duration = Duration::from_millis(40);
+const VOICE_INTERVAL: Duration = Duration::from_millis(60);
+const VIDEO_INTERVAL: Duration = Duration::from_millis(40);
+const MAX_HANDSHAKES: usize = 16;
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 const CELL: usize = 498;
 const TLS_OVERHEAD: usize = 22;
@@ -103,12 +106,23 @@ impl Host {
 
     pub async fn wait_for_answer(&mut self) -> Result<Box<dyn Connection>> {
         let answered = async {
-            while let Some(stream) = self.service.streams.next().await {
-                if let Ok(stream) = accept(&self.acceptor, stream, &self.token).await {
-                    return Ok(stream);
+            let mut handshakes = JoinSet::new();
+            loop {
+                tokio::select! {
+                    stream = self.service.streams.next(),
+                        if handshakes.len() < MAX_HANDSHAKES =>
+                    {
+                        let stream = stream.ok_or(Error::Offline)?;
+                        let acceptor = self.acceptor.clone();
+                        handshakes.spawn(accept(acceptor, stream, self.token));
+                    }
+                    Some(result) = handshakes.join_next() => {
+                        if let Ok(Ok(stream)) = result {
+                            return Ok(stream);
+                        }
+                    }
                 }
             }
-            Err(Error::Offline)
         };
         timeout(RING_TIMEOUT, answered)
             .await
@@ -116,22 +130,21 @@ impl Host {
     }
 }
 
-pub async fn answer(
-    dialer: &dyn Dialer,
-    offer: &CallOffer,
+pub async fn reach(
+    dialer: Arc<dyn Dialer>,
+    onion: String,
 ) -> Result<Box<dyn Connection>> {
     let reached = async {
         loop {
-            if let Ok(stream) = dialer.dial(&offer.onion).await {
+            if let Ok(stream) = dialer.dial(&onion).await {
                 return stream;
             }
             sleep(REDIAL_DELAY).await;
         }
     };
-    let stream = timeout(RING_TIMEOUT, reached)
+    timeout(RING_TIMEOUT, reached)
         .await
-        .map_err(|_| Error::Offline)?;
-    connect(stream, offer.certificate.clone(), &offer.token).await
+        .map_err(|_| Error::Offline)
 }
 
 fn create_acceptor() -> Result<(TlsAcceptor, Vec<u8>)> {
@@ -152,23 +165,23 @@ fn create_acceptor() -> Result<(TlsAcceptor, Vec<u8>)> {
 }
 
 async fn accept(
-    acceptor: &TlsAcceptor,
+    acceptor: TlsAcceptor,
     stream: Box<dyn Connection>,
-    token: &[u8; 32],
+    token: [u8; 32],
 ) -> Result<Box<dyn Connection>> {
     let handshake = async {
         let mut stream = acceptor.accept(stream).await?;
         let mut presented = [0; 32];
         stream.read_exact(&mut presented).await?;
-        verify_slices_are_equal(&presented, token).map_err(|_| Error::Call)?;
+        verify_slices_are_equal(&presented, &token).map_err(|_| Error::Call)?;
         Ok(Box::new(stream) as Box<dyn Connection>)
     };
-    timeout(SILENCE_TIMEOUT, handshake)
+    timeout(RING_TIMEOUT, handshake)
         .await
         .map_err(|_| Error::Offline)?
 }
 
-async fn connect(
+pub async fn connect(
     stream: Box<dyn Connection>,
     certificate: Vec<u8>,
     token: &[u8; 32],
@@ -202,15 +215,15 @@ pub async fn talk(
     mut outgoing: Outgoing,
     listener: Arc<dyn Listener>,
 ) -> Result<()> {
-    let size = if has_video {
-        VIDEO_PACKET
+    let (size, pace) = if has_video {
+        (VIDEO_PACKET, VIDEO_INTERVAL)
     } else {
-        VOICE_PACKET
+        (VOICE_PACKET, VOICE_INTERVAL)
     };
     let (mut reader, mut writer) = split(stream);
 
     let send = async {
-        let mut ticks = interval(PACKET_INTERVAL);
+        let mut ticks = interval(pace);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut frame = Vec::new();
         loop {
@@ -308,7 +321,7 @@ mod tests {
         let (caller, callee) = pair();
         let token = [7; 32];
         let (caller, callee) = tokio::join!(
-            accept(&acceptor, caller, &token),
+            accept(acceptor, caller, token),
             connect(callee, certificate, &token),
         );
 
@@ -349,14 +362,14 @@ mod tests {
 
         let (caller, callee) = pair();
         let (accepted, _) = tokio::join!(
-            accept(&acceptor, caller, &[7; 32]),
+            accept(acceptor, caller, [7; 32]),
             connect(callee, certificate.clone(), &[8; 32]),
         );
         assert!(accepted.is_err());
 
         let (caller, callee) = pair();
         let (_, connected) = tokio::join!(
-            accept(&other_acceptor, caller, &[7; 32]),
+            accept(other_acceptor, caller, [7; 32]),
             connect(callee, certificate, &[7; 32]),
         );
         assert!(connected.is_err());

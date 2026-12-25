@@ -2,14 +2,16 @@ use latchat_wire::Address;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
-use crate::content::{Content, FRAGMENT_SIZE, Fragment, Identifier, Message};
+use crate::content::{
+    Content, FRAGMENT_SIZE, Fragment, HANDSHAKE_FRAGMENT_SIZE, Identifier, Message,
+};
 use crate::database::{Contact, ContactState, contact, devices, settings};
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Result, now};
 
 const STORED_LIFETIME: i64 = 7 * 24 * 60 * 60 * 1000;
-const RECEIPTS_PER_MESSAGE: usize = 300;
+const RECEIPTS_PER_MESSAGE: usize = 200;
 
 pub struct Due {
     pub id: i64,
@@ -76,7 +78,12 @@ fn enqueue_content(
         content,
     };
     let bytes = postcard::to_stdvec(&message)?;
-    let chunks = bytes.chunks(FRAGMENT_SIZE);
+    let size = if signal::carries_handshake(connection, contact.id)? {
+        HANDSHAKE_FRAGMENT_SIZE
+    } else {
+        FRAGMENT_SIZE
+    };
+    let chunks = bytes.chunks(size);
     let total = chunks.len() as u16;
 
     for (position, chunk) in (0..).zip(chunks) {

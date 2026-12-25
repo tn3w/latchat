@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::time::{interval, sleep, timeout};
 
-const MAX_BLOBS: usize = 60_000;
+const MAX_BLOBS: usize = 120_000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 

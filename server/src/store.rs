@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use latchat_wire::{Address, BLOB_SIZE, Outcome, ReadKey, address_of};
 
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MAX_BLOBS_PER_MAILBOX: usize = 1_000;
+const MAX_BLOBS_PER_MAILBOX: usize = 2_000;
 
 struct Stored {
     id: u64,
@@ -109,7 +109,7 @@ mod tests {
     use super::*;
 
     const KEY: ReadKey = [1; 32];
-    const CAPACITY: usize = 2_000;
+    const CAPACITY: usize = 4_000;
 
     fn blob(fill: u8) -> Vec<u8> {
         vec![fill; BLOB_SIZE]

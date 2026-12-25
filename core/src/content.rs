@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FILE_SIZE: usize = 1024 * 1024;
 pub const MAX_TEXT_SIZE: usize = 64 * 1024;
-pub const FRAGMENT_SIZE: usize = 6000;
-pub const MAX_FRAGMENTS: usize = MAX_FILE_SIZE / FRAGMENT_SIZE + 10;
+pub const FRAGMENT_SIZE: usize = 3600;
+pub const HANDSHAKE_FRAGMENT_SIZE: usize = 1900;
+pub const MAX_FRAGMENTS: usize = MAX_FILE_SIZE / HANDSHAKE_FRAGMENT_SIZE + 10;
 
 pub type Identifier = [u8; 16];
 

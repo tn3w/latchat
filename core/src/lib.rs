@@ -25,7 +25,7 @@ use libsignal_protocol::SignalProtocolError;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::sleep;
 use tracing::debug;
 
@@ -49,7 +49,7 @@ uniffi::setup_scaffolding!();
 const INVITE_PREFIX: &str = "latchat:";
 const MAX_CALL_OFFER_AGE: i64 = 2 * 60 * 1000;
 const MAX_BRIDGES: usize = 6;
-const MAX_HOSTED_BLOBS: usize = 4_000;
+const MAX_HOSTED_BLOBS: usize = 8_000;
 const KEY_PREFIX: &str = "latchat-key:";
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
@@ -303,6 +303,7 @@ struct ActiveCall {
     offer: Option<CallOffer>,
     microphone: Microphone,
     outgoing: Option<Outgoing>,
+    reaching: JoinSet<Result<Box<dyn tor::Connection>>>,
     task: Option<AbortHandle>,
 }
 
@@ -311,10 +312,11 @@ struct Core {
     listener: Arc<dyn Listener>,
     mailboxes: Arc<Mailboxes>,
     call: Mutex<Option<ActiveCall>>,
+    call_host: Mutex<Option<Host>>,
 }
 
 struct Network {
-    tor: Arc<Tor>,
+    tor: Arc<dyn Dialer>,
     relay: AbortHandle,
 }
 
@@ -347,6 +349,7 @@ impl Latchat {
                 listener,
                 mailboxes: Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS)),
                 call: Mutex::default(),
+                call_host: Mutex::default(),
             }),
             directory,
             lyrebird,
@@ -411,7 +414,7 @@ impl Latchat {
         }
         let bridges = self.core.bridges()?;
         let tor = Tor::open(&self.directory, &self.lyrebird, &bridges)?;
-        let tor = Arc::new(tor);
+        let tor: Arc<dyn Dialer> = Arc::new(tor);
         let relay = self.start_relay(tor.clone(), Pace::default());
         *network = Some(Network { tor, relay });
         Ok(())
@@ -689,7 +692,11 @@ impl Latchat {
         let core = self.core.clone();
         let outgoing = outgoing.ok_or(Error::Call)?;
         self.core.run_call(id, async move {
-            let mut host = Host::open(&*tor).await?;
+            let prepared = core.call_host().take();
+            let mut host = match prepared {
+                Some(host) => host,
+                None => Host::open(&*tor).await?,
+            };
             core.tell(conversation, &Content::Call(host.offer(id, video)))?;
             core.set_call_state(CallState::Ringing);
 
@@ -703,17 +710,19 @@ impl Latchat {
 
     pub async fn accept_call(&self) -> Result<()> {
         let tor = self.tor().await?;
-        let accepted = self
-            .core
-            .call()
-            .as_mut()
-            .and_then(|call| Some((call.offer.take()?, call.outgoing.take()?)));
-        let (offer, outgoing) = accepted.ok_or(Error::Call)?;
+        self.core.reach_caller(&tor);
+        let accepted = self.core.call().as_mut().and_then(|call| {
+            let reaching = std::mem::take(&mut call.reaching);
+            Some((call.offer.take()?, call.outgoing.take()?, reaching))
+        });
+        let (offer, outgoing, mut reaching) = accepted.ok_or(Error::Call)?;
 
         let core = self.core.clone();
         self.core.run_call(offer.call, async move {
             core.set_call_state(CallState::Connecting);
-            let stream = call::answer(&*tor, &offer).await?;
+            let reached = reaching.join_next().await.ok_or(Error::Offline)?;
+            let stream = reached.map_err(|_| Error::Offline)??;
+            let stream = call::connect(stream, offer.certificate, &offer.token).await?;
             core.set_call_state(CallState::Connected);
             call::talk(stream, offer.video, outgoing, core.listener.clone()).await
         });
@@ -758,7 +767,7 @@ impl Latchat {
         relay.abort_handle()
     }
 
-    async fn tor(&self) -> Result<Arc<Tor>> {
+    async fn tor(&self) -> Result<Arc<dyn Dialer>> {
         let network = self.network.lock().await;
         network
             .as_ref()
@@ -951,6 +960,33 @@ impl Core {
             .expect("no code panics while it holds the call")
     }
 
+    fn reach_caller(&self, dialer: &Arc<dyn Dialer>) {
+        let mut active = self.call();
+        let Some(call) = active.as_mut() else {
+            return;
+        };
+        let onion = call.offer.as_ref().map(|offer| offer.onion.clone());
+        if let Some(onion) = onion
+            && call.reaching.is_empty()
+        {
+            call.reaching.spawn(call::reach(dialer.clone(), onion));
+        }
+    }
+
+    fn call_host(&self) -> MutexGuard<'_, Option<Host>> {
+        self.call_host
+            .lock()
+            .expect("no code panics while it holds the host")
+    }
+
+    fn has_call_host(&self) -> bool {
+        self.call_host().is_some()
+    }
+
+    fn keep_call_host(&self, host: Host) {
+        *self.call_host() = Some(host);
+    }
+
     fn is_talking(&self) -> bool {
         self.call()
             .as_ref()
@@ -993,6 +1029,7 @@ impl Core {
             offer,
             microphone,
             outgoing: kept,
+            reaching: JoinSet::new(),
             task: None,
         });
         drop(call);

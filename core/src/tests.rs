@@ -13,8 +13,8 @@ use tokio::time::{sleep, timeout};
 use crate::relay::Pace;
 use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService};
 use crate::{
-    CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener, Media,
-    MessageState, Notice, Result, Settings,
+    CallState, CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener,
+    Media, MediaKind, MessageState, Notice, Result, Settings,
 };
 
 const FAST: Pace = Pace {
@@ -140,6 +140,7 @@ impl Drop for Server {
 
 struct Phone {
     app: Arc<Latchat>,
+    recorder: Arc<Recorder>,
     directory: PathBuf,
 }
 
@@ -147,19 +148,29 @@ impl Phone {
     fn new(name: &str) -> Self {
         let directory =
             std::env::temp_dir().join(format!("latchat-{:x}", rand::random::<u64>()));
+        let recorder = Arc::new(Recorder::default());
         let app = Latchat::open(
             directory.to_string_lossy().into(),
             String::new(),
             vec![7; 32],
-            Arc::new(Recorder::default()),
+            recorder.clone(),
         )
         .unwrap();
         app.set_name(name.into()).unwrap();
-        Self { app, directory }
+        Self {
+            app,
+            recorder,
+            directory,
+        }
     }
 
     fn connect(&self, network: &Arc<Network>) -> AbortHandle {
-        self.app.start_relay(network.clone(), FAST)
+        let relay = self.app.start_relay(network.clone(), FAST);
+        *self.app.network.try_lock().unwrap() = Some(crate::Network {
+            tor: network.clone(),
+            relay: relay.clone(),
+        });
+        relay
     }
 
     fn online(name: &str, server: &Server) -> Self {
@@ -222,6 +233,10 @@ impl Phone {
             .filter(|message| message.notice.is_none())
             .map(|message| message.state)
             .collect()
+    }
+
+    fn call_state(&self) -> Option<CallState> {
+        self.app.core.call().as_ref().map(|call| call.status.state)
     }
 
     fn conversation(&self, name: &str) -> Option<i64> {
@@ -425,9 +440,11 @@ async fn invites_work_once() {
     let invite = alice.app.create_invite().unwrap();
     bob.app.accept_invite(invite.clone()).unwrap();
     eventually("bob joined", || alice.conversation("Bob").is_some()).await;
+    sleep(Duration::from_millis(200)).await;
     mallory.app.accept_invite(invite).unwrap();
     sleep(Duration::from_millis(300)).await;
     assert_eq!(mallory.conversation("Alice"), None);
+    assert_eq!(alice.conversation("Mallory"), None);
 
     assert!(alice.app.accept_invite("latchat:broken".into()).is_err());
 }
@@ -720,4 +737,52 @@ fn only_empty_apps_become_devices() {
     alice.app.create_invite().unwrap();
     let linked = alice.app.link_to(device_invite, "Phone".into());
     assert!(matches!(linked, Err(Error::NotEmpty)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_carry_sound_in_both_directions() {
+    let server = Server::start("127.0.0.1:0").await;
+    let network = server.network();
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let (to_bob, _) = introduce(&alice, &bob).await;
+
+    alice.app.start_call(to_bob, false).await.unwrap();
+    eventually("Bob's phone rings", || bob.call_state().is_some()).await;
+    bob.app.accept_call().await.unwrap();
+    eventually("both are connected", || {
+        [&alice, &bob]
+            .iter()
+            .all(|phone| phone.call_state() == Some(CallState::Connected))
+    })
+    .await;
+
+    for (speaker, hearer) in [(&alice, &bob), (&bob, &alice)] {
+        speaker.app.send_media(Media {
+            kind: MediaKind::Audio,
+            bytes: vec![1, 2, 3],
+        });
+        eventually("the sound arrives", || {
+            let media = hearer.recorder.media.lock().unwrap();
+            media.iter().any(|media| media.bytes == [1, 2, 3])
+        })
+        .await;
+    }
+
+    alice.app.end_call();
+    eventually("the call ends", || bob.call_state().is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_call_ends_for_the_caller() {
+    let server = Server::start("127.0.0.1:0").await;
+    let network = server.network();
+    let alice = Phone::joining("Alice", &network);
+    let bob = Phone::joining("Bob", &network);
+    let (to_bob, _) = introduce(&alice, &bob).await;
+
+    alice.app.start_call(to_bob, false).await.unwrap();
+    eventually("Bob's phone rings", || bob.call_state().is_some()).await;
+    bob.app.end_call();
+    eventually("Alice stops ringing", || alice.call_state().is_none()).await;
 }
