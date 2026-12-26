@@ -1503,7 +1503,9 @@ async fn strangers_and_hidden_deliveries_get_late_receipts() {
 
     let waits_for = |phone: &Phone| {
         let id = phone.contact_with(&trip.carol).id;
-        let statement = "SELECT count(*) FROM outbox WHERE contact = ?";
+        // Members also send each other the number of the group at random times.
+        let statement = "SELECT count(*) FROM outbox WHERE contact = ?
+             AND message IN (SELECT identifier FROM messages)";
         let read = |connection: &rusqlite::Connection| {
             Ok(connection.query_row(statement, [id], |row| row.get::<_, i64>(0))?)
         };

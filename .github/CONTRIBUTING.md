@@ -47,6 +47,7 @@ flowchart TD
 | [`server`](../server) | A mailbox for sealed blobs, in memory only. A program, and a library inside every client |
 | [`server/wire`](../server/wire) | What client and server share: frames, post-quantum TLS and Equi-X puzzles |
 | [`android`](../android) | The Android app. Gradle also builds the Rust package, its Kotlin bindings and Lyrebird |
+| [`android/fdroid`](../android/fdroid) | Texts and configuration of our own F-Droid repository, which every [release](#release) signs |
 | [`core/lyrebird`](../core/lyrebird) | A Go module that only pins the version of the Tor Project's Lyrebird |
 
 ## How a message travels

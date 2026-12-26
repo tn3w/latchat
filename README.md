@@ -112,41 +112,20 @@ flowchart LR
 
 ## Get latchat
 
-<a href="https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4"><img src=".github/assets/fdroid-repository.svg" width="160" align="right" alt="QR code that adds the latchat repository to F-Droid"></a>
+The first release is being prepared, and the buttons above will work with it:
 
-The first release is being prepared. It will come in two ways, signed with the same key,
-and the buttons above will work:
+- **F-Droid**: add [our own repository](#our-own-f-droid-repository) and get updates.
+- **Obtainium**: get updates straight from GitHub.
+- **GitHub**: download `latchat.apk`, [verify it](.github/SECURITY.md#verify-a-release) and
+  update it yourself.
 
-- **F-Droid**, with updates: scan the code with F-Droid, [open it on your phone](https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4),
-  or add the address under Settings › Repositories:
-
-  ```
-  https://www.tn3w.dev/fdroid/repo
-  ```
-
-- **APK** from the [releases](https://github.com/tn3w/latchat/releases), which you
-  [verify](.github/SECURITY.md#verify-a-release) and update yourself
-
-<details>
-<summary><b>Fingerprint and Tor</b></summary>
-
-Compare the fingerprint before you add the repository:
-
-```
-B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4
-```
-
-If the address is blocked, turn on Tor in F-Droid and use the onion address:
-
-```
-http://tn3wmey4zrmlzip7loemmmvu6tesuxe3vwmfd2u4rsbccla2a4qht5id.onion/fdroid/repo
-```
-</details>
+All of them have the same app, signed with the same key, so you can switch and keep your
+chats.
 
 ### Build it yourself
 
-You need Rust, Go, CMake, Clang,
-protoc, a JDK and the Android SDK with its NDK. Then connect a phone and run:
+You need Rust, Go, CMake, Clang, protoc, a JDK and the Android SDK with its NDK. Then
+connect a phone and run:
 
 ```sh
 git clone https://github.com/tn3w/latchat.git && cd latchat
@@ -157,6 +136,35 @@ cd android && ./gradlew installDebug
 
 It runs on 64-bit phones with Android 10 or newer. On other systems there is only a
 [client for the terminal](.github/CONTRIBUTING.md#build) to try things out.
+
+## Our own F-Droid repository
+
+<a href="https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4"><img src=".github/assets/fdroid-repository.svg" width="160" align="right" alt="QR code that adds the latchat repository to F-Droid"></a>
+
+New versions arrive here within minutes of their release, also where GitHub is blocked.
+
+Scan the code with F-Droid, [open it on your phone](https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4), or add the address under
+Settings › Repositories:
+
+```
+https://www.tn3w.dev/fdroid/repo
+```
+
+<details>
+<summary><b>Fingerprint and Tor</b></summary>
+
+Compare the fingerprint before you add the repository:
+
+```
+B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4
+```
+
+If tn3w.dev is blocked too, turn on Tor in F-Droid and use the onion address:
+
+```
+http://tn3wmey4zrmlzip7loemmmvu6tesuxe3vwmfd2u4rsbccla2a4qht5id.onion/fdroid/repo
+```
+</details>
 
 ## Run your own server
 
