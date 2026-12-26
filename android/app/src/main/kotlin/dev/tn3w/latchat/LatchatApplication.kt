@@ -5,11 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
-import java.io.File
-import java.util.UUID
-import kotlin.system.exitProcess
-import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +22,11 @@ import uniffi.latchat.Listener
 import uniffi.latchat.Media
 import uniffi.latchat.Settings
 import uniffi.latchat.forgetTorTraces
+import java.io.File
+import java.util.UUID
+import kotlin.system.exitProcess
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 private const val LOCK_DELAY = "lock delay"
 

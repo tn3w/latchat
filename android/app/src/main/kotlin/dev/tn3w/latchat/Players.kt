@@ -69,8 +69,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import java.nio.ByteBuffer
-import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -78,6 +76,8 @@ import uniffi.latchat.Latchat
 import uniffi.latchat.LatchatException
 import uniffi.latchat.StoredMessage
 import uniffi.latchat.decodePicture
+import java.nio.ByteBuffer
+import kotlin.time.Duration.Companion.milliseconds
 
 private val MAX_PREVIEW_HEIGHT = 400.dp
 

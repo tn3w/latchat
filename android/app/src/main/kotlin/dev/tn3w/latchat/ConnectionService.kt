@@ -94,8 +94,10 @@ class ConnectionService : Service() {
 
 fun Context.describe(status: ConnectionStatus) = when (status) {
     is ConnectionStatus.Offline -> getString(R.string.no_answer)
+
     is ConnectionStatus.Connecting ->
         getString(R.string.connecting, status.percent.toInt())
+
     is ConnectionStatus.Online -> getString(R.string.connected)
 }
 

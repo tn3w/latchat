@@ -36,9 +36,10 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: fuzz
+          workspaces: server/fuzz
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: cargo fuzz run server -- -max_total_time=60
+        working-directory: server
 
   android:
     runs-on: ubuntu-latest
@@ -47,6 +48,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: ktlint
+        env:
+          KTLINT: https://github.com/pinterest/ktlint/releases/download/1.8.0/ktlint
+          KTLINT_SHA256: a3fd620207d5c40da6ca789b95e7f823c54e854b7fade7f613e91096a3706d75
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o ktlint "$KTLINT"
+          echo "$KTLINT_SHA256  ktlint" | sha256sum -c -
+          chmod +x ktlint
+          ./ktlint "app/src/**/*.kt"
+        working-directory: android
       - uses: ./.github/actions/android
       - run: ./gradlew assembleDebug lintDebug
         working-directory: android

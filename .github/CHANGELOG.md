@@ -1,0 +1,18 @@
+# Changelog
+
+What changes for the people who use latchat. Versions follow
+[Semantic Versioning](https://semver.org), and fixed vulnerabilities are named here.
+
+## Unreleased
+
+The first version, 0.1.0:
+
+- Chats and groups with text, voice messages, pictures, videos and files up to 1 MB
+- Emoji reactions, and polls in groups
+- Voice and video calls, directly from phone to phone through Tor
+- Every connection runs through a WebTunnel bridge and Tor
+- End-to-end encryption with the Signal protocol, including post-quantum protection
+- Safety numbers for contacts and whole groups
+- Disappearing messages, app lock and lockdown mode
+- Several devices per person
+- Own servers, or hidden services on the phone instead of a server

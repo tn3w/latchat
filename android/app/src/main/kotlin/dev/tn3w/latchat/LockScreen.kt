@@ -32,11 +32,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import java.security.GeneralSecurityException
-import javax.crypto.Cipher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.security.GeneralSecurityException
+import javax.crypto.Cipher
 
 private const val MIN_PASSWORD_LENGTH = 10
 private val LOCK_MINUTES = listOf(0, 1, 5, 30)
@@ -54,7 +54,9 @@ fun UnlockScreen(isRinging: Boolean) {
             Lock.NONE -> LaunchedEffect(Unit) {
                 withContext(Dispatchers.IO) { application.unlockWithoutPrompt() }
             }
+
             Lock.PASSWORD -> PasswordUnlock()
+
             Lock.PHONE -> PhoneUnlock()
         }
         if (lock != Lock.NONE) EraseButton()
@@ -156,7 +158,9 @@ fun rememberConfirmation(): (() -> Unit) -> Unit {
     return { work ->
         when (vault.lock) {
             Lock.NONE -> work()
+
             Lock.PASSWORD -> waiting = work
+
             Lock.PHONE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 activity.confirm({ vault.openingCipher() }) { work() }
             }
@@ -214,7 +218,9 @@ fun LockSettingsScreen(onBack: () -> Unit) {
     val choose: (Lock) -> Unit = { chosen ->
         when (chosen) {
             Lock.NONE -> change { vault.removeLock(application.key) }
+
             Lock.PASSWORD -> isChoosingPassword = true
+
             Lock.PHONE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 activity.confirm({ vault.sealingCipher() }) { confirmed ->
                     change { vault.lockWithPhone(application.key, confirmed) }

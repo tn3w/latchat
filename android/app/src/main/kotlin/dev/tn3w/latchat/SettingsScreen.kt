@@ -41,8 +41,7 @@ private val DETAILS = listOf(
     NotificationDetail.NOTHING to R.string.notify_nothing,
 )
 
-fun timerLabel(seconds: UInt) =
-    TIMERS.last { it.first <= seconds }.second
+fun timerLabel(seconds: UInt) = TIMERS.last { it.first <= seconds }.second
 
 @Composable
 fun SettingsScreen(onBack: () -> Unit, navigate: (String) -> Unit) {

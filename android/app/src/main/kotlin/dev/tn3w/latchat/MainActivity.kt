@@ -31,8 +31,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -94,7 +94,9 @@ private fun Theme(content: @Composable () -> Unit) {
     val surfaces = when {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S ->
             if (isDark) darkColorScheme() else lightColorScheme()
+
         isDark -> dynamicDarkColorScheme(context)
+
         else -> dynamicLightColorScheme(context)
     }
     MaterialTheme(surfaces.withGreen(isDark), content = content)

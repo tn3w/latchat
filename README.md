@@ -12,6 +12,7 @@ No phone number · no email address · no contact directory
 <img src="https://img.shields.io/badge/encryption-Signal%20protocol-0b6b62?style=flat-square&labelColor=061b28" alt="Encrypted with the Signal protocol">
 <img src="https://img.shields.io/badge/network-WebTunnel%20%2B%20Tor-0b6b62?style=flat-square&labelColor=061b28" alt="Connected through WebTunnel and Tor">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-0f4c57?style=flat-square&labelColor=061b28" alt="AGPL-3.0 license"></a>
+<a href="https://www.bestpractices.dev/projects/18744"><img src="https://img.shields.io/cii/level/18744?style=flat-square&labelColor=061b28&label=best%20practices&color=0f4c57" alt="OpenSSF Best Practices"></a>
 </p>
 
 <p align="center">
@@ -75,7 +76,7 @@ flowchart LR
   closes completely when it locks.
 - **Screenshots** are blocked and the keyboard is asked not to learn, unless you allow it.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how all of this works.
+[CONTRIBUTING.md](.github/CONTRIBUTING.md) explains how all of this works.
 
 ## Limits
 
@@ -121,7 +122,7 @@ cd android && ./gradlew installDebug
 ```
 
 It runs on 64-bit phones with Android 10 or newer. On other systems there is only a
-[client for the terminal](CONTRIBUTING.md#build) to try things out.
+[client for the terminal](.github/CONTRIBUTING.md#build) to try things out.
 
 ## Run your own server
 
@@ -209,7 +210,7 @@ you get a message. That is why it asks to be left out of battery optimisation.
 ## For developers
 
 latchat is one Rust package that does all the work, a small Rust server and an Android app
-in Kotlin. [CONTRIBUTING.md](CONTRIBUTING.md) has the architecture, the design decisions
+in Kotlin. [CONTRIBUTING.md](.github/CONTRIBUTING.md) has the architecture, the design decisions
 and their reasons, the checks and the rules for changes.
 
 ---
@@ -218,6 +219,9 @@ and their reasons, the checks and the rules for changes.
 <a href="LICENSE">AGPL-3.0</a>, as libsignal requires ·
 Built with <a href="https://github.com/signalapp/libsignal">libsignal</a>,
 <a href="https://gitlab.torproject.org/tpo/core/arti">Arti</a> and
-<a href="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird">Lyrebird</a>.
+<a href="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird">Lyrebird</a> ·
+<a href=".github/SECURITY.md">Security</a> ·
+<a href=".github/CHANGELOG.md">Changelog</a> ·
+<a href=".github/CODE_OF_CONDUCT.md">Code of conduct</a><br>
 latchat is not affiliated with Signal or the Tor Project.
 </sub>

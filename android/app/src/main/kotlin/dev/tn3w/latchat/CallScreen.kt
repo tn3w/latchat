@@ -58,11 +58,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import uniffi.latchat.CallState
 import uniffi.latchat.CallStatus
 import uniffi.latchat.Latchat
+import kotlin.time.Duration.Companion.seconds
 
 private val PREVIEW_WIDTH = 100.dp
 private const val PORTRAIT = VIDEO_HEIGHT.toFloat() / VIDEO_WIDTH
@@ -143,11 +143,16 @@ private fun Status(call: CallStatus, isMuted: Boolean) {
 
 private fun describe(call: CallStatus) = when (call.state) {
     CallState.PREPARING -> R.string.call_preparing
+
     CallState.RINGING -> R.string.call_ringing
+
     CallState.INCOMING ->
         if (call.video) R.string.call_incoming_video else R.string.call_incoming
+
     CallState.CONNECTING -> R.string.call_connecting
+
     CallState.CONNECTED -> R.string.call_connected
+
     CallState.ENDED -> R.string.call_ended
 }
 
