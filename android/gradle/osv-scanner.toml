@@ -1,0 +1,50 @@
+# verification-metadata.xml also lists the tools of the build. Before adding an entry, check
+# with ./gradlew :app:dependencies that the app itself does not contain the library.
+
+[[IgnoredVulns]]
+id = "GHSA-5mg8-w23w-74h3"
+reason = "guava: the app has a fixed version, only build tools use an older one."
+
+[[IgnoredVulns]]
+id = "GHSA-7g45-4rm6-3mm3"
+reason = "guava: the app has a fixed version, only build tools use an older one."
+
+[[IgnoredVulns]]
+id = "GHSA-xxph-c9ww-hj94"
+reason = "guava: the app has a fixed version, only build tools use an older one."
+
+[[IgnoredVulns]]
+id = "GHSA-j288-q9x7-2f5v"
+reason = "commons-lang3: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-7r82-7xv7-xcpj"
+reason = "httpclient: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-3677-xxcr-wjqv"
+reason = "jose4j: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-wg6q-6289-32hp"
+reason = "bouncycastle: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-9pwp-9qqc-pr26"
+reason = "bouncycastle: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-cggx-vw4r-j93f"
+reason = "bouncycastle: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-qp49-qgx5-5m26"
+reason = "bouncycastle: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-2363-cqg2-863c"
+reason = "jdom2: only build tools use it, it is not part of the app."
+
+[[IgnoredVulns]]
+id = "GHSA-r937-wjx7-w2jp"
+reason = "kotlin-gradle-plugin: only build tools use it, it is not part of the app."
