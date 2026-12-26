@@ -466,7 +466,7 @@ async fn files_survive_a_lively_chat() {
     const TURNS: usize = 8;
     let server = Server::start();
     let slow_files = Pace {
-        bulk: Duration::from_secs(2),
+        bulk: Duration::from_millis(300),
         ..FAST
     };
     let (alice, bob) = (Phone::new("Alice"), Phone::online("Bob", &server.network));
