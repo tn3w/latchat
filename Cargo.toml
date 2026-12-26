@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "server", "wire"]
+members = ["core", "server", "server/wire"]
 default-members = ["server"]
 resolver = "3"
 
@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 latchat-server = { path = "server" }
-latchat-wire = { path = "wire" }
+latchat-wire = { path = "server/wire" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rand = "0.9"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

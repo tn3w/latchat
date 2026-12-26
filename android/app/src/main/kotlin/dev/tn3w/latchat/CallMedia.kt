@@ -25,16 +25,16 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Display
 import android.view.Surface
+import kotlinx.coroutines.flow.MutableStateFlow
+import uniffi.latchat.Latchat
+import uniffi.latchat.Media
+import uniffi.latchat.MediaKind
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
-import kotlinx.coroutines.flow.MutableStateFlow
-import uniffi.latchat.Latchat
-import uniffi.latchat.Media
-import uniffi.latchat.MediaKind
 
 const val VIDEO_WIDTH = 640
 const val VIDEO_HEIGHT = 480
@@ -282,7 +282,7 @@ private class Camera(
             val isKeyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
             val isHeader = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
             if (isHeader) header = picture
-            if (isHeader || needsKeyframe && !isKeyframe) return
+            if (isHeader || (needsKeyframe && !isKeyframe)) return
 
             if (isKeyframe) rotation = currentRotation()
             val frame = if (isKeyframe) header + picture else picture

@@ -1,6 +1,6 @@
 target/
-fuzz/artifacts/
-fuzz/corpus/
+server/fuzz/artifacts/
+server/fuzz/corpus/
 build/
 .gradle/
 .kotlin/

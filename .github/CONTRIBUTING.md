@@ -1,7 +1,14 @@
 # Contributing to latchat
 
 This page is for people who want to change latchat or check how it works. The
-[README](README.md) explains what it does for its users and where its limits are.
+[README](../README.md) explains what it does for its users and where its limits are.
+
+| You want to | Go to |
+|---|---|
+| Report a bug or share an idea | [Issues](https://github.com/tn3w/latchat/issues) |
+| Report a security problem | [SECURITY.md](SECURITY.md) |
+| Understand the protocol | [Architecture](#architecture) |
+| Change the code | [Build](#build), then [Rules for changes](#rules-for-changes) |
 
 - [Architecture](#architecture)
 - [How a message travels](#how-a-message-travels)
@@ -13,6 +20,8 @@ This page is for people who want to change latchat or check how it works. The
 - [Build](#build)
 - [Test and check](#test-and-check)
 - [Rules for changes](#rules-for-changes)
+- [Review](#review)
+- [Who decides](#who-decides)
 
 ## Architecture
 
@@ -25,19 +34,19 @@ the database.
 flowchart TD
     android["android<br>Kotlin and Compose"] -- UniFFI --> core["core<br>the package latchat"]
     terminal["core/examples/chat.rs<br>terminal client"] --> core
-    core -- starts as a program --> lyrebird["lyrebird<br>WebTunnel client"]
+    core -- starts as a program --> lyrebird["core/lyrebird<br>WebTunnel client"]
     core -- hosts mailboxes on a phone --> server["server<br>blind mailbox"]
-    core --> wire["wire<br>frames, TLS, puzzles"]
+    core --> wire["server/wire<br>frames, TLS, puzzles"]
     server --> wire
 ```
 
 | Directory | Content |
 |---|---|
-| [`core`](core) | The package `latchat`. Signal through libsignal, Tor through Arti, storage in SQLCipher |
-| [`server`](server) | A mailbox for sealed blobs, in memory only. A program, and a library inside every client |
-| [`wire`](wire) | What client and server share: frames, post-quantum TLS and Equi-X puzzles |
-| [`android`](android) | The Android app. Gradle also builds the Rust package, its Kotlin bindings and Lyrebird |
-| [`lyrebird`](lyrebird) | A Go module that only pins the version of the Tor Project's Lyrebird |
+| [`core`](../core) | The package `latchat`. Signal through libsignal, Tor through Arti, storage in SQLCipher |
+| [`server`](../server) | A mailbox for sealed blobs, in memory only. A program, and a library inside every client |
+| [`server/wire`](../server/wire) | What client and server share: frames, post-quantum TLS and Equi-X puzzles |
+| [`android`](../android) | The Android app. Gradle also builds the Rust package, its Kotlin bindings and Lyrebird |
+| [`core/lyrebird`](../core/lyrebird) | A Go module that only pins the version of the Tor Project's Lyrebird |
 
 ## How a message travels
 
@@ -194,7 +203,7 @@ answers it by itself and asks the user if that stops working.
 
 ## Known weaknesses
 
-The README lists the [limits](README.md#limits) that users should know. These are more
+The README lists the [limits](../README.md#limits) that users should know. These are more
 technical:
 
 - Writing to a contact who hosts a hidden service sends extra frames. The regular visits
@@ -207,23 +216,23 @@ technical:
 
 | Start here | For |
 |---|---|
-| [`core/src/lib.rs`](core/src/lib.rs) | Everything a client can call, and what it is told |
-| [`core/src/relay.rs`](core/src/relay.rs) | Clocks, circuits, cover traffic, puzzles, hosting |
-| [`core/src/tor.rs`](core/src/tor.rs) | Arti, bridges and onion services |
-| [`core/src/signal.rs`](core/src/signal.rs) | Sessions, keys and safety numbers with libsignal |
-| [`core/src/secret.rs`](core/src/secret.rs) | Mailbox addresses, seals and decoys |
-| [`core/src/outbox.rs`](core/src/outbox.rs), [`inbox.rs`](core/src/inbox.rs) | Sending and receiving, padding, fragments, limits |
-| [`core/src/content.rs`](core/src/content.rs) | Every kind of message |
-| [`core/src/groups.rs`](core/src/groups.rs), [`devices.rs`](core/src/devices.rs) | Members, introductions, linked devices |
-| [`core/src/responses.rs`](core/src/responses.rs) | Reactions and votes |
-| [`core/src/call.rs`](core/src/call.rs) | Offers, the onion service of a call and its packets |
-| [`core/src/moat.rs`](core/src/moat.rs) | How the app gets bridges |
-| [`core/src/schema.sql`](core/src/schema.sql) | The database |
-| [`server/src/store.rs`](server/src/store.rs) | Storing, delivering and forgetting blobs, the price |
-| [`wire/src/lib.rs`](wire/src/lib.rs) | Requests, answers and their sizes |
-| [`Vault.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/Vault.kt) | The key of the database and the app lock |
-| [`ConnectionService.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/ConnectionService.kt) | The connection in the background |
-| [`CallMedia.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/CallMedia.kt), [`Attachments.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/Attachments.kt) | Sound and video of calls, encoding of attachments |
+| [`core/src/lib.rs`](../core/src/lib.rs) | Everything a client can call, and what it is told |
+| [`core/src/relay.rs`](../core/src/relay.rs) | Clocks, circuits, cover traffic, puzzles, hosting |
+| [`core/src/tor.rs`](../core/src/tor.rs) | Arti, bridges and onion services |
+| [`core/src/signal.rs`](../core/src/signal.rs) | Sessions, keys and safety numbers with libsignal |
+| [`core/src/secret.rs`](../core/src/secret.rs) | Mailbox addresses, seals and decoys |
+| [`core/src/outbox.rs`](../core/src/outbox.rs), [`inbox.rs`](../core/src/inbox.rs) | Sending and receiving, padding, fragments, limits |
+| [`core/src/content.rs`](../core/src/content.rs) | Every kind of message |
+| [`core/src/groups.rs`](../core/src/groups.rs), [`devices.rs`](../core/src/devices.rs) | Members, introductions, linked devices |
+| [`core/src/responses.rs`](../core/src/responses.rs) | Reactions and votes |
+| [`core/src/call.rs`](../core/src/call.rs) | Offers, the onion service of a call and its packets |
+| [`core/src/moat.rs`](../core/src/moat.rs) | How the app gets bridges |
+| [`core/src/schema.sql`](../core/src/schema.sql) | The database |
+| [`server/src/store.rs`](../server/src/store.rs) | Storing, delivering and forgetting blobs, the price |
+| [`server/wire/src/lib.rs`](../server/wire/src/lib.rs) | Requests, answers and their sizes |
+| [`Vault.kt`](../android/app/src/main/kotlin/dev/tn3w/latchat/Vault.kt) | The key of the database and the app lock |
+| [`ConnectionService.kt`](../android/app/src/main/kotlin/dev/tn3w/latchat/ConnectionService.kt) | The connection in the background |
+| [`CallMedia.kt`](../android/app/src/main/kotlin/dev/tn3w/latchat/CallMedia.kt), [`Attachments.kt`](../android/app/src/main/kotlin/dev/tn3w/latchat/Attachments.kt) | Sound and video of calls, encoding of attachments |
 
 ## Build
 
@@ -231,15 +240,15 @@ technical:
 |---|---|
 | Rust packages | Rust, CMake, Clang and protoc |
 | Lyrebird | Go |
-| Android app | All of the above, a JDK, the Android SDK, the NDK version from [`build.gradle.kts`](android/app/build.gradle.kts), `cargo-ndk` and both Rust targets |
+| Android app | All of the above, a JDK, the Android SDK, the NDK version from [`build.gradle.kts`](../android/app/build.gradle.kts), `cargo-ndk` and both Rust targets |
 
 The terminal client is the fastest way to try a change over the real Tor network:
 
 ```sh
-cd lyrebird
-CGO_ENABLED=0 go build -o ../target/lyrebird \
+cd core/lyrebird
+CGO_ENABLED=0 go build -o ../../target/lyrebird \
   gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/cmd/lyrebird
-cd ..
+cd ../..
 cargo run --release -p latchat --example chat -- data Alice target/lyrebird
 ```
 
@@ -264,14 +273,17 @@ These run for every push and pull request:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cd android && ./gradlew assembleDebug lintDebug
+cd android
+ktlint "app/src/**/*.kt"
+./gradlew assembleDebug lintDebug
 ```
 
-The checks also fuzz the server for a minute with
-[`fuzz/`](fuzz/fuzz_targets/server.rs). CodeQL and Semgrep scan the code and the workflows, OpenSSF Scorecard rates the
+Warnings of the compilers, Clippy and ktlint 1.8.0 fail the build. The checks also fuzz
+the server for a minute with [`server/fuzz`](../server/fuzz/fuzz_targets/server.rs).
+CodeQL and Semgrep scan the code and the workflows, OpenSSF Scorecard rates the
 repository, and pull requests must not add packages with known vulnerabilities.
 
-The tests in [`core/src/tests.rs`](core/src/tests.rs) start whole phones and a server in
+The tests in [`core/src/tests.rs`](../core/src/tests.rs) start whole phones and a server in
 one process. They replace Tor with local connections and use a much faster pace, so they
 need no network. What depends on real bridges, such as calls and timeouts, has to be tried
 by hand.
@@ -295,8 +307,28 @@ by hand.
 - Simple code that is easy to read, with early returns and names without abbreviations.
 - Comments only say why, never what or how.
 - At most 90 characters per line.
-- A bug fix comes with a test that fails without it, where that is possible.
+- Every bug fix and every new feature comes with automated tests. Say so in the pull
+  request if one is only possible by hand, such as for real bridges.
 - There is no release yet. Change the database and the frames directly, without migrations
   or code for older versions.
 
-By contributing you agree that your work is published under the [AGPL-3.0](LICENSE).
+## Review
+
+Fork, branch off `main`, and open a pull request with one topic. Say what changed and how
+you tested it. A change is accepted when:
+
+- it fits latchat and is no larger than needed
+- it handles errors, bad connections and hostile input
+- new dependencies, permissions, connections and changes to workflows have a reason
+- its tests fail without the change and pass with it
+- a visible change for users is in the [changelog](CHANGELOG.md)
+- all checks pass
+
+## Who decides
+
+[tn3w](https://github.com/tn3w) maintains latchat alone: reviews and merges changes, makes
+the releases and answers security reports. Decisions are made in the open, in issues and
+pull requests, and anyone can argue for a different one there. Everyone follows the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
+By contributing you agree that your work is published under the [AGPL-3.0](../LICENSE).

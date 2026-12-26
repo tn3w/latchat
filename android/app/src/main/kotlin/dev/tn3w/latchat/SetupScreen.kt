@@ -57,10 +57,12 @@ fun SetupScreen(onReady: () -> Unit) {
                     core.useBridges(ownBridges)
                     null
                 }
+
                 open != null -> {
                     core.solveCaptcha(open.challenge, solution)
                     null
                 }
+
                 else -> core.requestBridges()
             }
             if (captcha == null) complete()

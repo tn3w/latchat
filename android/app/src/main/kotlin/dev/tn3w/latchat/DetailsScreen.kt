@@ -99,8 +99,10 @@ private fun Members(open: Conversation, onInvite: () -> Unit) {
     if (members.isEmpty()) Text(stringResource(R.string.no_members))
     if (members.isNotEmpty()) {
         Section(R.string.members) {
-            for (member in members) MemberRow(member) { contact ->
-                action { it.removeFromGroup(group, contact) }
+            for (member in members) {
+                MemberRow(member) { contact ->
+                    action { it.removeFromGroup(group, contact) }
+                }
             }
         }
         SafetyNumber(open, R.string.group_number, R.string.group_number_explanation)

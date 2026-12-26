@@ -1,4 +1,4 @@
-module github.com/tn3w/latchat/lyrebird
+module github.com/tn3w/latchat/core/lyrebird
 
 go 1.26.10
 

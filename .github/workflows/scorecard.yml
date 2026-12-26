@@ -1,7 +1,10 @@
 name: Scorecard
 
 on:
-  push:
+  # Scorecard only trusts the Gradle wrapper once Check has verified it.
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
     branches: [main]
   branch_protection_rule:
   schedule:

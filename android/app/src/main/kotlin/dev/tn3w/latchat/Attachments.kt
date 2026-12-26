@@ -31,14 +31,14 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.InAppMp4Muxer
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import kotlin.coroutines.resume
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 
 const val MAX_VOICE_SECONDS = 5 * 60
 const val VOICE_MESSAGE_FILE = "Voice message.ogg"
@@ -54,14 +54,13 @@ private val SIZE_ATTEMPTS = listOf(0.9, 0.6, 0.35)
 
 class AttachmentFile(val name: String, val mime: String, val bytes: ByteArray)
 
-suspend fun Context.readAttachment(uri: Uri): AttachmentFile? =
-    try {
-        reencode(uri)
-    } catch (_: IOException) {
-        null
-    } catch (_: RuntimeException) {
-        null
-    }
+suspend fun Context.readAttachment(uri: Uri): AttachmentFile? = try {
+    reencode(uri)
+} catch (_: IOException) {
+    null
+} catch (_: RuntimeException) {
+    null
+}
 
 // Encoding again removes the location and other metadata.
 private suspend fun Context.reencode(uri: Uri): AttachmentFile? {
@@ -145,7 +144,7 @@ private fun Context.readSource(uri: Uri): MediaSource? =
 private fun Context.transformer(bitrate: Int, isVideo: Boolean): Transformer? {
     val video = bitrate - SPEECH_BITRATE
     val audio = if (isVideo) SPEECH_BITRATE else bitrate
-    if (audio < MIN_AUDIO_BITRATE || isVideo && video < MIN_VIDEO_BITRATE) return null
+    if (audio < MIN_AUDIO_BITRATE || (isVideo && video < MIN_VIDEO_BITRATE)) return null
 
     val audioSettings = AudioEncoderSettings.Builder()
         .setBitrate(audio.coerceAtMost(MAX_AUDIO_BITRATE))

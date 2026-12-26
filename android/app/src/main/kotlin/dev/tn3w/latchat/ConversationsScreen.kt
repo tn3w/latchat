@@ -39,9 +39,9 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import java.text.DateFormat
 import uniffi.latchat.Conversation
 import uniffi.latchat.ConversationState
+import java.text.DateFormat
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -167,7 +167,9 @@ fun Conversation.title() = name.ifBlank { stringResource(R.string.unnamed) }
 @Composable
 fun Conversation.summary() = when (state) {
     ConversationState.INVITED -> stringResource(R.string.invited)
+
     ConversationState.JOINING -> stringResource(R.string.joining)
+
     ConversationState.CONNECTED -> when (lastText) {
         null -> stringResource(R.string.no_messages)
         VOICE_MESSAGE_FILE -> stringResource(R.string.voice_message)

@@ -11,7 +11,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: cargo
-    directories: [/, /fuzz]
+    directories: [/, /server/fuzz]
     schedule:
       interval: monthly
     cooldown:
@@ -35,7 +35,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: gomod
-    directory: /lyrebird
+    directory: /core/lyrebird
     schedule:
       interval: monthly
     cooldown:

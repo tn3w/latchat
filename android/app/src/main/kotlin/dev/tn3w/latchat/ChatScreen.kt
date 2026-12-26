@@ -73,14 +73,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
-import java.time.Instant
-import java.time.ZoneId
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import uniffi.latchat.Conversation
 import uniffi.latchat.MessageState
 import uniffi.latchat.Notice
 import uniffi.latchat.StoredMessage
+import java.time.Instant
+import java.time.ZoneId
+import kotlin.time.Duration.Companion.seconds
 
 private const val PAGE_SIZE = 100
 private val PREVIEWED_KINDS = setOf("image", "video", "audio")
@@ -324,8 +324,11 @@ private fun RowScope.Recording(id: Long, recorder: VoiceRecorder, onEnd: () -> U
 @Composable
 private fun describe(notice: Notice) = when (notice) {
     is Notice.DeviceAdded -> stringResource(R.string.device_added)
+
     is Notice.DeviceRemoved -> stringResource(R.string.device_removed)
+
     is Notice.MemberAdded -> stringResource(R.string.member_added, notice.name)
+
     is Notice.TimerChanged -> {
         val timer = stringResource(timerLabel(notice.seconds))
         stringResource(R.string.timer_changed, timer)

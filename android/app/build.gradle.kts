@@ -72,6 +72,12 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors = true
+    }
+}
+
 abstract class BuildNative @Inject constructor(private val execution: ExecOperations) :
     DefaultTask() {
     companion object {
@@ -107,7 +113,8 @@ abstract class BuildNative @Inject constructor(private val execution: ExecOperat
 
 val ndk = androidComponents.sdkComponents.ndkDirectory
 val rustSources = fileTree(repository) {
-    include("Cargo.*", "core/**", "server/**", "wire/**")
+    include("Cargo.*", "core/**", "server/**")
+    exclude("core/lyrebird", "server/fuzz")
 }
 
 val buildCore = tasks.register<BuildNative>("buildCore") {
@@ -134,8 +141,8 @@ val buildBindings = tasks.register<BuildNative>("buildBindings") {
 
 val buildLyrebird = architectures.map { architecture ->
     tasks.register<BuildNative>("buildLyrebird${architecture.go}") {
-        sources.from(repository.resolve("lyrebird"))
-        directory = repository.resolve("lyrebird")
+        sources.from(repository.resolve("core/lyrebird"))
+        directory = repository.resolve("core/lyrebird")
         val compiler = "toolchains/llvm/prebuilt/linux-x86_64/bin/" +
             "${architecture.rust}$minimumSdk-clang"
         variables.putAll(
