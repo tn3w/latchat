@@ -1,0 +1,294 @@
+# Contributing to latchat
+
+This page is for people who want to change latchat or check how it works. The
+[README](README.md) explains what it does for its users and where its limits are.
+
+- [Architecture](#architecture)
+- [How a message travels](#how-a-message-travels)
+- [How a call travels](#how-a-call-travels)
+- [What the server sees](#what-the-server-sees)
+- [Design decisions](#design-decisions)
+- [Known weaknesses](#known-weaknesses)
+- [Where to find things](#where-to-find-things)
+- [Build](#build)
+- [Test and check](#test-and-check)
+- [Rules for changes](#rules-for-changes)
+
+## Architecture
+
+Every client uses the same Rust package, `core`. It holds everything that matters for
+security: Signal sessions, Tor, bridges, contacts, groups, devices, calls and the
+database. A client only draws the screens, records and plays media, and keeps the key of
+the database.
+
+```mermaid
+flowchart TD
+    android["android<br>Kotlin and Compose"] -- UniFFI --> core["core<br>the package latchat"]
+    terminal["core/examples/chat.rs<br>terminal client"] --> core
+    core -- starts as a program --> lyrebird["lyrebird<br>WebTunnel client"]
+    core -- hosts mailboxes on a phone --> server["server<br>blind mailbox"]
+    core --> wire["wire<br>frames, TLS, puzzles"]
+    server --> wire
+```
+
+| Directory | Content |
+|---|---|
+| [`core`](core) | The package `latchat`. Signal through libsignal, Tor through Arti, storage in SQLCipher |
+| [`server`](server) | A mailbox for sealed blobs, in memory only. A program, and a library inside every client |
+| [`wire`](wire) | What client and server share: frames, post-quantum TLS and Equi-X puzzles |
+| [`android`](android) | The Android app. Gradle also builds the Rust package, its Kotlin bindings and Lyrebird |
+| [`lyrebird`](lyrebird) | A Go module that only pins the version of the Tor Project's Lyrebird |
+
+## How a message travels
+
+```mermaid
+sequenceDiagram
+    participant A as App of Alice
+    participant S as Mailbox server
+    participant B as App of Bob
+    Note over A,B: Every connection runs through a WebTunnel bridge and Tor to an onion service
+    A->>A: Pad, split, encrypt with Signal, seal
+    A->>S: Put: address, puzzle solution, sealed blob
+    S-->>A: Stored
+    loop At random intervals, also without messages
+        B->>S: Take: read keys of Bob mixed with decoys
+        S-->>B: Oldest blob, or Empty
+    end
+    B->>B: Open the seal, decrypt, put parts together
+    B->>S: Next Take acknowledges the blob
+    S->>S: Delete the blob
+    B->>S: Put: receipt, sealed like any other message
+    A->>S: Take
+    S-->>A: Receipt, the message is delivered
+```
+
+A message is wrapped from the inside out:
+
+1. **Content** is a text, file, receipt, group update or call offer. Its length is padded
+   with Padmé, so only a rough size remains visible in the number of parts.
+2. **Fragments** of 3,600 bytes, or 1,900 while the session still carries its handshake.
+3. **Signal** encrypts each fragment with PQXDH and the Triple Ratchet.
+4. **The seal** is XChaCha20-Poly1305 with a key that only the two devices know. It hides
+   the headers of Signal from the server. Every sealed blob has 3,866 bytes.
+5. **The frame** has 3,962 bytes, for every request and every answer. With the overhead of
+   TLS it fills exactly 8 Tor cells.
+6. **TLS 1.3** with X25519MLKEM768 as the only key exchange, inside the Tor circuit.
+
+Alice keeps the sealed blob until the receipt of Bob arrives. If the server restarted, its
+random instance number changed, and she sends the blob again. She also does so after 7
+days, when the server has deleted it, and gives up after 30 days.
+
+An invite holds a random secret, the identity key of the inviter and the server, if it is
+not the default one. Both sides derive their mailbox addresses and seal keys from the
+secret with HKDF. The first answer replaces it, so an old invite is worthless. It is
+renewed about every 30 days after that.
+
+## How a call travels
+
+```mermaid
+sequenceDiagram
+    participant A as App of Alice, the caller
+    participant S as Mailbox server
+    participant B as App of Bob
+    A->>A: Open a temporary onion service
+    A->>S: Sealed offer: onion address, certificate, token
+    S-->>B: Sealed offer
+    B->>B: Ring
+    B->>A: Connect to the onion service through Tor
+    B->>A: TLS with the certificate from the offer, then the token
+    A->>S: Sealed message: answered, other devices of Bob stop ringing
+    loop Until somebody hangs up
+        A->>B: Packets of one size at a constant pace
+        B->>A: Packets of one size at a constant pace
+    end
+```
+
+- The caller hosts, so the server never carries a call. It only delivers the sealed offer.
+- The app prepares the onion service while it is open, so a call can ring sooner.
+- If Bob has verified Alice, his app connects while it still rings. For everybody else it
+  waits for the answer, because connecting reveals that Bob is online.
+- A voice packet fills one Tor cell every 60 ms, a video packet four cells every 40 ms,
+  also in silence. If too many packets are underway, the line waits instead of adding
+  delay.
+- After a declined call, the same caller stays silent for a minute.
+
+## What the server sees
+
+| It sees | It does not see |
+|---|---|
+| Random mailbox addresses, which are hashes of the read keys | Names, contacts, groups or invites |
+| Sealed blobs of one size and when they arrive | Content, type, sender or the headers of Signal |
+| Which read keys one circuit asks for, mixed with decoys | How many contacts there are |
+| When a client is connected | Its IP address or its bridge |
+
+The address of a mailbox is the SHA-256 hash of its read key. Whoever may write to it
+knows only the address, and can neither read nor delete.
+
+The server can still group mailboxes: one client asks for its keys over the same two
+circuits, and after several interruptions it can link the mailboxes that this client
+writes to. It has no accounts, logs or database, and forgets blobs after delivery, after 7
+days or when it restarts.
+
+## Design decisions
+
+### Against traffic analysis
+
+| Decision | Why |
+|---|---|
+| Independent random clocks for sending and receiving, with cover frames when there is nothing to send | An idle client looks like one that chats, and a file does not speed anything up |
+| Separate Tor circuit for each contact that is written to | The server cannot tell at once that these mailboxes have the same writer |
+| Cover follows the last circuit in 9 of 10 cases | Real messages follow each other on one circuit too |
+| At most one new circuit per beat, and a random pause before reconnecting | Circuits that appear together belong to the same user |
+| Leaving the app or starting and ending a call changes the pace only after a random delay | The network would otherwise see the exact moment |
+| Repeated messages are not confirmed at once | A server could repeat old blobs to see which mailbox the answer goes to |
+| At most 5 frames underway on shared servers | Some bridges carry only 15 KB/s, more would queue for seconds |
+| Vanguards in full mode | Attackers could otherwise find the bridge of a phone that hosts a service |
+
+### Cryptography
+
+| Decision | Why |
+|---|---|
+| libsignal instead of an own implementation | It is reviewed and widely used. latchat only stores its keys and sessions |
+| Sessions without post-quantum protection are refused in both directions | No contact can downgrade a session |
+| One key exchange in TLS, no tickets and no resumption | Nobody can negotiate the protection away or link two connections |
+| Servers are authenticated by their onion address, calls by the certificate in the offer | There is no authority to trust |
+| Only the first device adds and removes others, and contacts are told | A stolen second device cannot take over the account |
+
+### Against spam
+
+Every blob on a shared server needs the solution of an Equi-X puzzle. It takes a phone a
+moment and gains little from graphics cards or special chips. The puzzle depends on the
+TLS connection, so nobody can prepare or reuse solutions. The price doubles with every
+eighth of the server that is full. The app solves puzzles in advance, one at a time, and
+stops at a maximum, so a hostile server cannot drain the battery.
+
+Servers on phones and calls ask for no puzzles, because only contacts know their
+addresses. They accept about one visit per second, with short bursts, and turn away
+everybody without a mailbox there.
+
+### On the phone
+
+| Decision | Why |
+|---|---|
+| The key of the database is encrypted with a key in the Android keystore. A password goes through Argon2id first | Every guess needs the phone |
+| Received pictures are decoded in Rust, videos and sound only by software decoders, and all of them only after a tap | Media parsers are the usual target of attacks without a click |
+| The type of a file is recognised by its first bytes | A sender could otherwise pick the parser |
+| Memory tagging, GWP-ASan and zeroed memory are on, where the phone supports them | Memory bugs become crashes instead of exploits |
+| Screens are marked as sensitive from Android 14 on | Accessibility services that are not declared as tools for people with disabilities cannot read them |
+| The keys of Tor stay in memory or in the encrypted database | Tor would write them to plain files |
+
+### Bridges
+
+WebTunnel is the only transport, because it looks like an ordinary HTTPS connection to a
+website. The app gets its bridges from Moat, the service of the Tor Project, through
+domain fronting. The captcha of Moat currently always shows the same word, so the app
+answers it by itself and asks the user if that stops working.
+
+## Known weaknesses
+
+The README lists the [limits](README.md#limits) that users should know. These are more
+technical:
+
+- Writing to a contact who hosts a hidden service sends extra frames. The regular visits
+  there while an invite is open do so too.
+- Filling the shared server for a week costs an attacker about 60 processor hours. Nothing
+  is lost then, but new messages wait until there is room.
+- The identity keys of Signal are classical, as in Signal itself.
+
+## Where to find things
+
+| Start here | For |
+|---|---|
+| [`core/src/lib.rs`](core/src/lib.rs) | Everything a client can call, and what it is told |
+| [`core/src/relay.rs`](core/src/relay.rs) | Clocks, circuits, cover traffic, puzzles, hosting |
+| [`core/src/tor.rs`](core/src/tor.rs) | Arti, bridges and onion services |
+| [`core/src/signal.rs`](core/src/signal.rs) | Sessions, keys and safety numbers with libsignal |
+| [`core/src/secret.rs`](core/src/secret.rs) | Mailbox addresses, seals and decoys |
+| [`core/src/outbox.rs`](core/src/outbox.rs), [`inbox.rs`](core/src/inbox.rs) | Sending and receiving, padding, fragments, limits |
+| [`core/src/content.rs`](core/src/content.rs) | Every kind of message |
+| [`core/src/groups.rs`](core/src/groups.rs), [`devices.rs`](core/src/devices.rs) | Members, introductions, linked devices |
+| [`core/src/call.rs`](core/src/call.rs) | Offers, the onion service of a call and its packets |
+| [`core/src/moat.rs`](core/src/moat.rs) | How the app gets bridges |
+| [`core/src/schema.sql`](core/src/schema.sql) | The database |
+| [`server/src/store.rs`](server/src/store.rs) | Storing, delivering and forgetting blobs, the price |
+| [`wire/src/lib.rs`](wire/src/lib.rs) | Requests, answers and their sizes |
+| [`Vault.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/Vault.kt) | The key of the database and the app lock |
+| [`ConnectionService.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/ConnectionService.kt) | The connection in the background |
+| [`CallMedia.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/CallMedia.kt), [`Attachments.kt`](android/app/src/main/kotlin/dev/tn3w/latchat/Attachments.kt) | Sound and video of calls, encoding of attachments |
+
+## Build
+
+| For | You need |
+|---|---|
+| Rust packages | Rust, CMake, Clang and protoc |
+| Lyrebird | Go |
+| Android app | All of the above, a JDK, the Android SDK, the NDK version from [`build.gradle.kts`](android/app/build.gradle.kts), `cargo-ndk` and both Rust targets |
+
+The terminal client is the fastest way to try a change over the real Tor network:
+
+```sh
+cd lyrebird
+CGO_ENABLED=0 go build -o ../target/lyrebird \
+  gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/cmd/lyrebird
+cd ..
+cargo run --release -p latchat --example chat -- data Alice target/lyrebird
+```
+
+It is an example with a fixed database key, not a client for real messages.
+
+For the Android app:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+cd android && ./gradlew assembleDebug
+```
+
+`assembleRelease` signs the app if `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and
+`KEY_PASSWORD` are set.
+
+## Test and check
+
+These run for every push and pull request:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+Changes to the app also need a build and lint. The workflow does not run them:
+
+```sh
+cd android && ./gradlew assembleDebug lintDebug
+```
+
+The tests in [`core/src/tests.rs`](core/src/tests.rs) start whole phones and a server in
+one process. They replace Tor with local connections and use a much faster pace, so they
+need no network. What depends on real bridges, such as calls and timeouts, has to be tried
+by hand.
+
+## Rules for changes
+
+**Security**
+
+- Do not write cryptography. Use libsignal, rustls and the RustCrypto packages, and
+  explain every new use of them.
+- WebTunnel stays the only transport. No Snowflake, Meek or obfs4 for Tor.
+- Do not weaken the clocks, the cover traffic, the sizes or the limits in `relay.rs` and
+  `wire` to make something faster. If a change touches them, say what an observer can
+  learn from it.
+- Everything from a contact or a server is hostile: check sizes and counts before storing
+  it.
+- The README promises only what the code does. Change both together.
+
+**Code**
+
+- Simple code that is easy to read, with early returns and names without abbreviations.
+- Comments only say why, never what or how.
+- At most 90 characters per line.
+- A bug fix comes with a test that fails without it, where that is possible.
+- There is no release yet. Change the database and the frames directly, without migrations
+  or code for older versions.
+
+By contributing you agree that your work is published under the [AGPL-3.0](LICENSE).

@@ -1,144 +1,213 @@
-# latchat
+<h1 align="center">
+<img src=".github/assets/latchat-icon.svg" width="56" align="absmiddle" alt=""> latchat
+</h1>
 
-A messenger without accounts, phone numbers or a contact directory. Every connection runs
-through a WebTunnel bridge and Tor to an onion service. Messages are encrypted with the
-Signal protocol.
+<p align="center">
+<b>Private chats and calls over Tor, without an account.</b><br>
+No phone number · no email address · no contact directory
+</p>
 
+<p align="center">
+<img src="https://img.shields.io/badge/Android-10%2B%20(API%2029)-2f6db5?style=flat-square&labelColor=17324d" alt="Android 10 or newer, API 29">
+<img src="https://img.shields.io/badge/encryption-Signal%20protocol-5a4a8a?style=flat-square&labelColor=17324d" alt="Encrypted with the Signal protocol">
+<img src="https://img.shields.io/badge/network-WebTunnel%20%2B%20Tor-7d4698?style=flat-square&labelColor=17324d" alt="Connected through WebTunnel and Tor">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-3c7a5a?style=flat-square&labelColor=17324d" alt="AGPL-3.0 license"></a>
+</p>
+
+<p align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screenshots/dark/1_chats.webp"><img src=".github/assets/screenshots/light/1_chats.webp" width="24%" alt="List of chats, connected through Tor"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screenshots/dark/2_chat.webp"><img src=".github/assets/screenshots/light/2_chat.webp" width="24%" alt="Chat with a picture and a voice message"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screenshots/dark/3_call.webp"><img src=".github/assets/screenshots/light/3_call.webp" width="24%" alt="Voice call"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screenshots/dark/4_settings.webp"><img src=".github/assets/screenshots/light/4_settings.webp" width="24%" alt="Settings for chats and security"></picture>
+</p>
+
+> [!WARNING]
+> latchat is new and nobody independent has audited it. Please read [the limits](#limits)
+> before you rely on it.
+
+## Why latchat?
+
+- 🪪 **No account**: pick a name and invite somebody with a link or QR code
+- 💬 **Chats and groups**: text, voice messages, pictures, videos and files up to 1 MB
+- 📞 **Calls**: voice and video, directly from phone to phone through Tor
+- 🌐 **Made for watched networks**: your provider sees an ordinary HTTPS connection to a
+  website
+- ⏳ **Disappearing messages**: from 30 seconds to 4 weeks, per chat or for all new ones
+- 📱 **Several devices**: link another phone, each one has its own keys
+- 🏠 **Your own server, or none**: run one yourself, or let your phones talk directly
+
+## How it protects you
+
+```mermaid
+flowchart LR
+    you["Your phone"] --> bridge["WebTunnel bridge<br>looks like a website"] --> tor["Tor"]
+    tor --> server["Server<br>sealed messages only"]
+    contact["Your contact"] --> other["Another bridge"] --> tor
 ```
-app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTunnel bridge ─ app
-```
-
-| Directory | Content |
-| --- | --- |
-| [core](core) | The package that every client uses: Signal, Tor, bridges, chats, groups, calls |
-| [server](server) | A blind mailbox that keeps sealed blobs in memory, also built into every client |
-| [wire](wire) | The frames that the package and the server exchange |
-| [android](android) | The Android app, in Kotlin and Compose |
-| [lyrebird](lyrebird) | Pins the WebTunnel client of the Tor Project |
-
-## What it protects
 
 | Who watches | What they see |
-| --- | --- |
-| Phone network, ISP, state | HTTPS to the website of a WebTunnel bridge, in frames of one size at random intervals that do not depend on your messages |
-| Bridge | Your IP address and that you use Tor, not what for |
-| Server | Random mailbox addresses and sealed blobs of 4 KiB. It can tell which mailboxes one client reads, and when that client is online. After several interruptions it can also link the mailboxes that the client writes to |
-| Contact | Your name, your messages and roughly when you are online, not your IP address |
+|---|---|
+| **Phone network, provider, state** | HTTPS to the website of a WebTunnel bridge, at a random pace that does not depend on your messages |
+| **Bridge** | Your IP address and that you use Tor, not what for |
+| **Server** | Random mailbox addresses and sealed messages of one size. It can tell which mailboxes one app reads and when that app is online. After several interruptions it can also link the mailboxes the app writes to |
+| **Contact** | Your name, your messages and roughly when you are online, not your IP address |
 
-- **Contacts** meet through invites that work once and name the key of the inviter. Nothing
-  is registered anywhere. Compare the safety number to rule out that somebody replaced an
+- **Messages** are encrypted with the Signal protocol, including its post-quantum
+  protection. Sessions without that protection are refused.
+- **Invites** work once. Compare the safety number to rule out that somebody replaced an
   invite on its way or opened it first.
-- **Messages** use libsignal with PQXDH and the Triple Ratchet. Sessions without post-quantum
-  protection are refused. A second layer hides the Signal headers from the server, and TLS
-  with ML-KEM protects the way to it.
-- **Traffic** follows random clocks. An idle client sends the same frames as a chatting one,
-  and a file does not speed them up. Every contact is written to over a separate Tor circuit.
-- **Devices** have their own Signal identity each. An empty app joins yours with a one-time
-  code, after you compared a number on both. Only your first device can add and remove
-  others. Contacts are told about every new device and lose the verified mark.
-- **Calls** run over a temporary onion service on the phone of the caller, never over the
-  server. Packets have one size and leave at a constant pace, also in silence.
-- **The server** has no accounts, logs or database. It forgets blobs after delivery, after
-  7 days, or when it restarts. Senders then send again.
-- **Spam** costs work: every stored blob needs the solution of an Equi-X puzzle, which takes
-  a phone a moment and gains little from graphics cards or special chips. The price doubles
-  with every eighth of the server that is full. The app solves puzzles in advance.
-  Calls and servers on phones ask for no puzzles, as only contacts know their addresses.
-  They accept few visits per second and turn away everybody without a mailbox there.
-- **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore
-  and can be locked with a password (Argon2id), a fingerprint or the screen lock.
-- **Pictures and videos** are always encoded again before sending, which shrinks them and
-  removes the location and other metadata. Audio is encoded again above 1 MB. Other files
-  are sent unchanged and can have up to 1 MB. Received media is only opened when you tap
-  it. Pictures are decoded by memory-safe code, videos and sound only by software decoders.
+- **Traffic** looks the same whether you write or not. The app sends cover traffic for
+  that.
+- **Calls** run over a temporary onion service on the phone of the caller. The server only
+  delivers the sealed call offer.
+- **Your phone** keeps everything in an encrypted database. Lock it with a password, your
+  fingerprint or the screen lock.
+- **Pictures and videos** are encoded again before sending, which removes the location and
+  other metadata. Other files are sent as they are, only audio above 1 MB is encoded
+  again.
+- **Received media** is only opened when you tap it.
+- **Lockdown mode** turns off media previews, receipts and message texts in notifications,
+  and ignores calls and groups from unverified contacts. With an app lock, the app also
+  closes completely when it locks.
+- **Screenshots** are blocked and the keyboard is asked not to learn, unless you allow it.
 
-## Settings
-
-| Setting | Effect |
-| --- | --- |
-| Disappearing messages | Both sides delete messages after the chosen time, per chat or for all new chats |
-| Read receipts, delivery | Decide what your contacts see |
-| Lockdown | No receipts, previews or message texts in notifications, no calls or groups from unverified contacts. With an app lock, the app also closes completely when it locks |
-| App lock | The database key is only released after you unlock |
-| Servers | Add your own servers, or use none at all |
-
-## Without a shared server
-
-Every client can host hidden services and share them with its contacts, who then write to it
-directly. Add one under Settings → Servers and remove the shared server. Your contacts move
-along on their own. Two clients that both do this need no server, but both have to be online
-at the same time to exchange messages. Such a client sends no cover traffic, so an observer
-can see when it exchanges messages.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how all of this works.
 
 ## Limits
 
-- Nobody has audited this code.
-- Post-quantum means hybrid: ML-KEM together with X25519, so both must break. The identity
-  keys of Signal are classical. Tor circuits are classical too, but carry only
-  post-quantum encrypted content.
-- A new device starts without the old messages. A group is managed on the device that
-  created it. Its admin introduces the members to each other and could replace their keys;
-  compare safety numbers with members who matter.
-- Hiding the delivery state only hides it: the app still confirms messages, because the
-  sender would otherwise repeat them.
-- Free WebTunnel bridges are often slow. Calls then lose some sound, and connecting can take
-  half a minute.
-- Somebody who watches both ends for long can still notice when a client is online, transfers
-  a large file or is in a call. The pace also shows the network and the server when the
-  app is open.
-- Members of a group see each other's delivery receipts and can thereby test who is
-  online, also after one of them deleted the other as a contact.
-- Writing to a contact who hosts a hidden service sends extra frames. The regular visits
-  there while an invite is open do so too.
-- Filling the shared server for a week costs an attacker about 60 processor hours. Nothing
-  is lost then, but new messages wait until there is room.
-- Whoever knows the address of a hidden service on a phone can keep others from reaching
-  it. Contacts you delete still know it; host a new one and remove the old one.
-- Members of a group choose their own names. Compare the safety number in the member list.
-- Cover traffic costs about 70 MB per hour each way with the app open and 100 MB per day
-  in the background.
-- Files are slow, because a faster pace would reveal them: 300 KB take about 40 seconds and
-  1 MB about 2.5 minutes.
-- Another app on the phone can register for `latchat:` links. Scan or paste invites if you do
-  not trust your other apps.
-- The state of Tor, such as its bridges and guards, is stored unencrypted beside the
+- **No audit**: nobody independent has reviewed this code.
+- **Watching both ends**: somebody who observes both sides for long can still notice when
+  an app is online, transfers a large file or is in a call. The pace also shows the
+  network and the server when the app is open.
+- **Speed**: free WebTunnel bridges are often slow. Connecting can take half a minute,
+  calls lose some sound and video can be choppy. 300 KB take about 40 seconds and 1 MB
+  about 2.5 minutes, because a faster pace would reveal files.
+- **Data**: cover traffic costs about 70 MB per hour each way with the app open, and 100
+  MB per day in the background.
+- **Post-quantum means hybrid**: ML-KEM together with X25519, so both must break. Identity
+  keys and Tor circuits are classical, but the circuits carry only post-quantum encrypted
+  content.
+- **Groups**: members choose their own names. The admin introduces members to each other
+  and could replace their keys, so compare safety numbers with members who matter. Members
+  see each other's delivery receipts and can thereby test who is online, even after one
+  deleted the other as a contact.
+- **Hidden delivery state**: your app still confirms messages, because the sender would
+  otherwise repeat them. The setting only hides it.
+- **Other apps** can register for `latchat:` links. Scan or paste invites if you do not
+  trust your other apps.
+- **Tor's own state**, such as its bridges and guards, is stored unencrypted beside the
   database.
-- Bridges come from the Tor Project through domain fronting. Its captcha currently always
-  shows the same word, so the app answers it. It asks you if that stops working.
 
-## Build
+## Get latchat
 
-The desktop example needs Rust, Go, CMake, Clang and protoc:
-
-```sh
-cd lyrebird
-CGO_ENABLED=0 go build -o ../target/lyrebird \
-  gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/cmd/lyrebird
-cd ..
-cargo run --release -p latchat --example chat -- data Alice target/lyrebird
-```
-
-The Android app also needs the Android SDK, its NDK, both Rust targets and `cargo-ndk`:
+There is no release to download yet. To build the app you need Rust, Go, CMake, Clang,
+protoc, a JDK and the Android SDK with its NDK. Then connect a phone and run:
 
 ```sh
+git clone https://github.com/tn3w/latchat.git && cd latchat
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk
-cd android && ./gradlew assembleDebug
+cd android && ./gradlew installDebug
 ```
 
-To run your own server, start `cargo run --release -p latchat-server`, point a Tor onion
-service with port 80 at it and add its address under Settings → Servers. These lines in
-the `torrc` keep strangers from exhausting its connections:
+It runs on 64-bit phones with Android 10 or newer. On other systems there is only a
+[client for the terminal](CONTRIBUTING.md#build) to try things out.
 
-```
-HiddenServiceMaxStreams 4
-HiddenServiceMaxStreamsCloseCircuit 1
-HiddenServiceEnableIntroDoSDefense 1
-HiddenServicePoWDefensesEnabled 1
-```
+## Run your own server
 
-Also allow the server and Tor many open files, for example 20,000.
+The app comes with a shared server. Your own needs very little: it keeps sealed messages
+in memory, has no accounts, logs or database, and forgets everything when it restarts.
+Apps then send undelivered messages again.
 
-## License
+1. Start the server. It listens on `127.0.0.1:8006`, or on the address you pass to it.
 
-[AGPL-3.0](LICENSE), as libsignal requires.
+   ```sh
+   cargo run --release -p latchat-server
+   ```
+
+2. Point an onion service at it in the `torrc`. The last four lines keep strangers from
+   exhausting its connections.
+
+   ```
+   HiddenServiceDir /var/lib/tor/latchat
+   HiddenServicePort 80 127.0.0.1:8006
+   HiddenServiceMaxStreams 4
+   HiddenServiceMaxStreamsCloseCircuit 1
+   HiddenServiceEnableIntroDoSDefense 1
+   HiddenServicePoWDefensesEnabled 1
+   ```
+
+3. Allow the server and Tor many open files, for example 20,000.
+4. Add the `.onion` address under Settings → Servers and hidden services. Your contacts
+   follow on their own.
+
+### Without any server
+
+Under the same setting your phone can host a hidden service, and your contacts then
+deliver straight to it. Add one, then remove the shared server. Know the trade-offs:
+
+- If two phones both do this, they have to be online at the same time to exchange
+  messages.
+- There is no cover traffic, so an observer can see when you exchange messages.
+- Whoever knows the address can keep others from reaching it, also contacts you have
+  deleted. In that case, host a new service and remove the old one.
+
+## Questions
+
+<details>
+<summary><b>Do I need to install Tor?</b></summary>
+
+No. Tor and the WebTunnel client are part of the app. It asks the Tor Project for bridges
+when you start it for the first time. You can also enter your own WebTunnel bridges.
+</details>
+
+<details>
+<summary><b>How do I add somebody?</b></summary>
+
+Create an invite and let them scan it, or send it over a channel you trust. It works once
+and for 7 days. Whoever opens it first becomes your contact.
+</details>
+
+<details>
+<summary><b>Can I use it on several devices?</b></summary>
+
+Yes. An empty app joins yours with a one-time code, after you compared a number on both.
+Your first device adds and removes the others, and contacts are told about every new one.
+Old messages stay where they are, and a group is managed on the device that created it.
+</details>
+
+<details>
+<summary><b>What if I forget my password?</b></summary>
+
+Nobody can reset it. You can only erase everything and start again.
+</details>
+
+<details>
+<summary><b>What happens while my phone is offline?</b></summary>
+
+Messages wait on the server for up to 7 days. If they expire or the server restarts, the
+app of the sender sends them again. It gives up after 30 days.
+</details>
+
+<details>
+<summary><b>Why does it need no push service?</b></summary>
+
+The app keeps its own connection through Tor in the background, so no company learns when
+you get a message. That is why it asks to be left out of battery optimisation.
+</details>
+
+## For developers
+
+latchat is one Rust package that does all the work, a small Rust server and an Android app
+in Kotlin. [CONTRIBUTING.md](CONTRIBUTING.md) has the architecture, the design decisions
+and their reasons, the checks and the rules for changes.
+
+---
+
+<sub>
+<a href="LICENSE">AGPL-3.0</a>, as libsignal requires ·
+Built with <a href="https://github.com/signalapp/libsignal">libsignal</a>,
+<a href="https://gitlab.torproject.org/tpo/core/arti">Arti</a> and
+<a href="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird">Lyrebird</a>.
+latchat is not affiliated with Signal or the Tor Project.
+</sub>
