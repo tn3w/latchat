@@ -465,13 +465,12 @@ async fn texts_overtake_a_large_file() {
 async fn files_survive_a_lively_chat() {
     const TURNS: usize = 8;
     let server = Server::start();
-    let pace = Pace {
-        bulk: Duration::from_millis(40),
+    let slow_files = Pace {
+        bulk: Duration::from_secs(2),
         ..FAST
     };
-    let (alice, bob) = (Phone::new("Alice"), Phone::new("Bob"));
-    alice.app.start_relay(server.network.clone(), pace);
-    bob.app.start_relay(server.network.clone(), pace);
+    let (alice, bob) = (Phone::new("Alice"), Phone::online("Bob", &server.network));
+    let relay = alice.app.start_relay(server.network.clone(), slow_files);
     let (to_bob, to_alice) = introduce(&alice, &bob).await;
 
     let mime = "application/octet-stream".into();
@@ -495,6 +494,8 @@ async fn files_survive_a_lively_chat() {
     }
     assert!(!bob.texts(to_alice).contains(&"large.bin".into()));
 
+    relay.abort();
+    alice.connect(&server.network);
     eventually("the file arrives", || {
         bob.texts(to_alice).contains(&"large.bin".into())
     })
