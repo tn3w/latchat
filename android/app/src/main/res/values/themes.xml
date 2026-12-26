@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright the latchat contributors
+     SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
     <style name="Theme.Latchat" parent="android:Theme.DeviceDefault.DayNight">
         <item name="android:windowActionBar">false</item>

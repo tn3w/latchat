@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +17,7 @@ use tokio::time::{sleep, timeout};
 use crate::content::{
     Answer, CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member, Standing,
 };
-use crate::database::{Contact, NewContact};
+use crate::database::{Contact, ContactState, NewContact};
 use crate::groups;
 use crate::invite::Invite;
 use crate::relay::Pace;
@@ -333,7 +336,8 @@ async fn eventually(what: &str, condition: impl Fn() -> bool) {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let result = timeout(Duration::from_secs(60), waiting).await;
+    // Only catches hangs: all tests at once keep a small CI runner busy for over a minute.
+    let result = timeout(Duration::from_secs(300), waiting).await;
     result.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
@@ -461,13 +465,12 @@ async fn texts_overtake_a_large_file() {
 async fn files_survive_a_lively_chat() {
     const TURNS: usize = 8;
     let server = Server::start();
-    let pace = Pace {
-        bulk: Duration::from_millis(40),
+    let slow_files = Pace {
+        bulk: Duration::from_millis(300),
         ..FAST
     };
-    let (alice, bob) = (Phone::new("Alice"), Phone::new("Bob"));
-    alice.app.start_relay(server.network.clone(), pace);
-    bob.app.start_relay(server.network.clone(), pace);
+    let (alice, bob) = (Phone::new("Alice"), Phone::online("Bob", &server.network));
+    let relay = alice.app.start_relay(server.network.clone(), slow_files);
     let (to_bob, to_alice) = introduce(&alice, &bob).await;
 
     let mime = "application/octet-stream".into();
@@ -491,6 +494,8 @@ async fn files_survive_a_lively_chat() {
     }
     assert!(!bob.texts(to_alice).contains(&"large.bin".into()));
 
+    relay.abort();
+    alice.connect(&server.network);
     eventually("the file arrives", || {
         bob.texts(to_alice).contains(&"large.bin".into())
     })
@@ -743,7 +748,11 @@ async fn one_of_two_devices_that_invite_each_other_gives_in() {
         },
     };
 
-    let sender = alice.contact_with(&bob);
+    // A second device may introduce a device that is known already.
+    let sender = Contact {
+        is_primary: false,
+        ..alice.contact_with(&bob)
+    };
     let entries = alice.app.core.database.transact(|connection| {
         let invited = NewContact {
             conversation: sender.conversation,
@@ -764,6 +773,57 @@ async fn one_of_two_devices_that_invite_each_other_gives_in() {
     });
     let expected = if alice.identity() < identity { 2 } else { 1 };
     assert_eq!(entries.unwrap(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_devices_that_wait_for_each_other_sends_the_invite() {
+    let server = Server::start();
+    let (alice, _bob, to_bob, _) = friends(&server.network).await;
+    let alices_tablet = alice.link(&server.network).await;
+    let bobs_tablet = Phone::new("Bob");
+    let identity = bobs_tablet.identity();
+    let introduced = Introduction {
+        name: "Bob".into(),
+        identity: identity.clone(),
+        secret: [1; 32],
+        server: DEFAULT_SERVER.into(),
+        standing: Standing {
+            is_primary: false,
+            endorsement: None,
+        },
+    };
+
+    let own_device = alice.contact_with(&alices_tablet);
+    let states = alice.app.core.database.transact(|connection| {
+        let joined = NewContact {
+            conversation: Some(to_bob),
+            name: "Bob",
+            side: Side::Joiner,
+            secret: Secret([2; 32]),
+            server: DEFAULT_SERVER,
+            identity: Some(&identity),
+            is_synced: false,
+            is_primary: false,
+        };
+        crate::database::create_contact(connection, &joined)?;
+        let shared = crate::database::shared_conversation(connection, to_bob)?;
+        crate::devices::invite_contact(
+            connection,
+            &own_device,
+            Some(&shared),
+            &introduced,
+        )?;
+        let known = crate::database::all_devices(connection, Some(to_bob))?;
+        let is_tablet = |known: &Contact| known.identity.as_ref() == Some(&identity);
+        let tablets = known.into_iter().filter(is_tablet);
+        Ok(tablets.map(|tablet| tablet.state).collect::<Vec<_>>())
+    });
+    let expected: &[ContactState] = if alice.identity() < identity {
+        &[ContactState::Joining]
+    } else {
+        &[ContactState::Joining, ContactState::Invited]
+    };
+    assert!(states.unwrap() == expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1198,7 +1258,10 @@ async fn a_second_device_cannot_add_devices_to_the_account() {
     };
     let renamed = Content::Account {
         name: "Mallory".into(),
-        standing: Standing::default(),
+        standing: Standing {
+            is_primary: false,
+            endorsement: None,
+        },
     };
     for content in [planted, renamed] {
         tablet
@@ -1498,7 +1561,9 @@ async fn strangers_and_hidden_deliveries_get_late_receipts() {
 
     let waits_for = |phone: &Phone| {
         let id = phone.contact_with(&trip.carol).id;
-        let statement = "SELECT count(*) FROM outbox WHERE contact = ?";
+        // Members also send each other the number of the group at random times.
+        let statement = "SELECT count(*) FROM outbox WHERE contact = ?
+             AND message IN (SELECT identifier FROM messages)";
         let read = |connection: &rusqlite::Connection| {
             Ok(connection.query_row(statement, [id], |row| row.get::<_, i64>(0))?)
         };

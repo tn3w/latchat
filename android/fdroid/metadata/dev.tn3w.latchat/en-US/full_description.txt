@@ -1,0 +1,11 @@
+latchat is a private messenger. It needs no phone number, email address or account: pick a name and invite somebody with a QR code or a short text.
+
+- Chats and groups with text, voice messages, pictures, videos and files up to 1 MB
+- Voice and video calls, directly from phone to phone through Tor
+- End-to-end encryption with the Signal protocol, including post-quantum protection
+- Your provider sees an ordinary HTTPS connection to a website
+- Disappearing messages, app lock and lockdown mode
+- Several devices, each with its own keys
+- Your own server, or none
+
+latchat is new and nobody independent has audited it. Free bridges to Tor are often slow: connecting can take half a minute, and 1 MB about 8 minutes. Cover traffic costs about 70 MB per hour each way with the app open, and 100 MB per day in the background.

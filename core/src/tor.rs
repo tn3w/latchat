@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::fs::{create_dir_all, remove_dir_all, remove_file};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

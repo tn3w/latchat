@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 package dev.tn3w.latchat
 
 import androidx.compose.foundation.layout.Arrangement

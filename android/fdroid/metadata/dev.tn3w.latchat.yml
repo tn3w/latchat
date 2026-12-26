@@ -1,0 +1,14 @@
+# Copyright the latchat contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+Categories:
+  - Messaging
+License: AGPL-3.0-only
+AuthorName: TN3W
+SourceCode: https://github.com/tn3w/latchat
+IssueTracker: https://github.com/tn3w/latchat/issues
+Changelog: https://github.com/tn3w/latchat/blob/main/.github/CHANGELOG.md
+
+AutoName: latchat
+
+AllowedAPKSigningKeys: 12cb2b15585be75db59b687b0ca20851a75319727a4bb10f5e437a6344a726b9

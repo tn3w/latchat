@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use rusqlite::{Connection, params};
 
 use crate::content::{Content, Introduction, SharedConversation, Standing};
@@ -173,18 +176,18 @@ pub fn join_device(
         endorsement.ok_or(Error::InvalidMessage)?,
     )?;
     let has_primary = has_primary(connection, conversation)?;
-    if !is_agreed || has_primary && !sender.is_primary {
+    let known = all_devices(connection, conversation)?;
+    let states = states_of(&known, &device.identity);
+    // Whoever is known already was introduced by somebody who may do that.
+    let is_allowed = !has_primary || sender.is_primary || !states.is_empty();
+    if !is_agreed || !is_allowed {
         return Err(Error::InvalidMessage);
     }
 
-    let known = all_devices(connection, conversation)?;
-    // Introduced from both sides, two devices can invite each other. One has to give in.
-    let gives_in = own_identity(connection)? < device.identity;
-    let is_settled = known
-        .iter()
-        .filter(|known| known.identity.as_ref() == Some(&device.identity))
-        .any(|known| known.state != ContactState::Invited || !gives_in);
-    if is_settled {
+    // Introduced from both sides, two devices can invite each other or wait for each other.
+    // The one with the smaller key joins then, the other one invites.
+    let joins = own_identity(connection)? < device.identity;
+    if !can_add(&states, ContactState::Invited, joins) {
         return Ok(());
     }
     if known.len() >= MAX_DEVICES {
@@ -206,10 +209,14 @@ pub fn join_device(
     Ok(())
 }
 
-fn is_listed(devices: &[Contact], identity: &[u8]) -> bool {
-    devices
-        .iter()
-        .any(|device| device.identity.as_deref() == Some(identity))
+fn states_of(devices: &[Contact], identity: &[u8]) -> Vec<ContactState> {
+    let is_same = |device: &&Contact| device.identity.as_deref() == Some(identity);
+    let same = devices.iter().filter(is_same);
+    same.map(|device| device.state).collect()
+}
+
+fn can_add(states: &[ContactState], stuck: ContactState, is_chosen: bool) -> bool {
+    states.is_empty() || is_chosen && states.iter().all(|state| *state == stuck)
 }
 
 pub fn invite_contact(
@@ -227,7 +234,9 @@ pub fn invite_contact(
         .map(|shared| find_or_create(connection, shared))
         .transpose()?;
     let known = all_devices(connection, conversation)?;
-    if is_listed(&known, &introduced.identity) {
+    let states = states_of(&known, &introduced.identity);
+    let invites = own_identity(connection)? > introduced.identity;
+    if !can_add(&states, ContactState::Joining, invites) {
         return Ok(());
     }
     groups::invite(

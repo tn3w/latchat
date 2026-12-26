@@ -1,0 +1,14 @@
+# Copyright the latchat contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+repo_url: https://www.tn3w.dev/fdroid/repo
+mirrors:
+  - http://tn3wmey4zrmlzip7loemmmvu6tesuxe3vwmfd2u4rsbccla2a4qht5id.onion/fdroid
+repo_name: latchat
+repo_description: The newest version of latchat, straight from its developer.
+repo_icon: icon.png
+
+repo_keyalias: fdroid
+keystore: fdroid.keystore
+keystorepass: {env: FDROID_KEYSTORE_PASSWORD}
+keypass: {env: FDROID_KEYSTORE_PASSWORD}

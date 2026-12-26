@@ -19,6 +19,7 @@ This page is for people who want to change latchat or check how it works. The
 - [Where to find things](#where-to-find-things)
 - [Build](#build)
 - [Test and check](#test-and-check)
+- [Release](#release)
 - [Rules for changes](#rules-for-changes)
 - [Review](#review)
 - [Who decides](#who-decides)
@@ -46,6 +47,7 @@ flowchart TD
 | [`server`](../server) | A mailbox for sealed blobs, in memory only. A program, and a library inside every client |
 | [`server/wire`](../server/wire) | What client and server share: frames, post-quantum TLS and Equi-X puzzles |
 | [`android`](../android) | The Android app. Gradle also builds the Rust package, its Kotlin bindings and Lyrebird |
+| [`android/fdroid`](../android/fdroid) | Texts and configuration of our own F-Droid repository, which every [release](#release) signs |
 | [`core/lyrebird`](../core/lyrebird) | A Go module that only pins the version of the Tor Project's Lyrebird |
 
 ## How a message travels
@@ -298,6 +300,22 @@ one process. They replace Tor with local connections and use a much faster pace,
 need no network. What depends on real bridges, such as calls and timeouts, has to be tried
 by hand.
 
+## Release
+
+1. In one pull request, raise `versionCode` and `versionName` in
+   [`build.gradle.kts`](../android/app/build.gradle.kts) and `version` in
+   [`Cargo.toml`](../Cargo.toml), and describe the version in the
+   [changelog](CHANGELOG.md) and in
+   [`changelogs/<versionCode>.txt`](../android/fdroid/metadata/dev.tn3w.latchat/en-US/changelogs),
+   with at most 500 characters.
+2. Try the build with `gh workflow run release.yml`. A release tag can never be moved.
+3. Tag the commit on `main`, for example `git tag -s v0.1.0 -m v0.1.0`, push the tag and
+   approve the signing on GitHub.
+
+[`release.yml`](workflows/release.yml) then publishes the APK and `fdroid-repo.tar.gz`,
+the signed F-Droid repository from [`android/fdroid`](../android/fdroid), which
+www.tn3w.dev serves within minutes.
+
 ## Rules for changes
 
 **Security**
@@ -317,6 +335,7 @@ by hand.
 - Simple code that is easy to read, with early returns and names without abbreviations.
 - Comments only say why, never what or how.
 - At most 90 characters per line.
+- Every source file starts with the copyright and license lines of the others.
 - Every bug fix and every new feature comes with automated tests. Say so in the pull
   request if one is only possible by hand, such as for real bridges.
 - There is no release yet. Change the database and the frames directly, without migrations
