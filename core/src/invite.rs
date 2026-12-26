@@ -1,0 +1,85 @@
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::database::{self, NewContact};
+use crate::secret::{Secret, Side};
+use crate::{Error, Result, groups, signal, tor};
+
+const PREFIX: &str = "latchat:";
+
+#[derive(Deserialize, Serialize)]
+pub struct Invite {
+    secret: [u8; 32],
+    pub identity: Vec<u8>,
+    server: Option<String>,
+    pub is_device: bool,
+}
+
+impl Invite {
+    pub fn encode(&self) -> Result<String> {
+        let encoded = BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(self)?);
+        Ok(format!("{PREFIX}{encoded}"))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let encoded = text.trim().strip_prefix(PREFIX);
+        let bytes = BASE64_URL_SAFE_NO_PAD
+            .decode(encoded.ok_or(Error::InvalidInvite)?)
+            .map_err(|_| Error::InvalidInvite)?;
+        let mut invite: Self =
+            postcard::from_bytes(&bytes).map_err(|_| Error::InvalidInvite)?;
+        if let Some(server) = &invite.server {
+            invite.server = Some(tor::parse_address(server)?);
+        }
+        Ok(invite)
+    }
+}
+
+pub fn create(connection: &Connection, conversation: Option<i64>) -> Result<String> {
+    let secret = Secret::random();
+    let server = database::pick_mailbox(connection)?;
+    groups::invite(
+        connection,
+        &NewContact {
+            conversation,
+            name: "",
+            side: Side::Inviter,
+            secret,
+            server: &server,
+            identity: None,
+            is_synced: false,
+            is_primary: false,
+        },
+    )?;
+    let invite = Invite {
+        secret: secret.0,
+        identity: signal::own_identity(connection)?,
+        server: Some(server).filter(|server| server != tor::DEFAULT_SERVER),
+        is_device: conversation.is_none(),
+    };
+    invite.encode()
+}
+
+pub fn join(
+    connection: &Connection,
+    conversation: Option<i64>,
+    invite: &Invite,
+) -> Result<()> {
+    let contacts = database::contacts(connection)?;
+    if contacts.iter().any(|known| known.secret.0 == invite.secret) {
+        return Err(Error::InvalidInvite);
+    }
+    let contact = NewContact {
+        conversation,
+        name: "",
+        side: Side::Joiner,
+        secret: Secret(invite.secret),
+        server: invite.server.as_deref().unwrap_or(tor::DEFAULT_SERVER),
+        identity: Some(&invite.identity),
+        is_synced: false,
+        is_primary: false,
+    };
+    database::create_contact(connection, &contact)?;
+    Ok(())
+}

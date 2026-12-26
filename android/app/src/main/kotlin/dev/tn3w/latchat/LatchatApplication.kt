@@ -71,6 +71,7 @@ class LatchatApplication :
 
     override fun onCreate() {
         super.onCreate()
+        // A killed app can leave unencrypted recordings and videos behind.
         cacheDir.listFiles()?.forEach { it.deleteRecursively() }
     }
 
@@ -117,6 +118,7 @@ class LatchatApplication :
 
     fun close() {
         stopService(Intent(this, ConnectionService::class.java))
+        // Only the end of the process surely removes the key from memory.
         exitProcess(0)
     }
 

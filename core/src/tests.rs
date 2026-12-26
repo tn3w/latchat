@@ -11,6 +11,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::content::{CallOffer, Content, Identifier, MAX_TEXT_SIZE, Member};
+use crate::invite::Invite;
 use crate::relay::Pace;
 use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService};
 use crate::{
@@ -49,12 +50,6 @@ impl Listener for Recorder {
 struct Network(Mutex<HashMap<String, SocketAddr>>);
 
 impl Network {
-    fn with(address: &str, server: SocketAddr) -> Arc<Self> {
-        let network = Arc::new(Self::default());
-        network.add(address, server);
-        network
-    }
-
     fn add(&self, address: &str, server: SocketAddr) {
         self.0.lock().unwrap().insert(address.into(), server);
     }
@@ -110,11 +105,16 @@ impl Dialer for ThroughBridge {
 
 struct Server {
     address: SocketAddr,
+    network: Arc<Network>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Server {
-    async fn start(address: &str) -> Self {
+    fn start() -> Self {
+        Self::start_at("127.0.0.1:0")
+    }
+
+    fn start_at(address: &str) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let bound = std::net::TcpListener::bind(address).unwrap();
         bound.set_nonblocking(true).unwrap();
@@ -123,14 +123,13 @@ impl Server {
             let listener = TcpListener::from_std(bound).unwrap();
             latchat_server::serve(listener, 1).await.unwrap();
         });
+        let network = Arc::new(Network::default());
+        network.add(DEFAULT_SERVER, address);
         Self {
             address,
+            network,
             runtime: Some(runtime),
         }
-    }
-
-    fn network(&self) -> Arc<Network> {
-        Network::with(DEFAULT_SERVER, self.address)
     }
 
     fn stop(self) -> String {
@@ -179,20 +178,14 @@ impl Phone {
         relay
     }
 
-    fn online(name: &str, server: &Server) -> Self {
-        let phone = Self::new(name);
-        phone.connect(&server.network());
-        phone
-    }
-
-    fn joining(name: &str, network: &Arc<Network>) -> Self {
+    fn online(name: &str, network: &Arc<Network>) -> Self {
         let phone = Self::new(name);
         phone.connect(network);
         phone
     }
 
     async fn link(&self, network: &Arc<Network>) -> Self {
-        let device = Self::joining("", network);
+        let device = Self::online("", network);
         let invite = self.app.create_device_invite().unwrap();
         device.app.link_to(invite, "Tablet".into()).unwrap();
         eventually("the device waits", || {
@@ -214,7 +207,7 @@ impl Phone {
     }
 
     fn identity(&self) -> Vec<u8> {
-        self.app.read(crate::own_identity).unwrap()
+        self.app.read(crate::signal::own_identity).unwrap()
     }
 
     fn member(&self) -> Member {
@@ -244,17 +237,12 @@ impl Phone {
     }
 
     fn contact_devices(&self) -> usize {
-        let conversation = self
-            .app
-            .conversations()
-            .unwrap()
-            .first()
-            .map(|first| first.id);
-        let Some(conversation) = conversation else {
+        let conversations = self.app.conversations().unwrap();
+        let Some(first) = conversations.first() else {
             return 0;
         };
         self.app
-            .read(|connection| crate::database::devices(connection, Some(conversation)))
+            .read(|connection| crate::database::devices(connection, Some(first.id)))
             .unwrap()
             .len()
     }
@@ -294,6 +282,13 @@ impl Phone {
                     && conversation.state == ConversationState::Connected
             })
             .map(|conversation| conversation.id)
+    }
+
+    fn is_on_trip(&self) -> bool {
+        self.conversation("Trip").is_some_and(|group| {
+            let members = self.app.group_members(group).unwrap();
+            members.len() == 2 && members.iter().all(|member| member.is_connected)
+        })
     }
 
     fn texts(&self, conversation: i64) -> Vec<String> {
@@ -348,16 +343,23 @@ async fn introduce(first: &Phone, second: &Phone) -> (i64, i64) {
     )
 }
 
+async fn friends(network: &Arc<Network>) -> (Phone, Phone, i64, i64) {
+    let alice = Phone::online("Alice", network);
+    let bob = Phone::online("Bob", network);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    (alice, bob, to_bob, to_alice)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocked_bridge_is_replaced_by_the_next_one() {
-    let server = Server::start("127.0.0.1:0").await;
+    let server = Server::start();
     let alice = Phone::new("Alice");
-    let bob = Phone::online("Bob", &server);
+    let bob = Phone::online("Bob", &server.network);
 
     let bridges = ["blocked".to_owned(), "working".to_owned()];
     alice.app.core.store_bridges(&bridges).unwrap();
     let dialer = ThroughBridge {
-        network: server.network(),
+        network: server.network.clone(),
         bridge: Mutex::new("blocked".into()),
     };
     alice.app.start_relay(Arc::new(dialer), FAST);
@@ -368,10 +370,8 @@ async fn a_blocked_bridge_is_replaced_by_the_next_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn contacts_exchange_texts_and_files() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
 
     alice.app.send_text(to_bob, "Hello Bob".into()).unwrap();
     bob.app.send_text(to_alice, "Hello Alice".into()).unwrap();
@@ -412,10 +412,10 @@ async fn contacts_exchange_texts_and_files() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_survive_a_server_that_forgets_everything() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
+    let server = Server::start();
+    let alice = Phone::online("Alice", &server.network);
     let bob = Phone::new("Bob");
-    let bob_online = bob.connect(&server.network());
+    let bob_online = bob.connect(&server.network);
     let (to_bob, to_alice) = introduce(&alice, &bob).await;
 
     bob_online.abort();
@@ -431,8 +431,8 @@ async fn messages_survive_a_server_that_forgets_everything() {
 
     let address = server.stop();
     sleep(Duration::from_millis(200)).await;
-    let server = Server::start(&address).await;
-    bob.connect(&server.network());
+    let server = Server::start_at(&address);
+    bob.connect(&server.network);
     eventually("the message arrives", || {
         bob.texts(to_alice) == ["Are you there?"] && alice.is_delivered(to_bob)
     })
@@ -441,25 +441,19 @@ async fn messages_survive_a_server_that_forgets_everything() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_connect_members_who_never_met() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let carol = Phone::online("Carol", &server);
-    let (to_bob, _) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let carol = Phone::online("Carol", &server.network);
     let (to_carol, _) = introduce(&alice, &carol).await;
 
     let group = alice
         .app
         .create_group("Trip".into(), vec![to_bob, to_carol])
         .unwrap();
-    let are_connected = |phone: &Phone| {
-        phone.conversation("Trip").is_some_and(|group| {
-            let members = phone.app.group_members(group).unwrap();
-            members.len() == 2 && members.iter().all(|member| member.is_connected)
-        })
-    };
     eventually("all members are connected", || {
-        [&alice, &bob, &carol].into_iter().all(are_connected)
+        [&alice, &bob, &carol]
+            .iter()
+            .all(|phone| phone.is_on_trip())
     })
     .await;
     assert_eq!(bob.conversation("Carol"), None);
@@ -482,10 +476,10 @@ async fn groups_connect_members_who_never_met() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invites_work_once() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let mallory = Phone::online("Mallory", &server);
+    let server = Server::start();
+    let alice = Phone::online("Alice", &server.network);
+    let bob = Phone::online("Bob", &server.network);
+    let mallory = Phone::online("Mallory", &server.network);
 
     let invite = alice.app.create_invite().unwrap();
     bob.app.accept_invite(invite.clone()).unwrap();
@@ -517,8 +511,8 @@ fn the_database_is_encrypted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn phones_talk_without_any_server() {
     let network = Arc::new(Network::default());
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
+    let alice = Phone::online("Alice", &network);
+    let bob = Phone::online("Bob", &network);
     alice.use_only_hidden_service();
     bob.use_only_hidden_service();
 
@@ -536,12 +530,12 @@ async fn phones_talk_without_any_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offline_contact_does_not_hold_up_the_others() {
-    let server = Server::start("127.0.0.1:0").await;
-    let network = server.network();
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
+    let server = Server::start();
+    let network = &server.network;
+    let alice = Phone::online("Alice", network);
+    let bob = Phone::online("Bob", network);
     let carol = Phone::new("Carol");
-    let carol_online = carol.connect(&network);
+    let carol_online = carol.connect(network);
     carol.use_only_hidden_service();
     let (to_bob, _) = introduce(&alice, &bob).await;
     let (to_carol, _) = introduce(&alice, &carol).await;
@@ -560,14 +554,12 @@ async fn an_offline_contact_does_not_hold_up_the_others() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn contacts_follow_to_another_server() {
-    let old = Server::start("127.0.0.1:0").await;
-    let new = Server::start("127.0.0.1:0").await;
+    let old = Server::start();
+    let new = Server::start();
     let custom = tor::address_of(&[1; 32]);
-    let network = old.network();
+    let network = &old.network;
     network.add(&custom, new.address);
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let (alice, bob, to_bob, to_alice) = friends(network).await;
 
     for phone in [&alice, &bob] {
         phone.app.add_server(custom.to_uppercase()).unwrap();
@@ -593,13 +585,11 @@ async fn contacts_follow_to_another_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn all_devices_of_two_people_share_their_conversation() {
-    let server = Server::start("127.0.0.1:0").await;
-    let network = server.network();
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
-    let alices_tablet = alice.link(&network).await;
-    let bobs_tablet = bob.link(&network).await;
+    let server = Server::start();
+    let network = &server.network;
+    let (alice, bob, to_bob, to_alice) = friends(network).await;
+    let alices_tablet = alice.link(network).await;
+    let bobs_tablet = bob.link(network).await;
 
     eventually("every device knows every other", || {
         let phones = [&alice, &alices_tablet, &bob, &bobs_tablet];
@@ -647,12 +637,10 @@ async fn all_devices_of_two_people_share_their_conversation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_device_loses_everything() {
-    let server = Server::start("127.0.0.1:0").await;
-    let network = server.network();
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
-    let (_, to_alice) = introduce(&alice, &bob).await;
-    let tablet = alice.link(&network).await;
+    let server = Server::start();
+    let network = &server.network;
+    let (alice, bob, _, to_alice) = friends(network).await;
+    let tablet = alice.link(network).await;
     eventually("bob knows the tablet", || {
         bob.contact_devices() == 2 && tablet.conversation("Bob").is_some()
     })
@@ -676,12 +664,10 @@ async fn a_removed_device_loses_everything() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_include_every_device_of_a_member() {
-    let server = Server::start("127.0.0.1:0").await;
-    let network = server.network();
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
-    let carol = Phone::joining("Carol", &network);
-    let (to_bob, _) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let network = &server.network;
+    let (alice, bob, to_bob, _) = friends(network).await;
+    let carol = Phone::online("Carol", network);
     let (to_carol, _) = introduce(&alice, &carol).await;
     let group = alice
         .app
@@ -692,7 +678,7 @@ async fn groups_include_every_device_of_a_member() {
     })
     .await;
 
-    let tablet = bob.link(&network).await;
+    let tablet = bob.link(network).await;
     let carols_group = carol.conversation("Trip").unwrap();
     eventually("the tablet joins the group", || {
         let is_complete = |phone: &Phone| {
@@ -722,10 +708,8 @@ async fn groups_include_every_device_of_a_member() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_disappear_on_both_sides() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
 
     alice.app.set_timer(to_bob, 1).unwrap();
     alice.app.send_text(to_bob, "Burn this".into()).unwrap();
@@ -743,10 +727,8 @@ async fn messages_disappear_on_both_sides() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn receipts_follow_the_settings() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
 
     alice.app.send_text(to_bob, "One".into()).unwrap();
     eventually("the message arrives", || bob.texts(to_alice).len() == 1).await;
@@ -774,10 +756,8 @@ async fn receipts_follow_the_settings() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lockdown_ignores_groups_of_unverified_contacts() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
     let settings = Settings {
         lockdown: true,
         ..Settings::default()
@@ -821,11 +801,8 @@ fn only_empty_apps_become_devices() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_carry_sound_in_both_directions() {
-    let server = Server::start("127.0.0.1:0").await;
-    let network = server.network();
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
-    let (to_bob, _) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
 
     alice.app.start_call(to_bob, false).await.unwrap();
     eventually("Bob's phone rings", || bob.call_state().is_some()).await;
@@ -855,11 +832,8 @@ async fn calls_carry_sound_in_both_directions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declined_call_ends_for_the_caller() {
-    let server = Server::start("127.0.0.1:0").await;
-    let network = server.network();
-    let alice = Phone::joining("Alice", &network);
-    let bob = Phone::joining("Bob", &network);
-    let (to_bob, _) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
 
     alice.app.start_call(to_bob, false).await.unwrap();
     eventually("Bob's phone rings", || bob.call_state().is_some()).await;
@@ -878,14 +852,14 @@ fn text_to(conversation: Option<Identifier>, text: &str) -> Content {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn who_reads_an_invite_cannot_pose_as_its_sender() {
-    let server = Server::start("127.0.0.1:0").await;
-    let mallory = Phone::online("Mallory", &server);
-    let bob = Phone::online("Bob", &server);
+    let server = Server::start();
+    let mallory = Phone::online("Mallory", &server.network);
+    let bob = Phone::online("Bob", &server.network);
 
     let invite = mallory.app.create_invite().unwrap();
-    let mut forged = crate::parse_invite(&invite).unwrap();
+    let mut forged = Invite::parse(&invite).unwrap();
     forged.identity = Phone::new("Alice").identity();
-    let forged = crate::encode_invite(&forged).unwrap();
+    let forged = forged.encode().unwrap();
     bob.app.accept_invite(forged).unwrap();
     sleep(Duration::from_millis(300)).await;
     assert_eq!(bob.conversation("Mallory"), None);
@@ -893,10 +867,8 @@ async fn who_reads_an_invite_cannot_pose_as_its_sender() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_messages_do_not_stop_the_next_ones() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
 
     let invalid = [
         Content::Group {
@@ -924,10 +896,8 @@ async fn invalid_messages_do_not_stop_the_next_ones() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn texts_wait_until_their_group_is_announced() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, _) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
 
     let group = [1; 16];
     let early = text_to(Some(group), "Early");
@@ -949,21 +919,16 @@ async fn texts_wait_until_their_group_is_announced() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_in_a_group_reach_only_the_group() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let carol = Phone::online("Carol", &server);
-    let (to_bob, _) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let carol = Phone::online("Carol", &server.network);
     let (to_carol, _) = introduce(&alice, &carol).await;
     let trip = vec![to_bob, to_carol];
     let group = alice.app.create_group("Trip".into(), trip).unwrap();
     eventually("all members are connected", || {
-        [&alice, &bob, &carol].into_iter().all(|phone| {
-            phone.conversation("Trip").is_some_and(|group| {
-                let members = phone.app.group_members(group).unwrap();
-                members.len() == 2 && members.iter().all(|member| member.is_connected)
-            })
-        })
+        [&alice, &bob, &carol]
+            .iter()
+            .all(|phone| phone.is_on_trip())
     })
     .await;
 
@@ -1005,10 +970,8 @@ async fn strangers_in_a_group_reach_only_the_group() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mailbox_secrets_are_renewed() {
-    let server = Server::start("127.0.0.1:0").await;
-    let alice = Phone::online("Alice", &server);
-    let bob = Phone::online("Bob", &server);
-    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
     eventually("nothing waits", || alice.is_settled() && bob.is_settled()).await;
 
     let before = alice.contact_with(&bob).secret;

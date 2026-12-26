@@ -24,6 +24,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Mailboxes {
     store: Mutex<Store>,
     acceptor: TlsAcceptor,
+    // Tells clients that a restart lost their blobs, so they send them again.
     instance: u64,
 }
 
@@ -57,7 +58,7 @@ impl Mailboxes {
         challenge: Option<[u8; 32]>,
     ) -> Result<()> {
         let mut delivered = Delivered::new();
-        let mut numbers = 0..;
+        let mut number = 0;
         loop {
             let request = timeout(IDLE_TIMEOUT, read_frame(&mut stream)).await??;
             let outcome = match request {
@@ -66,13 +67,12 @@ impl Mailboxes {
                     proof,
                     blob,
                 } => {
-                    let number = numbers.next().ok_or(ErrorKind::InvalidInput)?;
-                    let effort = self.store().effort();
                     let puzzle = challenge.map(|challenge| Puzzle {
                         challenge,
                         number,
-                        effort,
+                        effort: self.store().effort(),
                     });
+                    number += 1;
                     if puzzle.is_none_or(|puzzle| puzzle.accepts(&proof)) {
                         self.store().put(address, blob, Instant::now())
                     } else {

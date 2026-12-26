@@ -35,6 +35,7 @@ pub const DEFAULT_SERVER: &str =
     "latchatu3pvrldfzhioxqqrxc55o2pk26q5uplcwl4yh565vfkez3fqd.onion";
 
 const PORT: u16 = 80;
+// Circuits over free bridges often need longer than the usual timeout.
 const MIN_CIRCUIT_TIMEOUT_MILLISECONDS: i32 = 20000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 const SECOND_ATTEMPT_DELAY: Duration = Duration::from_secs(8);
@@ -42,6 +43,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 const DEAD_BRIDGE_TIMEOUT: Duration = Duration::from_secs(20);
 const SLOW_BRIDGE_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_REACHED_PERCENT: u32 = 15;
+// Limits replace puzzles, which services on phones do not ask for.
 const VISITS_PER_SECOND: u32 = 10;
 const MAX_VISITS_AT_ONCE: u32 = 50;
 const MAX_STREAMS_PER_VISIT: u32 = 4;
@@ -74,6 +76,7 @@ pub struct Tor {
 pub struct OnionService {
     pub address: String,
     pub streams: Pin<Box<dyn Stream<Item = Box<dyn Connection>> + Send>>,
+    // Dropping it would end the service.
     pub _service: Option<Arc<RunningOnionService>>,
 }
 
@@ -93,7 +96,9 @@ pub fn parse_address(address: &str) -> Result<String> {
 
 impl Tor {
     pub fn open(directory: &Path, lyrebird: &str, bridges: &[String]) -> Result<Self> {
+        // Every service gets a new nickname, so this state is never used again.
         let _ = remove_dir_all(directory.join("state/hss"));
+        // Tor remembers earlier bridges and would prefer them to the chosen one.
         let _ = remove_file(directory.join("state/state/guards.json"));
         let client = TorClient::builder()
             .config(configure(directory, lyrebird, bridges)?)
@@ -111,6 +116,7 @@ impl Tor {
 
     async fn connect(&self, server: &str) -> Result<Box<dyn Connection>> {
         let mut preferences = StreamPrefs::new();
+        // Shared circuits would let servers link the contacts of the user.
         preferences.new_isolation_group();
         preferences.connect_to_onion_services(BoolOrAuto::Explicit(true));
         let target = (server, PORT);
@@ -144,6 +150,7 @@ impl Dialer for Tor {
                 listener.connection_changed(ConnectionStatus::Connecting { percent });
                 if percent > reached {
                     reached = percent;
+                    // A reached bridge can still need long to load the directory.
                     let patience = if percent < BRIDGE_REACHED_PERCENT {
                         DEAD_BRIDGE_TIMEOUT
                     } else {
@@ -167,16 +174,18 @@ impl Dialer for Tor {
         self.client
             .reconfigure(&config, Reconfigure::AllOrNothing)?;
 
-        let active: BridgeConfigBuilder =
-            bridges[0].parse().map_err(|_| Error::NoBridges)?;
-        let active = active.build().map_err(|_| Error::NoBridges)?;
+        let active = parse_bridge(&bridges[0])?
+            .build()
+            .map_err(|_| Error::NoBridges)?;
         if let Ok(circuits) = self.client.circmgr() {
+            // Tor may have marked the bridge as down after earlier failures.
             circuits.note_external_success(&active, ExternalActivity::DirCache);
         }
         Ok(())
     }
 
     async fn dial(&self, server: &str) -> Result<Box<dyn Connection>> {
+        // Helps when the first attempt got a slow circuit.
         let second = async {
             sleep(SECOND_ATTEMPT_DELAY).await;
             self.connect(server).await
@@ -232,10 +241,14 @@ async fn bootstrap(
 }
 
 pub fn check_bridges(bridges: &[String]) -> Result<()> {
-    bridges.iter().try_for_each(|line| {
-        let bridge: BridgeConfigBuilder = line.parse().map_err(|_| Error::NoBridges)?;
-        bridge.build().map(|_| ()).map_err(|_| Error::NoBridges)
-    })
+    for line in bridges {
+        parse_bridge(line)?.build().map_err(|_| Error::NoBridges)?;
+    }
+    Ok(())
+}
+
+fn parse_bridge(line: &str) -> Result<BridgeConfigBuilder> {
+    line.parse().map_err(|_| Error::NoBridges)
 }
 
 fn configure(
@@ -258,11 +271,11 @@ fn configure(
         .insert("cbtmintimeout".into(), MIN_CIRCUIT_TIMEOUT_MILLISECONDS);
     builder.bridges().enabled(BoolOrAuto::Explicit(true));
     for line in bridges {
-        let bridge: BridgeConfigBuilder = line.parse().map_err(|_| Error::NoBridges)?;
-        builder.bridges().bridges().push(bridge);
+        builder.bridges().bridges().push(parse_bridge(line)?);
     }
     builder
         .path_rules()
+        // Tor would otherwise choose among all bridges itself.
         .set_reachable_addrs(vec![active_bridge]);
 
     let mut transport = TransportConfigBuilder::default();
@@ -274,12 +287,15 @@ fn configure(
 
     builder
         .vanguards()
+        // Attackers could otherwise find the bridge of a phone that hosts a service.
         .mode(ExplicitOrAuto::Explicit(VanguardMode::Full));
     builder
         .storage()
         .keystore()
         .primary()
+        // Keys belong in the encrypted database, not into the plain files of Tor.
         .kind(ExplicitOrAuto::Explicit(ArtiKeystoreKind::Ephemeral));
+    // Android owns the folders above the app, which the check of Tor does not expect.
     if cfg!(target_os = "android") {
         builder.storage().permissions().dangerously_trust_everyone();
     }

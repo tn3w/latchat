@@ -36,12 +36,14 @@ pub fn create_acceptor() -> Result<(TlsAcceptor, Vec<u8>)> {
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
         .map_err(Error::other)?;
+    // Tickets would link the connections of one client.
     config.send_tls13_tickets = 0;
     Ok((TlsAcceptor::from(Arc::new(config)), certificate.to_vec()))
 }
 
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
+    // None for servers, because their onion address already authenticates them.
     expected_certificate: Option<Vec<u8>>,
 ) -> Result<TlsStream<S>> {
     let provider = post_quantum();
@@ -55,6 +57,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
+    // Resuming would link the connections of one client.
     config.resumption = Resumption::disabled();
 
     let name = ServerName::try_from(HOST).map_err(Error::other)?;
@@ -71,6 +74,7 @@ pub fn challenge<T>(connection: &ConnectionCommon<T>) -> Result<[u8; 32]> {
 
 fn post_quantum() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
+        // No classical group, so nobody can negotiate the post-quantum protection away.
         kx_groups: vec![X25519MLKEM768],
         ..default_provider()
     })

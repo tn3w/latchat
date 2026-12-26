@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use latchat_wire::{Address, ReadKey};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use zeroize::Zeroizing;
 
 use crate::content::{Identifier, MAX_NAME_LENGTH, SharedConversation};
@@ -13,7 +13,7 @@ use crate::{
     Result, Settings, StoredMessage, now, signal, tor,
 };
 
-const DAY: i64 = 24 * 60 * 60 * 1000;
+pub const DAY: i64 = 24 * 60 * 60 * 1000;
 const INVITE_LIFETIME: i64 = 7 * DAY;
 const DEVICE_INVITE_LIFETIME: i64 = 10 * 60 * 1000;
 pub const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
@@ -32,6 +32,7 @@ impl Database {
         let connection = Connection::open(path)?;
         connection.pragma_update(None, "key", literal.as_str())?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        // Deleted messages must not stay on the flash storage, here and in the log.
         connection.pragma_update(None, "secure_delete", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
 
@@ -65,6 +66,17 @@ impl Database {
         connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
+}
+
+pub fn query_all<T>(
+    connection: &Connection,
+    statement: &str,
+    values: impl Params,
+    read: impl FnMut(&Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut statement = connection.prepare_cached(statement)?;
+    let rows = statement.query_map(values, read)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn forget_messages(connection: &Connection) -> Result<bool> {
@@ -158,23 +170,21 @@ pub fn store_settings(connection: &Connection, settings: &Settings) -> Result<()
 }
 
 pub fn mailboxes(connection: &Connection) -> Result<Vec<Mailbox>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT address, seed IS NOT NULL FROM mailboxes WHERE is_active ORDER BY rowid",
-    )?;
-    let mailboxes = statement.query_map([], |row| {
+    let statement =
+        "SELECT address, seed IS NOT NULL FROM mailboxes WHERE is_active ORDER BY rowid";
+    query_all(connection, statement, [], |row| {
         Ok(Mailbox {
             address: row.get(0)?,
             is_own: row.get(1)?,
         })
-    })?;
-    Ok(mailboxes.collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 pub fn hosted_seeds(connection: &Connection) -> Result<Vec<(String, [u8; 32])>> {
-    let mut statement = connection
-        .prepare_cached("SELECT address, seed FROM mailboxes WHERE seed IS NOT NULL")?;
-    let seeds = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(seeds.collect::<rusqlite::Result<_>>()?)
+    let statement = "SELECT address, seed FROM mailboxes WHERE seed IS NOT NULL";
+    query_all(connection, statement, [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
 }
 
 #[derive(Default)]
@@ -199,11 +209,7 @@ impl Servers {
 }
 
 pub fn servers(connection: &Connection) -> Result<Servers> {
-    let select = |statement| -> Result<Vec<String>> {
-        let mut statement = connection.prepare_cached(statement)?;
-        let servers = statement.query_map([], |row| row.get(0))?;
-        Ok(servers.collect::<rusqlite::Result<_>>()?)
-    };
+    let select = |statement| query_all(connection, statement, [], |row| row.get(0));
     Ok(Servers {
         shared: select(
             "SELECT address FROM mailboxes WHERE is_active AND seed IS NULL ORDER BY 1",
@@ -276,6 +282,7 @@ pub fn retire_mailbox(connection: &Connection, address: &str) -> Result<()> {
 }
 
 pub fn clean_name(name: &str) -> String {
+    // Invisible letters and changes of direction could imitate another name.
     let is_visible = |letter: &char| {
         !letter.is_control()
             && !matches!(letter,
@@ -353,10 +360,6 @@ impl Contact {
     }
 }
 
-const SELECT_CONTACTS: &str = "SELECT id, conversation, name, state, secret, old_secret,
-     is_inviter, is_synced, is_primary, identity, endorsement, reads_at, moved_from,
-     writes_to FROM contacts";
-
 fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
     let state: String = row.get(3)?;
     Ok(Contact {
@@ -386,12 +389,14 @@ fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
 fn select_contacts(
     connection: &Connection,
     condition: &str,
-    values: impl rusqlite::Params,
+    values: impl Params,
 ) -> Result<Vec<Contact>> {
-    let mut statement =
-        connection.prepare_cached(&format!("{SELECT_CONTACTS} WHERE {condition}"))?;
-    let contacts = statement.query_map(values, read_contact)?;
-    Ok(contacts.collect::<rusqlite::Result<_>>()?)
+    let statement = format!(
+        "SELECT id, conversation, name, state, secret, old_secret, is_inviter, is_synced,
+         is_primary, identity, endorsement, reads_at, moved_from, writes_to
+         FROM contacts WHERE {condition}"
+    );
+    query_all(connection, &statement, values, read_contact)
 }
 
 pub fn contacts(connection: &Connection) -> Result<Vec<Contact>> {
@@ -555,8 +560,8 @@ pub struct NewMessage<'a> {
 
 pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bool> {
     let is_own = message.sender.is_none();
-    let expires_at =
-        (is_own && message.timer > 0).then(|| message.sent_at + lifetime(message.timer));
+    let lifetime = i64::from(message.timer) * 1000;
+    let expires_at = (is_own && lifetime > 0).then(|| message.sent_at + lifetime);
     let stored = connection.execute(
         "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
          mime, file, sent_at, is_read, timer, expires_at, hides_delivery)
@@ -595,17 +600,10 @@ pub fn store_notice(
     Ok(())
 }
 
-fn lifetime(timer: u32) -> i64 {
-    i64::from(timer) * 1000
-}
-
 pub fn mark_read(connection: &Connection, conversation: i64) -> Result<Vec<Identifier>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT identifier FROM messages WHERE conversation = ? AND NOT is_read",
-    )?;
-    let unread: Vec<Identifier> = statement
-        .query_map([conversation], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let statement =
+        "SELECT identifier FROM messages WHERE conversation = ? AND NOT is_read";
+    let unread = query_all(connection, statement, [conversation], |row| row.get(0))?;
     for identifier in &unread {
         mark_message_read(connection, conversation, identifier)?;
     }
@@ -636,8 +634,7 @@ pub fn messages(
         [conversation],
         |row| row.get(0),
     )?;
-    let mut statement = connection.prepare_cached(
-        "WITH waiting AS (
+    let statement = "WITH waiting AS (
              SELECT message, contact, max(stored_at IS NULL) AS is_unsent
              FROM outbox JOIN contacts ON contacts.id = contact
              WHERE conversation IS NOT NULL AND message IS NOT NULL
@@ -648,9 +645,8 @@ pub fn messages(
          (SELECT count(*) FROM waiting WHERE message = identifier),
          (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent)
          FROM messages
-         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY id",
-    )?;
-    let messages = statement.query_map([conversation, now()], |row| {
+         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY id";
+    query_all(connection, statement, [conversation, now()], |row| {
         let sender: Option<String> = row.get(1)?;
         let notice: Option<String> = row.get(4)?;
         let (is_seen, hides_delivery): (bool, bool) = (row.get(7)?, row.get(8)?);
@@ -676,13 +672,11 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
         })
-    })?;
-    Ok(messages.collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT conversations.id, name, groups.id IS NOT NULL, is_verified,
+    let statement = "SELECT conversations.id, name, groups.id IS NOT NULL, is_verified,
          conversations.timer,
          (SELECT state FROM contacts WHERE conversation = conversations.id
           ORDER BY state = 'connected' DESC LIMIT 1),
@@ -694,9 +688,8 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
          LEFT JOIN messages AS last ON last.id = (SELECT max(id) FROM messages
           WHERE conversation = conversations.id AND notice IS NULL)
          WHERE NOT is_hidden OR last.id IS NOT NULL
-         ORDER BY last_at DESC",
-    )?;
-    let conversations = statement.query_map([], |row| {
+         ORDER BY last_at DESC";
+    query_all(connection, statement, [], |row| {
         let state: Option<String> = row.get(5)?;
         Ok(Conversation {
             id: row.get(0)?,
@@ -713,20 +706,18 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
             last_at: row.get(7)?,
             unread: row.get(8)?,
         })
-    })?;
-    Ok(conversations.collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMember>> {
-    let mut statement = connection.prepare_cached(
+    let statement =
         "SELECT members.name, min(contact), min(iif(is_hidden, NULL, conversation)),
          max(coalesce(state = 'connected', 0)), max(coalesce(is_verified, 0))
          FROM members LEFT JOIN contacts ON contacts.id = contact
          LEFT JOIN conversations ON conversations.id = conversation
          WHERE group_id = ? GROUP BY person
-         HAVING count(contact) = 0 OR count(conversation) > 0 ORDER BY members.name",
-    )?;
-    let members = statement.query_map([group], |row| {
+         HAVING count(contact) = 0 OR count(conversation) > 0 ORDER BY members.name";
+    query_all(connection, statement, [group], |row| {
         Ok(GroupMember {
             name: row.get(0)?,
             contact: row.get(1)?,
@@ -734,8 +725,7 @@ pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMem
             is_connected: row.get(3)?,
             is_verified: row.get(4)?,
         })
-    })?;
-    Ok(members.collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 pub fn is_verified(connection: &Connection, conversation: Option<i64>) -> Result<bool> {
@@ -766,6 +756,7 @@ pub fn delete_conversation(connection: &Connection, id: i64) -> Result<()> {
         return Ok(());
     }
 
+    // Deleting the contact would end the session that shared groups still need.
     connection.execute("DELETE FROM messages WHERE conversation = ?", [id])?;
     connection.execute("UPDATE conversations SET is_hidden = 1 WHERE id = ?", [id])?;
     Ok(())

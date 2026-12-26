@@ -1,23 +1,26 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use futures::StreamExt;
 use latchat_wire::{TLS_OVERHEAD, TOR_CELL_SIZE, tls};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
-use crate::content::CallOffer;
+use crate::content::{CallOffer, Content, Identifier};
+use crate::database::{devices, shared_conversation};
 use crate::tor::{Connection, Dialer, OnionService};
-use crate::{Error, Listener, Media, MediaKind, Result};
+use crate::{
+    CallState, CallStatus, Core, Error, Listener, Media, MediaKind, Result, now,
+};
 
-pub const RING_TIMEOUT: Duration = Duration::from_secs(90);
-
+const MAX_OFFER_AGE: u64 = 2 * 60 * 1000;
+const RING_TIMEOUT: Duration = Duration::from_secs(90);
 const REDIAL_DELAY: Duration = Duration::from_secs(1);
 const VOICE_INTERVAL: Duration = Duration::from_millis(60);
 const VIDEO_INTERVAL: Duration = Duration::from_millis(40);
@@ -26,12 +29,266 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 const VOICE_PACKET: usize = TOR_CELL_SIZE - TLS_OVERHEAD;
 const VIDEO_PACKET: usize = 4 * TOR_CELL_SIZE - TLS_OVERHEAD;
 const PACKET_OVERHEAD: usize = 20;
+// Keeps the delay bounded on slow lines.
 const VOICE_PACKETS_UNDERWAY: u32 = 30;
 const VIDEO_PACKETS_UNDERWAY: u32 = 12;
 const AUDIO_QUEUE: usize = 25;
 const VIDEO_QUEUE: usize = 4;
 const MAX_AUDIO_FRAME: usize = 200;
 const MAX_VIDEO_FRAME: usize = 256 * 1024;
+
+pub struct ActiveCall {
+    id: Identifier,
+    pub status: CallStatus,
+    microphone: Microphone,
+    incoming: Option<Incoming>,
+    task: Option<AbortHandle>,
+}
+
+struct Incoming {
+    offer: CallOffer,
+    outgoing: Outgoing,
+    is_trusted: bool,
+    reaching: JoinSet<Result<Box<dyn Connection>>>,
+}
+
+impl Core {
+    pub fn call(&self) -> MutexGuard<'_, Option<ActiveCall>> {
+        self.call
+            .lock()
+            .expect("no code panics while it holds the call")
+    }
+
+    pub fn call_host(&self) -> MutexGuard<'_, Option<Host>> {
+        self.call_host
+            .lock()
+            .expect("no code panics while it holds the host")
+    }
+
+    pub fn is_talking(&self) -> bool {
+        self.call()
+            .as_ref()
+            .is_some_and(|call| call.status.state == CallState::Connected)
+    }
+
+    pub fn start_call(
+        self: &Arc<Self>,
+        dialer: Arc<dyn Dialer>,
+        conversation: i64,
+        video: bool,
+    ) -> Result<()> {
+        let id = rand::random();
+        let (microphone, outgoing) = media_queue();
+        self.begin_call(id, conversation, video, microphone, None)?;
+
+        let core = self.clone();
+        self.run_call(id, async move {
+            let prepared = core.call_host().take();
+            let mut host = match prepared {
+                Some(host) => host,
+                None => Host::open(&*dialer).await?,
+            };
+            core.tell(conversation, &Content::Call(host.offer(id, video)))?;
+            core.set_call_state(CallState::Ringing);
+
+            let stream = host.wait_for_answer().await?;
+            // Stops the ringing on the other devices of the contact.
+            core.tell(conversation, &Content::CallAnswered { call: id })?;
+            core.set_call_state(CallState::Connected);
+            talk(stream, video, outgoing, core.listener.clone()).await
+        });
+        Ok(())
+    }
+
+    pub fn accept_call(self: &Arc<Self>, dialer: &Arc<dyn Dialer>) -> Result<()> {
+        if let Some(call) = self.call().as_mut()
+            && let Some(incoming) = &mut call.incoming
+        {
+            incoming.is_trusted = true;
+        }
+        self.reach_caller(dialer);
+        let accepted = self.call().as_mut().and_then(|call| call.incoming.take());
+        let Incoming {
+            offer,
+            outgoing,
+            mut reaching,
+            ..
+        } = accepted.ok_or(Error::Call)?;
+
+        let core = self.clone();
+        self.run_call(offer.call, async move {
+            core.set_call_state(CallState::Connecting);
+            let reached = reaching.join_next().await.ok_or(Error::Offline)?;
+            let stream = reached.map_err(|_| Error::Offline)??;
+            let stream = connect(stream, offer.certificate, &offer.token).await?;
+            core.set_call_state(CallState::Connected);
+            talk(stream, offer.video, outgoing, core.listener.clone()).await
+        });
+        Ok(())
+    }
+
+    pub fn end_call(&self) {
+        let id = self.call().as_ref().map(|call| call.id);
+        if let Some(id) = id {
+            self.finish_call(id, true);
+        }
+    }
+
+    pub fn send_media(&self, media: Media) -> bool {
+        self.call()
+            .as_ref()
+            .is_some_and(|call| call.microphone.send(media))
+    }
+
+    pub fn receive_call(
+        self: &Arc<Self>,
+        conversation: i64,
+        sent_at: i64,
+        offer: CallOffer,
+        is_trusted: bool,
+    ) {
+        if now().abs_diff(sent_at) > MAX_OFFER_AGE {
+            return;
+        }
+
+        let id = offer.call;
+        let video = offer.video;
+        let (microphone, outgoing) = media_queue();
+        let incoming = Incoming {
+            offer,
+            outgoing,
+            is_trusted,
+            reaching: JoinSet::new(),
+        };
+        let began = self.begin_call(id, conversation, video, microphone, Some(incoming));
+        if began.is_err() {
+            return;
+        }
+
+        let core = self.clone();
+        tokio::spawn(async move {
+            sleep(RING_TIMEOUT).await;
+            core.dismiss_call(id);
+        });
+    }
+
+    pub fn receive_call_end(&self, conversation: i64, id: Identifier) {
+        let is_current = self
+            .call()
+            .as_ref()
+            .is_some_and(|call| call.status.conversation == conversation);
+        if is_current {
+            self.finish_call(id, false);
+        }
+    }
+
+    pub fn dismiss_call(&self, id: Identifier) {
+        let is_unanswered = self
+            .call()
+            .as_ref()
+            .is_some_and(|call| call.incoming.is_some());
+        if is_unanswered {
+            self.finish_call(id, false);
+        }
+    }
+
+    pub fn reach_caller(&self, dialer: &Arc<dyn Dialer>) {
+        let mut call = self.call();
+        let incoming = call.as_mut().and_then(|call| call.incoming.as_mut());
+        // Connecting reveals that the user is online, so strangers wait for the answer.
+        if let Some(incoming) = incoming
+            && incoming.is_trusted
+            && incoming.reaching.is_empty()
+        {
+            let onion = incoming.offer.onion.clone();
+            incoming.reaching.spawn(reach(dialer.clone(), onion));
+        }
+    }
+
+    fn begin_call(
+        &self,
+        id: Identifier,
+        conversation: i64,
+        video: bool,
+        microphone: Microphone,
+        incoming: Option<Incoming>,
+    ) -> Result<()> {
+        let name = self.database.transact(|connection| {
+            if devices(connection, Some(conversation))?.is_empty() {
+                return Err(Error::NotConnected);
+            }
+            Ok(shared_conversation(connection, conversation)?.name)
+        })?;
+        let state = if incoming.is_some() {
+            CallState::Incoming
+        } else {
+            CallState::Preparing
+        };
+        let status = CallStatus {
+            conversation,
+            name,
+            video,
+            state,
+        };
+
+        let mut call = self.call();
+        if call.is_some() {
+            return Err(Error::Call);
+        }
+        *call = Some(ActiveCall {
+            id,
+            status: status.clone(),
+            microphone,
+            incoming,
+            task: None,
+        });
+        drop(call);
+        self.listener.call_changed(status);
+        Ok(())
+    }
+
+    fn run_call(
+        self: &Arc<Self>,
+        id: Identifier,
+        work: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        let core = self.clone();
+        let task = tokio::spawn(async move {
+            let _ = work.await;
+            core.finish_call(id, true);
+        });
+        if let Some(call) = self.call().as_mut() {
+            call.task = Some(task.abort_handle());
+        }
+    }
+
+    fn set_call_state(&self, state: CallState) {
+        let status = self.call().as_mut().map(|call| {
+            call.status.state = state;
+            call.status.clone()
+        });
+        if let Some(status) = status {
+            self.listener.call_changed(status);
+        }
+    }
+
+    fn finish_call(&self, id: Identifier, tells_contact: bool) {
+        let Some(call) = self.call().take_if(|call| call.id == id) else {
+            return;
+        };
+        if tells_contact {
+            let _ = self.tell(call.status.conversation, &Content::EndCall { call: id });
+        }
+        let status = CallStatus {
+            state: CallState::Ended,
+            ..call.status
+        };
+        self.listener.call_changed(status);
+        if let Some(task) = call.task {
+            task.abort();
+        }
+    }
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Packet {
@@ -41,17 +298,17 @@ struct Packet {
     ends_video_frame: bool,
 }
 
-pub struct Microphone {
+struct Microphone {
     audio: mpsc::Sender<Vec<u8>>,
     video: mpsc::Sender<Vec<u8>>,
 }
 
-pub struct Outgoing {
+struct Outgoing {
     audio: mpsc::Receiver<Vec<u8>>,
     video: mpsc::Receiver<Vec<u8>>,
 }
 
-pub fn media_queue() -> (Microphone, Outgoing) {
+fn media_queue() -> (Microphone, Outgoing) {
     let (audio_sender, audio) = mpsc::channel(AUDIO_QUEUE);
     let (video_sender, video) = mpsc::channel(VIDEO_QUEUE);
     let microphone = Microphone {
@@ -62,7 +319,7 @@ pub fn media_queue() -> (Microphone, Outgoing) {
 }
 
 impl Microphone {
-    pub fn send(&self, media: Media) -> bool {
+    fn send(&self, media: Media) -> bool {
         match media.kind {
             MediaKind::Audio if media.bytes.len() > MAX_AUDIO_FRAME => false,
             MediaKind::Audio => self.audio.try_send(media.bytes).is_ok(),
@@ -90,7 +347,7 @@ impl Host {
         })
     }
 
-    pub fn offer(&self, call: [u8; 16], video: bool) -> CallOffer {
+    fn offer(&self, call: Identifier, video: bool) -> CallOffer {
         CallOffer {
             call,
             onion: self.service.address.clone(),
@@ -100,7 +357,7 @@ impl Host {
         }
     }
 
-    pub async fn wait_for_answer(&mut self) -> Result<Box<dyn Connection>> {
+    async fn wait_for_answer(&mut self) -> Result<Box<dyn Connection>> {
         let answered = async {
             let mut handshakes = JoinSet::new();
             loop {
@@ -126,10 +383,7 @@ impl Host {
     }
 }
 
-pub async fn reach(
-    dialer: Arc<dyn Dialer>,
-    onion: String,
-) -> Result<Box<dyn Connection>> {
+async fn reach(dialer: Arc<dyn Dialer>, onion: String) -> Result<Box<dyn Connection>> {
     let reached = async {
         loop {
             if let Ok(stream) = dialer.dial(&onion).await {
@@ -160,7 +414,7 @@ async fn accept(
         .map_err(|_| Error::Offline)?
 }
 
-pub async fn connect(
+async fn connect(
     stream: Box<dyn Connection>,
     certificate: Vec<u8>,
     token: &[u8; 32],
@@ -171,70 +425,95 @@ pub async fn connect(
     Ok(Box::new(stream))
 }
 
-pub async fn talk(
+// One packet size at a constant pace hides speech and silence.
+struct Line {
+    packet_size: usize,
+    interval: Duration,
+    max_underway: u32,
+    received: AtomicU32,
+    delivered: AtomicU32,
+}
+
+async fn talk(
     stream: Box<dyn Connection>,
     has_video: bool,
-    mut outgoing: Outgoing,
+    outgoing: Outgoing,
     listener: Arc<dyn Listener>,
 ) -> Result<()> {
-    let (size, pace, most_underway) = if has_video {
+    let (packet_size, interval, max_underway) = if has_video {
         (VIDEO_PACKET, VIDEO_INTERVAL, VIDEO_PACKETS_UNDERWAY)
     } else {
         (VOICE_PACKET, VOICE_INTERVAL, VOICE_PACKETS_UNDERWAY)
     };
-    let received = AtomicU32::new(0);
-    let delivered = AtomicU32::new(0);
-    let (mut reader, mut writer) = split(stream);
-
-    let send = async {
-        let mut ticks = interval(pace);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut frame = Vec::new();
-        let mut sent: u32 = 0;
-        let mut confirmed = 0;
-        loop {
-            ticks.tick().await;
-            let news = received.load(Ordering::Relaxed);
-            let underway = sent.saturating_sub(delivered.load(Ordering::Relaxed));
-            if underway >= most_underway && news - confirmed < most_underway / 2 {
-                continue;
-            }
-            sent += 1;
-            confirmed = news;
-
-            let mut packet = next_packet(&mut outgoing, &mut frame, size);
-            packet.received = news;
-            let mut bytes = vec![0; size];
-            postcard::to_slice(&packet, &mut bytes)?;
-            writer.write_all(&bytes).await?;
-            writer.flush().await?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
+    let line = Line {
+        packet_size,
+        interval,
+        max_underway,
+        received: AtomicU32::new(0),
+        delivered: AtomicU32::new(0),
     };
-    let receive = async {
-        let mut frame = Vec::new();
-        loop {
-            let mut bytes = vec![0; size];
-            let reading = reader.read_exact(&mut bytes);
-            timeout(SILENCE_TIMEOUT, reading)
-                .await
-                .map_err(|_| Error::Offline)??;
-            let (packet, _padding): (Packet, _) = postcard::take_from_bytes(&bytes)?;
-            received.fetch_add(1, Ordering::Relaxed);
-            delivered.store(packet.received, Ordering::Relaxed);
-            deliver(packet, &mut frame, &listener)?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
-    };
-    tokio::try_join!(send, receive)?;
+    let (reader, writer) = split(stream);
+    tokio::try_join!(
+        send_packets(writer, outgoing, &line),
+        receive_packets(reader, listener, &line),
+    )?;
     Ok(())
+}
+
+async fn send_packets(
+    mut writer: WriteHalf<Box<dyn Connection>>,
+    mut outgoing: Outgoing,
+    line: &Line,
+) -> Result<()> {
+    let mut ticks = interval(line.interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut frame = Vec::new();
+    let mut sent: u32 = 0;
+    let mut confirmed = 0;
+    loop {
+        ticks.tick().await;
+        let received = line.received.load(Ordering::Relaxed);
+        let underway = sent.saturating_sub(line.delivered.load(Ordering::Relaxed));
+        // Two full sides would wait for each other forever if neither confirmed packets.
+        let has_little_news = received - confirmed < line.max_underway / 2;
+        if underway >= line.max_underway && has_little_news {
+            continue;
+        }
+        sent += 1;
+        confirmed = received;
+
+        let mut packet = next_packet(&mut outgoing, &mut frame, line.packet_size);
+        packet.received = received;
+        let mut bytes = vec![0; line.packet_size];
+        postcard::to_slice(&packet, &mut bytes)?;
+        writer.write_all(&bytes).await?;
+        writer.flush().await?;
+    }
+}
+
+async fn receive_packets(
+    mut reader: ReadHalf<Box<dyn Connection>>,
+    listener: Arc<dyn Listener>,
+    line: &Line,
+) -> Result<()> {
+    let mut frame = Vec::new();
+    loop {
+        let mut bytes = vec![0; line.packet_size];
+        let reading = reader.read_exact(&mut bytes);
+        timeout(SILENCE_TIMEOUT, reading)
+            .await
+            .map_err(|_| Error::Offline)??;
+        let (packet, _padding): (Packet, _) = postcard::take_from_bytes(&bytes)?;
+        line.received.fetch_add(1, Ordering::Relaxed);
+        line.delivered.store(packet.received, Ordering::Relaxed);
+        deliver(packet, &mut frame, &*listener)?;
+    }
 }
 
 fn next_packet(outgoing: &mut Outgoing, frame: &mut Vec<u8>, size: usize) -> Packet {
     let mut packet = Packet::default();
     let mut space = size - PACKET_OVERHEAD;
+    // Sound matters more than the picture, so it comes first.
     while space >= MAX_AUDIO_FRAME + 2 {
         let Ok(audio) = outgoing.audio.try_recv() else {
             break;
@@ -254,11 +533,7 @@ fn next_packet(outgoing: &mut Outgoing, frame: &mut Vec<u8>, size: usize) -> Pac
     packet
 }
 
-fn deliver(
-    packet: Packet,
-    frame: &mut Vec<u8>,
-    listener: &Arc<dyn Listener>,
-) -> Result<()> {
+fn deliver(packet: Packet, frame: &mut Vec<u8>, listener: &dyn Listener) -> Result<()> {
     for bytes in packet.audio {
         listener.media_received(Media {
             kind: MediaKind::Audio,

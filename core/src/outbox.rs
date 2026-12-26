@@ -9,13 +9,15 @@ use crate::content::{
     Message,
 };
 use crate::database::{
-    Contact, ContactState, UNDELIVERED_LIFETIME, contact, devices, settings,
+    Contact, ContactState, DAY, UNDELIVERED_LIFETIME, contact, devices, query_all,
+    settings,
 };
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Result, now};
 
-const STORED_LIFETIME: i64 = 7 * 24 * 60 * 60 * 1000;
+// Servers forget blobs after this time, so they have to be sent again.
+const STORED_LIFETIME: i64 = 7 * DAY;
 const BULK_FRAGMENTS: usize = 8;
 const SECRET_LIFETIME: i64 = UNDELIVERED_LIFETIME;
 
@@ -81,13 +83,14 @@ fn enqueue_content(
     content: Content,
 ) -> Result<()> {
     let is_receipt = matches!(content, Content::Receipt { .. });
+    let shows_time = matches!(content, Content::Text { .. } | Content::Call(_));
     let sequence = connection.query_row(
         "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'outbox'",
         [],
         |row| row.get(0),
     )?;
-    let shows_time = matches!(content, Content::Text { .. } | Content::Call(_));
     let message = Message {
+        // Other times would tell contacts when the user is active.
         sent_at: if shows_time { now() } else { 0 },
         sequence,
         content,
@@ -123,6 +126,7 @@ fn enqueue_content(
     Ok(())
 }
 
+// Padmé padding hides the length of messages at a small cost.
 fn padded_length(length: usize) -> usize {
     let exponent = length.max(2).ilog2();
     let precision = exponent.ilog2() + 1;
@@ -164,23 +168,21 @@ pub fn hash(blob: &[u8]) -> Identifier {
 }
 
 pub fn due(connection: &Connection, limit_per_contact: usize) -> Result<Vec<Due>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, contact, writes_to FROM (
+    // Files and offline contacts must not hold up the other messages.
+    let statement = "SELECT id, contact, writes_to FROM (
              SELECT outbox.id, contact, writes_to, is_bulk, row_number()
                  OVER (PARTITION BY contact ORDER BY is_bulk, outbox.id) AS position
              FROM outbox JOIN contacts ON contacts.id = contact
              WHERE stored_at IS NULL OR stored_at < ?
-         ) WHERE position <= ? ORDER BY is_bulk, position, random()",
-    )?;
-    let oldest = now() - STORED_LIFETIME;
-    let rows = statement.query_map(params![oldest, limit_per_contact as i64], |row| {
+         ) WHERE position <= ? ORDER BY is_bulk, position, random()";
+    let values = [now() - STORED_LIFETIME, limit_per_contact as i64];
+    query_all(connection, statement, values, |row| {
         Ok(Due {
             id: row.get(0)?,
             contact: row.get(1)?,
             server: row.get(2)?,
         })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 pub fn load(connection: &Connection, id: i64) -> Result<(Address, Vec<u8>)> {
@@ -199,9 +201,11 @@ pub fn mark_stored(
     server: &str,
     instance: u64,
 ) -> Result<()> {
+    // The contact may have moved to another server in the meantime.
     let is_current =
         "id = ? AND contact IN (SELECT id FROM contacts WHERE writes_to = ?)";
     connection.execute(
+        // Nobody confirms receipts, so there is nothing to wait for.
         &format!("DELETE FROM outbox WHERE is_receipt AND {is_current}"),
         params![id, server],
     )?;
@@ -282,35 +286,31 @@ pub fn confirm(
         "UPDATE messages SET hides_delivery = 1 WHERE sender IS NULL AND identifier IN
          (SELECT message FROM outbox WHERE contact = ? AND hash = ?)",
     )?;
-    let mut statement =
+    let mut delete =
         connection.prepare_cached("DELETE FROM outbox WHERE contact = ? AND hash = ?")?;
     for hash in hashes {
         if !is_shown {
             hide.execute(params![contact, hash])?;
         }
-        statement.execute(params![contact, hash])?;
+        delete.execute(params![contact, hash])?;
     }
     Ok(())
 }
 
 pub fn send_receipts(connection: &Connection) -> Result<()> {
     let is_shown = settings(connection)?.in_effect().confirms_delivery;
-    let mut statement = connection.prepare_cached(
+    let statement =
         "SELECT contact, hash FROM receipts JOIN contacts ON contacts.id = contact
-         WHERE state = 'connected' ORDER BY contact",
-    )?;
-    let receipts: Vec<(i64, Identifier)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+         WHERE state = 'connected' ORDER BY contact";
+    let receipts: Vec<(i64, Identifier)> = query_all(connection, statement, [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
 
     for of_contact in receipts.chunk_by(|first, second| first.0 == second.0) {
         for chunk in of_contact.chunks(MAX_ENTRIES) {
             let hashes = chunk.iter().map(|(_, hash)| *hash).collect();
-            send(
-                connection,
-                chunk[0].0,
-                Content::Receipt { hashes, is_shown },
-            )?;
+            let receipt = Content::Receipt { hashes, is_shown };
+            send(connection, chunk[0].0, receipt)?;
         }
     }
     connection.execute("DELETE FROM receipts", [])?;

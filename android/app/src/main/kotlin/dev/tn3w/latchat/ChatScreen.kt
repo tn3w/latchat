@@ -74,7 +74,6 @@ import java.time.ZoneId
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
 import uniffi.latchat.Conversation
-import uniffi.latchat.ConversationState
 import uniffi.latchat.MessageState
 import uniffi.latchat.Notice
 import uniffi.latchat.StoredMessage
@@ -86,9 +85,7 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
     val application = LocalContext.current.latchat
     val action = rememberAction()
     val messages by observe<List<StoredMessage>?>(null, id) { it.messages(id) }
-    val conversation by observe<Conversation?>(null, id) { core ->
-        core.conversations().find { it.id == id }
-    }
+    val conversation by observeConversation(id)
 
     LifecycleStartEffect(id) {
         application.openConversation = id
@@ -102,19 +99,18 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
     }
 
     val open = conversation ?: return
-    val isConnected = open.state == ConversationState.CONNECTED
     Scaffold(
         topBar = {
             BackBar(open.title(), onBack) {
                 Row {
-                    if (isConnected && !open.isGroup) CallButtons(id)
-                    IconButton({ navigate("details/$id") }) {
-                        Icon(Icons.Default.Info, stringResource(R.string.details))
+                    if (open.isConnectedContact) CallButtons(id)
+                    ActionIcon(Icons.Default.Info, R.string.details) {
+                        navigate("details/$id")
                     }
                 }
             }
         },
-        bottomBar = { if (isConnected) MessageField(id) },
+        bottomBar = { if (open.isConnected) MessageField(id) },
     ) { padding ->
         val newestFirst = messages.orEmpty().asReversed()
         if (messages?.isEmpty() == true) EmptyChat(open, Modifier.padding(padding))
@@ -132,9 +128,11 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
 
 @Composable
 private fun EmptyChat(conversation: Conversation, modifier: Modifier) {
-    val isConnected = conversation.state == ConversationState.CONNECTED
-    val hint =
-        if (isConnected) stringResource(R.string.empty_chat) else conversation.summary()
+    val hint = if (conversation.isConnected) {
+        stringResource(R.string.empty_chat)
+    } else {
+        conversation.summary()
+    }
     Box(modifier.fillMaxSize().padding(32.dp), Alignment.Center) {
         Text(hint, textAlign = TextAlign.Center)
     }
@@ -171,12 +169,8 @@ private fun dayLabel(time: Long): String {
 @Composable
 private fun CallButtons(id: Long) {
     val call = rememberCallAction { core, video -> core.startCall(id, video) }
-    IconButton({ call(false) }) {
-        Icon(Icons.Default.Call, stringResource(R.string.voice_call))
-    }
-    IconButton({ call(true) }) {
-        Icon(Icons.Default.Videocam, stringResource(R.string.video_call))
-    }
+    ActionIcon(Icons.Default.Call, R.string.voice_call) { call(false) }
+    ActionIcon(Icons.Default.Videocam, R.string.video_call) { call(true) }
 }
 
 @Composable
@@ -220,7 +214,7 @@ private fun AttachButton(id: Long) {
             val file = application.readAttachment(uri)
             isPreparing = false
             if (file == null) {
-                application.toast(application.getString(R.string.file_too_large))
+                application.toast(R.string.file_too_large)
             } else {
                 core.sendFile(id, file.name, file.mime, file.bytes)
             }
@@ -254,17 +248,15 @@ private fun RowScope.TextField(id: Long, onRecord: (VoiceRecorder) -> Unit) {
         modifier = Modifier.weight(1f),
     )
     if (text.isBlank()) {
-        IconButton({ permission.launch(Manifest.permission.RECORD_AUDIO) }) {
-            Icon(Icons.Default.Mic, stringResource(R.string.record))
+        ActionIcon(Icons.Default.Mic, R.string.record) {
+            permission.launch(Manifest.permission.RECORD_AUDIO)
         }
         return
     }
-    IconButton({
+    ActionIcon(Icons.AutoMirrored.Filled.Send, R.string.send) {
         val message = text.trim()
         text = ""
         action { it.sendText(id, message) }
-    }) {
-        Icon(Icons.AutoMirrored.Filled.Send, stringResource(R.string.send))
     }
 }
 
@@ -278,11 +270,9 @@ private fun RowScope.Recording(id: Long, recorder: VoiceRecorder, onEnd: () -> U
         }
     }
 
-    IconButton({
+    ActionIcon(Icons.Default.Delete, R.string.cancel) {
         recorder.cancel()
         onEnd()
-    }) {
-        Icon(Icons.Default.Delete, stringResource(R.string.cancel))
     }
     val red = MaterialTheme.colorScheme.error
     val blinking = if (seconds % 2 == 0L) red else Color.Transparent
@@ -385,6 +375,7 @@ private fun Attachment(message: StoredMessage) {
         }
     }
     val settings by application.settings.collectAsState()
+    // Opened only on tap, so that senders cannot reach the media parsers unasked.
     var isOpened by rememberSaveable { mutableStateOf(message.isOwn()) }
     val kind = message.mime?.substringBefore('/')
     val isPlayable = settings?.lockdown == false && kind in PREVIEWED_KINDS
@@ -410,14 +401,10 @@ private fun Attachment(message: StoredMessage) {
                 overflow = TextOverflow.MiddleEllipsis,
             )
             if (isPlayable && !isOpened) {
-                IconButton({ isOpened = true }) {
-                    Icon(Icons.Default.Visibility, stringResource(R.string.show))
-                }
+                ActionIcon(Icons.Default.Visibility, R.string.show) { isOpened = true }
             }
         }
-        IconButton({ saver.launch(message.text) }) {
-            Icon(Icons.Default.Download, stringResource(R.string.save))
-        }
+        ActionIcon(Icons.Default.Download, R.string.save) { saver.launch(message.text) }
     }
 }
 

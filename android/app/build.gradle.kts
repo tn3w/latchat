@@ -61,9 +61,11 @@ android {
     }
 
     packaging {
+        // Lyrebird is started as a program, so it has to exist as a file.
         jniLibs.useLegacyPackaging = true
     }
 
+    // The list is encrypted for Google, so nobody else could check what it contains.
     dependenciesInfo {
         includeInApk = false
         includeInBundle = false
@@ -140,7 +142,9 @@ val buildLyrebird = architectures.map { architecture ->
             mapOf("GOOS" to "android", "GOARCH" to architecture.go, "CGO_ENABLED" to "1"),
         )
         variables.put("CC", ndk.map { it.file(compiler).asFile.path })
+        // Android only unpacks programs that are named like a library.
         val library = "${BuildNative.OUTPUT}/${architecture.abi}/liblyrebird.so"
+        // The anet package needs linkname, which Go restricts since 1.23.
         val flags = listOf("-trimpath", "-ldflags=-s -w -checklinkname=0")
         command = listOf("go", "build") + flags + listOf("-o", library) +
             "$lyrebird/cmd/lyrebird"

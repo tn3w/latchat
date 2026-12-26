@@ -10,6 +10,7 @@ pub struct Proof {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Puzzle {
+    // Comes from the TLS connection, so proofs cannot be prepared or used elsewhere.
     pub challenge: [u8; 32],
     pub number: u64,
     pub effort: u32,
@@ -33,6 +34,7 @@ impl Puzzle {
     }
 
     pub fn accepts(&self, proof: &Proof) -> bool {
+        // Only contacts know the addresses of phones, so those ask for no work.
         if self.effort == 0 {
             return true;
         }

@@ -57,7 +57,7 @@ class ConnectionService : Service() {
         try {
             latchat.core.connect()
         } catch (error: LatchatException) {
-            latchat.toast(getString(R.string.failed, error.message))
+            latchat.toast(R.string.failed, error.message)
         }
     }
 

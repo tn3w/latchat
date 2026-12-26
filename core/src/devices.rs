@@ -4,7 +4,8 @@ use crate::content::{Content, Introduction, SharedConversation, Standing};
 use crate::database::{
     Contact, ContactState, NewContact, all_devices, clean_name, contact,
     conversation_by_identifier, create_contact, create_conversation, devices, own_name,
-    set_verified, setting, settings, shared_conversation, store_notice, store_setting,
+    query_all, set_verified, setting, settings, shared_conversation, store_notice,
+    store_setting,
 };
 use crate::outbox::{send, send_to_devices};
 use crate::secret::{Secret, Side};
@@ -53,7 +54,7 @@ pub fn accept_standing(
     else {
         return Ok(());
     };
-    let own = own_identity(connection)?.identity_key().serialize();
+    let own = own_identity(connection)?;
     let identity = contact.identity.as_ref().ok_or(Error::NotConnected)?;
     if !is_endorsed(&own, identity, &endorsement)? {
         return Err(Error::InvalidMessage);
@@ -65,6 +66,7 @@ pub fn accept_standing(
 pub fn connected(connection: &Connection, id: i64) -> Result<()> {
     let contact = contact(connection, id)?;
     if contact.is_own_device() && contact.side == Side::Inviter && !contact.is_synced {
+        // Whoever intercepts the code could join, so the user compares the number first.
         return set_state(connection, id, "waiting");
     }
     groups::add_device(connection, &contact)?;
@@ -113,16 +115,12 @@ pub fn confirm(connection: &Connection, id: i64) -> Result<()> {
     };
     send(connection, id, account)?;
 
-    let mut statement = connection.prepare_cached(
-        "SELECT min(contacts.id) FROM contacts
+    let statement = "SELECT min(contacts.id) FROM contacts
          LEFT JOIN conversations ON conversations.id = conversation
          WHERE state = 'connected' AND contacts.id != ?
          AND (NOT coalesce(is_hidden, 0) OR identity IN (SELECT admin FROM groups))
-         GROUP BY identity",
-    )?;
-    let known: Vec<i64> = statement
-        .query_map([id], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+         GROUP BY identity";
+    let known: Vec<i64> = query_all(connection, statement, [id], |row| row.get(0))?;
     for id in known {
         introduce(connection, &device, &contact(connection, id)?)?;
     }
@@ -168,6 +166,7 @@ pub fn join_device(
     let conversation = sender.conversation;
     let introducer = sender.identity.as_ref().ok_or(Error::NotConnected)?;
     let endorsement = device.standing.endorsement.as_ref();
+    // The device itself signed this, so nobody can claim the device of a stranger.
     let is_agreed = is_endorsed(
         introducer,
         &device.identity,
@@ -248,6 +247,7 @@ fn find_or_create(connection: &Connection, shared: &SharedConversation) -> Resul
 
 pub fn remove(connection: &Connection, id: i64) -> Result<()> {
     if !is_primary(connection)? {
+        // A stolen second device must not be able to remove the others.
         return Err(Error::NotPrimary);
     }
     let device = contact(connection, id)?;
@@ -264,13 +264,9 @@ pub fn remove(connection: &Connection, id: i64) -> Result<()> {
         identity: identity.clone(),
     };
     send_to_devices(connection, None, rand::random(), &content)?;
-    let mut statement = connection.prepare_cached(
-        "SELECT min(id) FROM contacts
-         WHERE state = 'connected' AND conversation IS NOT NULL GROUP BY identity",
-    )?;
-    let others: Vec<i64> = statement
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let statement = "SELECT min(id) FROM contacts
+         WHERE state = 'connected' AND conversation IS NOT NULL GROUP BY identity";
+    let others: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
     for contact in others {
         send(connection, contact, content.clone())?;
     }
@@ -291,14 +287,14 @@ pub fn receive_removal(
     if !sender.is_primary {
         return Err(Error::InvalidMessage);
     }
-    let own = own_identity(connection)?.identity_key().serialize();
-    if sender.is_own_device() && *identity == *own {
+    let own = own_identity(connection)?;
+    if sender.is_own_device() && identity == own {
         return Ok(true);
     }
     connection.execute(
         "DELETE FROM members WHERE identity = ?1 AND EXISTS
-         (SELECT 1 FROM members AS other WHERE other.group_id = members.group_id AND other.person = members.person
-         AND other.identity = ?2)",
+         (SELECT 1 FROM members AS other WHERE other.group_id = members.group_id
+          AND other.person = members.person AND other.identity = ?2)",
         params![identity, sender.identity],
     )?;
     let removed = connection.execute(

@@ -50,9 +50,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Overlays of other apps could catch taps and passwords.
             window.setHideOverlayWindows(true)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Keeps spyware with accessibility access from reading chats and passwords.
             window.decorView
                 .setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
         }
@@ -97,6 +99,7 @@ private fun Protected(content: @Composable () -> Unit) {
     val settings by application.settings.collectAsState()
     val hidesScreen = hidesScreen()
     LaunchedEffect(hidesScreen) {
+        // Keeps chats out of screenshots, recordings and the app switcher.
         val flag = WindowManager.LayoutParams.FLAG_SECURE
         window?.setFlags(if (hidesScreen) flag else 0, flag)
     }
@@ -158,6 +161,7 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
 
     LaunchedEffect(Unit) { ConnectionService.start(context) }
     LaunchedEffect(intent) {
+        // Any app can start this activity, but only our notifications know the token.
         val isOwn = intent?.getStringExtra(EXTRA_TOKEN) == context.latchat.intentToken
         val conversation =
             intent?.takeIf { isOwn }?.getLongExtra(EXTRA_CONVERSATION, 0) ?: 0
@@ -217,14 +221,15 @@ fun rememberAction(): ((suspend (Latchat) -> Unit) -> Unit) {
                 try {
                     action(application.core)
                 } catch (error: LatchatException) {
-                    val text = application.getString(R.string.failed, error.message)
-                    application.toast(text)
+                    application.toast(R.string.failed, error.message)
                 }
             }
         }
     }
 }
 
-suspend fun LatchatApplication.toast(text: String) = withContext(Dispatchers.Main) {
-    Toast.makeText(this@toast, text, Toast.LENGTH_LONG).show()
-}
+suspend fun LatchatApplication.toast(text: Int, vararg values: Any?) =
+    withContext(Dispatchers.Main) {
+        val message = getString(text, *values)
+        Toast.makeText(this@toast, message, Toast.LENGTH_LONG).show()
+    }

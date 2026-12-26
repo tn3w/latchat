@@ -20,6 +20,7 @@ use crate::database::Servers;
 use crate::tor::{Connection, Dialer, OnionService};
 use crate::{ConnectionStatus, Core, Error, Result, call, database, outbox};
 
+// Messages still arrive while one of the circuits is slow or being replaced.
 const RECEIVE_CIRCUITS: usize = 2;
 const PREPARED_CIRCUITS: usize = 16;
 const SPARE_CIRCUITS: usize = 2;
@@ -27,10 +28,13 @@ const PREPARE_CHANCE: f64 = 0.02;
 const MAX_IN_FLIGHT: usize = 128;
 const MAX_UNANSWERED: usize = 32;
 const MAX_UNANSWERED_POLLS: usize = 4;
+// Some bridges carry only 15 KB/s. More frames would queue for seconds and delay calls.
 const MAX_FRAMES_UNDERWAY: usize = 5;
 const MAX_VISITORS: usize = 256;
 const MAX_FAILURES: usize = 2;
+// The price of an empty server, which names its real price only in its first answer.
 const USUAL_EFFORT: u32 = 16;
+// A hostile server must not be able to drain the battery.
 const MAX_EFFORT: u32 = 4096;
 const MAX_REDIAL_DOUBLINGS: u32 = 4;
 const LOCAL_BUFFER: usize = 64 * 1024;
@@ -83,6 +87,7 @@ enum Beat {
     Visit,
 }
 
+// Hides the moment when the app is left or a call starts and ends.
 struct Delayed {
     is_on: bool,
     changes_at: Option<Instant>,
@@ -190,44 +195,9 @@ pub async fn run(
     is_foreground: watch::Receiver<bool>,
 ) -> Result<()> {
     let (signals, mut incoming) = mpsc::unbounded_channel();
-    let to_prepare = core.database.transact(|connection| {
-        let mut recent = Vec::new();
-        for conversation in database::conversations(connection)? {
-            recent.extend(database::devices(connection, Some(conversation.id))?);
-        }
-        let recent = recent.iter().map(|device| device.id);
-        Ok(recent.take(PREPARED_CIRCUITS).collect())
-    })?;
+    let mut relay = Relay::new(core, dialer, pace, is_foreground, signals)?;
     let now = Instant::now();
-    let is_active = Delayed::new(*is_foreground.borrow());
-    let mut relay = Relay {
-        core,
-        dialer,
-        pace,
-        is_active,
-        is_talking: Delayed::new(false),
-        is_foreground,
-        signals,
-        servers: Servers::default(),
-        circuits: HashMap::new(),
-        exchanges: JoinSet::new(),
-        hosts: HashMap::new(),
-        call_host: None,
-        to_prepare,
-        redials: HashMap::new(),
-        senders: HashMap::new(),
-        acknowledged: HashMap::new(),
-        in_flight: HashMap::new(),
-        contacts: HashMap::new(),
-        second_lane_at: now + jitter(pace.warm_up),
-        warmed_up_at: now + jitter(pace.warm_up * 2),
-        receipts_at: Some(now),
-        takes: 0,
-        failures: 0,
-        bridge_worked: false,
-        bridge_changed_at: now,
-    };
-
+    // Independent random clocks and cover frames hide from observers when somebody chats.
     let mut beats = [Beat::Receive(0), Beat::Receive(1), Beat::Send, Beat::Visit]
         .map(|beat| (now, beat));
     loop {
@@ -253,6 +223,52 @@ pub async fn run(
 }
 
 impl Relay {
+    fn new(
+        core: Arc<Core>,
+        dialer: Arc<dyn Dialer>,
+        pace: Pace,
+        is_foreground: watch::Receiver<bool>,
+        signals: mpsc::UnboundedSender<Signal>,
+    ) -> Result<Self> {
+        let to_prepare = core.database.transact(|connection| {
+            let mut recent = Vec::new();
+            for conversation in database::conversations(connection)? {
+                recent.extend(database::devices(connection, Some(conversation.id))?);
+            }
+            let recent = recent.iter().map(|device| device.id);
+            Ok(recent.take(PREPARED_CIRCUITS).collect())
+        })?;
+        let now = Instant::now();
+        let is_active = Delayed::new(*is_foreground.borrow());
+        Ok(Self {
+            core,
+            dialer,
+            pace,
+            is_foreground,
+            is_active,
+            is_talking: Delayed::new(false),
+            signals,
+            servers: Servers::default(),
+            circuits: HashMap::new(),
+            exchanges: JoinSet::new(),
+            hosts: HashMap::new(),
+            call_host: None,
+            to_prepare,
+            redials: HashMap::new(),
+            senders: HashMap::new(),
+            acknowledged: HashMap::new(),
+            in_flight: HashMap::new(),
+            contacts: HashMap::new(),
+            second_lane_at: now + jitter(pace.warm_up),
+            warmed_up_at: now + jitter(pace.warm_up * 2),
+            receipts_at: Some(now),
+            takes: 0,
+            failures: 0,
+            bridge_worked: false,
+            bridge_changed_at: now,
+        })
+    }
+
     fn interval(&mut self, beat: Beat) -> Duration {
         let is_foreground = *self.is_foreground.borrow();
         let opening_delay = if is_foreground {
@@ -305,6 +321,7 @@ impl Relay {
                 self.open(Route::Receive(server, lane));
             }
         }
+        // Cover and real frames count the same, so skipping one reveals nothing.
         if self.is_line_full() {
             return Ok(());
         }
@@ -349,6 +366,7 @@ impl Relay {
         let (local, remote): (Vec<_>, Vec<_>) = due
             .into_iter()
             .partition(|row| self.servers.is_hosted(&row.server));
+        // These frames never leave the phone, so they need no clock.
         while self.put(&local)? {}
         if !self.is_line_full() && !self.put(&remote)? {
             self.send_cover();
@@ -397,6 +415,7 @@ impl Relay {
             .collect();
         for (address, seed) in seeds {
             let mailboxes = self.core.hosted_mailboxes(&address)?;
+            // Without puzzles, strangers could otherwise fill the memory of the phone.
             mailboxes.accept_only(expected.clone());
             if !self.hosts.contains_key(&address) {
                 let hosting = host(mailboxes, self.dialer.clone(), seed, self.pace.retry);
@@ -411,9 +430,10 @@ impl Relay {
             .call_host
             .as_ref()
             .is_some_and(|task| !task.is_finished());
+        // The circuits of another host would compete with a running call.
         let is_needed = *self.is_foreground.borrow()
             && self.core.call().is_none()
-            && !self.core.has_call_host();
+            && self.core.call_host().is_none();
         if is_preparing || !is_needed {
             return;
         }
@@ -422,7 +442,7 @@ impl Relay {
         let retry = self.pace.retry;
         self.call_host = Some(self.exchanges.spawn(async move {
             match call::Host::open(&*dialer).await {
-                Ok(host) => core.keep_call_host(host),
+                Ok(host) => *core.call_host() = Some(host),
                 Err(_) => sleep(retry).await,
             }
         }));
@@ -492,6 +512,17 @@ impl Relay {
         self.exchanges.spawn_blocking(move || {
             let _ = signals.send(Signal::Solved(route, puzzle, puzzle.solve()));
         });
+    }
+
+    fn adapt_puzzle(&mut self, route: &Route, effort: u32) {
+        if let Some(circuit) = self.circuits.get_mut(route)
+            && let Some(puzzle) = &mut circuit.puzzle
+            && puzzle.effort != effort
+        {
+            puzzle.effort = effort;
+            circuit.proof = None;
+            self.solve(route);
+        }
     }
 
     fn keep_proof(&mut self, route: &Route, puzzle: Puzzle, proof: Proof) {
@@ -572,6 +603,7 @@ impl Relay {
             }
         }
 
+        // Decoys hide the number of contacts from the server.
         let size = keys.len().max(1).next_multiple_of(MAX_KEYS);
         let reader = format!("{server} {lane}");
         keys.extend(decoys.decoy_keys(&reader).take(size - keys.len()));
@@ -581,35 +613,14 @@ impl Relay {
             .skip(part * MAX_KEYS)
             .take(MAX_KEYS)
             .collect();
+        // The order must not reveal which keys are real.
         chosen.sort_unstable();
         Ok(chosen)
     }
 
     fn handle(&mut self, signal: Signal) -> Result<()> {
         match signal {
-            Signal::Opened(route, challenge) => {
-                self.redials.remove(route.server());
-                let is_shared = self.servers.is_shared(route.server());
-                let effort = if is_shared { USUAL_EFFORT } else { 0 };
-                if let Some(circuit) = self.circuits.get_mut(&route) {
-                    circuit.is_open = true;
-                    circuit.puzzle = challenge.map(|challenge| Puzzle {
-                        challenge,
-                        number: 0,
-                        effort,
-                    });
-                    circuit.proof = challenge.is_none().then(Proof::default);
-                }
-                self.solve(&route);
-                if !self.shows_connection(&route) {
-                    return Ok(());
-                }
-                self.failures = 0;
-                self.bridge_worked = true;
-                self.core
-                    .listener
-                    .connection_changed(ConnectionStatus::Online);
-            }
+            Signal::Opened(route, challenge) => self.mark_open(&route, challenge),
             Signal::Solved(route, puzzle, proof) => {
                 self.keep_proof(&route, puzzle, proof);
             }
@@ -628,7 +639,33 @@ impl Relay {
         Ok(())
     }
 
+    fn mark_open(&mut self, route: &Route, challenge: Option<[u8; 32]>) {
+        self.redials.remove(route.server());
+        let is_shared = self.servers.is_shared(route.server());
+        // Only contacts know the other servers, so those ask for no puzzles.
+        let effort = if is_shared { USUAL_EFFORT } else { 0 };
+        if let Some(circuit) = self.circuits.get_mut(route) {
+            circuit.is_open = true;
+            circuit.puzzle = challenge.map(|challenge| Puzzle {
+                challenge,
+                number: 0,
+                effort,
+            });
+            circuit.proof = challenge.is_none().then(Proof::default);
+        }
+        self.solve(route);
+        if !self.shows_connection(route) {
+            return;
+        }
+        self.failures = 0;
+        self.bridge_worked = true;
+        self.core
+            .listener
+            .connection_changed(ConnectionStatus::Online);
+    }
+
     fn close(&mut self, route: Route, is_failure: bool) -> Result<()> {
+        // The server of a contact must not push the user from bridge to bridge.
         let is_own_server =
             self.servers.shared.is_empty() || self.servers.is_shared(route.server());
         if is_failure && is_own_server {
@@ -674,14 +711,7 @@ impl Relay {
         if let Some(circuit) = self.circuits.get_mut(&route) {
             circuit.unanswered = circuit.unanswered.saturating_sub(1);
             let known = circuit.instance.replace(response.instance);
-            let effort = response.effort.min(MAX_EFFORT);
-            if let Some(puzzle) = &mut circuit.puzzle
-                && puzzle.effort != effort
-            {
-                puzzle.effort = effort;
-                circuit.proof = None;
-                self.solve(&route);
-            }
+            self.adapt_puzzle(&route, response.effort.min(MAX_EFFORT));
             if known != Some(response.instance) {
                 self.resend_after_restart(&route, response.instance)?;
             }
@@ -723,6 +753,7 @@ impl Relay {
         let Some(((server, contact), _)) = sender else {
             return Ok(());
         };
+        // Sending to all contacts at once would show that they belong to one user.
         let delay = jitter(self.pace.resend);
         self.core.database.transact(|connection| {
             outbox::resend_after_restart(connection, *contact, server, instance, delay)
@@ -763,6 +794,7 @@ impl Relay {
             }
         }
 
+        // Opening all circuits at once would show that they belong to one user.
         if !rand::random_bool(PREPARE_CHANCE) {
             return Ok(());
         }
@@ -795,11 +827,8 @@ impl Relay {
             route
         });
         self.senders.insert(key, route.clone());
-        match self
-            .circuits
-            .get(&route)
-            .and_then(|circuit| circuit.instance)
-        {
+        let circuit = self.circuits.get(&route);
+        match circuit.and_then(|circuit| circuit.instance) {
             Some(instance) => self.resend_after_restart(&route, instance),
             None => Ok(()),
         }
@@ -888,16 +917,15 @@ impl Relay {
                 }
                 None => connect(&*dialer, route.server()).await,
             };
-            let mut is_failure = false;
+            let is_failure = dialed
+                .as_ref()
+                .is_err_and(|error| !matches!(error, Error::PeerOffline));
             let result = match dialed {
                 Ok((stream, challenge)) => {
                     let _ = signals.send(Signal::Opened(route.clone(), challenge));
                     exchange(stream, &route, waiting, &signals).await
                 }
-                Err(error) => {
-                    is_failure = !matches!(error, Error::PeerOffline);
-                    Err(error)
-                }
+                Err(error) => Err(error),
             };
             debug!("{route:?} closed: {result:?}");
             let delay = if let Err(Error::PeerOffline) = result {

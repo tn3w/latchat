@@ -11,7 +11,7 @@ use libsignal_protocol::{
     SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
     Timestamp, initiate_session, kem, message_decrypt, message_encrypt,
 };
-use rand::rngs::{OsRng, OsRng as SystemRandom};
+use rand::rngs::OsRng;
 use rand::{Rng, TryRngCore, rand_core::UnwrapErr};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -45,14 +45,19 @@ pub fn create_identity(connection: &Connection) -> Result<()> {
     store_setting(connection, "registration", &registration.to_be_bytes())
 }
 
-pub fn own_identity(connection: &Connection) -> Result<IdentityKeyPair> {
+fn own_key_pair(connection: &Connection) -> Result<IdentityKeyPair> {
     let bytes = setting(connection, "identity")?.ok_or(Error::Storage)?;
     Ok(IdentityKeyPair::try_from(bytes.as_slice())?)
 }
 
+pub fn own_identity(connection: &Connection) -> Result<Vec<u8>> {
+    let pair = own_key_pair(connection)?;
+    Ok(pair.identity_key().serialize().into())
+}
+
 pub fn endorse(connection: &Connection, identity: &[u8]) -> Result<Vec<u8>> {
     let identity = IdentityKey::decode(identity)?;
-    let own = own_identity(connection)?;
+    let own = own_key_pair(connection)?;
     Ok(own
         .sign_alternate_identity(&identity, &mut random())?
         .into())
@@ -70,7 +75,7 @@ pub fn create_card(
     standing: Standing,
 ) -> Result<Card> {
     let mut random = random();
-    let identity = own_identity(connection)?;
+    let identity = own_key_pair(connection)?;
     let id: u32 = random.random_range(1..0xff_ffff);
     let time = Timestamp::from_epoch_millis(now() as u64);
 
@@ -209,6 +214,7 @@ pub fn safety_number(own: &[Vec<u8>], other: &[Vec<u8>]) -> Result<String> {
         .map_err(|_| Error::InvalidMessage)
 }
 
+// Checked in both directions, so no contact can downgrade a session.
 fn require_post_quantum(connection: &Connection, contact: i64) -> Result<()> {
     let session = finish(SignalStore(connection).load_session(&address_of(contact)))?;
     let requirements = SessionUsabilityRequirements::EstablishedWithPqxdh
@@ -226,7 +232,7 @@ fn finish<T>(work: impl Future<Output = SignalResult<T>>) -> SignalResult<T> {
         .expect("the database answers synchronously")
 }
 
-fn random() -> UnwrapErr<SystemRandom> {
+fn random() -> UnwrapErr<OsRng> {
     OsRng.unwrap_err()
 }
 
@@ -271,7 +277,7 @@ fn storage_error(error: impl std::error::Error) -> SignalProtocolError {
 #[async_trait(?Send)]
 impl IdentityKeyStore for SignalStore<'_> {
     async fn get_identity_key_pair(&self) -> SignalResult<IdentityKeyPair> {
-        own_identity(self.0).map_err(storage_error)
+        own_key_pair(self.0).map_err(storage_error)
     }
 
     async fn get_local_registration_id(&self) -> SignalResult<u32> {
@@ -391,6 +397,7 @@ impl KyberPreKeyStore for SignalStore<'_> {
     ) -> SignalResult<()> {
         self.0
             .execute(
+                // A card serves one contact, so its signed key is not needed again.
                 "DELETE FROM pre_keys WHERE kind IN ('kyber', 'signed') AND id = ?",
                 [u32::from(id)],
             )

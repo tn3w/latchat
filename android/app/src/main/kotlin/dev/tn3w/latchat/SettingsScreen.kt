@@ -1,32 +1,15 @@
 package dev.tn3w.latchat
 
 import android.os.Build
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QrCode
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,13 +17,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import uniffi.latchat.ConversationState
 import uniffi.latchat.Device
 import uniffi.latchat.Mailbox
 import uniffi.latchat.NotificationDetail
@@ -64,56 +43,6 @@ private val DETAILS = listOf(
 
 fun timerLabel(seconds: UInt) =
     TIMERS.lastOrNull { it.first <= seconds }?.second ?: R.string.timer_off
-
-@Composable
-fun Page(
-    title: String,
-    onBack: () -> Unit,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    Scaffold(topBar = { BackBar(title, onBack) }) { padding ->
-        Column(
-            Modifier
-                .padding(padding)
-                .consumeWindowInsets(padding)
-                .imePadding()
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            Arrangement.spacedBy(12.dp),
-            content = content,
-        )
-    }
-}
-
-@Composable
-fun Section(title: Int, content: @Composable ColumnScope.() -> Unit) {
-    Title(title)
-    Rows(content)
-}
-
-@Composable
-fun Rows(content: @Composable ColumnScope.() -> Unit) {
-    val colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surfaceContainer)
-    Card(Modifier.fillMaxWidth(), colors = colors, content = content)
-}
-
-@Composable
-fun Title(text: Int) {
-    Text(
-        stringResource(text),
-        Modifier.padding(top = 8.dp).semantics { heading() },
-        color = MaterialTheme.colorScheme.primary,
-        style = MaterialTheme.typography.titleMedium,
-    )
-}
-
-@Composable
-fun rowColors() = ListItemDefaults.colors(
-    containerColor = Color.Transparent,
-    selectedContainerColor = Color.Transparent,
-    selectedContentColor = MaterialTheme.colorScheme.onSurface,
-)
 
 @Composable
 fun SettingsScreen(onBack: () -> Unit, navigate: (String) -> Unit) {
@@ -185,55 +114,6 @@ private fun Link(title: Int, hint: Int, onClick: () -> Unit) {
 }
 
 @Composable
-fun Toggle(title: Int, hint: Int, isOn: Boolean, onChange: (Boolean) -> Unit) {
-    ListItem(
-        checked = isOn,
-        onCheckedChange = onChange,
-        supportingContent = { Text(stringResource(hint)) },
-        trailingContent = { Switch(isOn, null) },
-        colors = rowColors(),
-    ) {
-        Text(stringResource(title))
-    }
-}
-
-@Composable
-fun <T> Selection(
-    title: Int,
-    choices: List<Pair<T, Int>>,
-    chosen: T,
-    onChange: (T) -> Unit,
-) {
-    var isOpen by remember { mutableStateOf(false) }
-    val label = choices.find { it.first == chosen }?.second
-    ListItem(
-        onClick = { isOpen = true },
-        supportingContent = { label?.let { Text(stringResource(it)) } },
-        colors = rowColors(),
-    ) {
-        Text(stringResource(title))
-    }
-    if (!isOpen) return
-    AlertDialog(
-        onDismissRequest = { isOpen = false },
-        title = { Text(stringResource(title)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                for ((value, name) in choices) {
-                    Choice(stringResource(name), value == chosen) {
-                        isOpen = false
-                        onChange(value)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton({ isOpen = false }) { Text(stringResource(R.string.cancel)) }
-        },
-    )
-}
-
-@Composable
 fun KeyScreen(onBack: () -> Unit) {
     val application = LocalContext.current.latchat
     val action = rememberAction()
@@ -241,10 +121,10 @@ fun KeyScreen(onBack: () -> Unit) {
     val scan = rememberScanner { scanned ->
         action { core ->
             val contact = core.conversations()
-                .filter { !it.isGroup && it.state == ConversationState.CONNECTED }
+                .filter { it.isConnectedContact }
                 .find { core.verifyKey(it.id, scanned) }
             val result = if (contact == null) R.string.key_unknown else R.string.key_owner
-            application.toast(application.getString(result, contact?.name))
+            application.toast(result, contact?.name)
         }
     }
 
@@ -314,9 +194,7 @@ private fun DeviceRow(
         },
         trailingContent = {
             if (!isManaged) return@ListItem
-            TextButton({ action { it.removeDevice(device.id) } }) {
-                Text(stringResource(R.string.remove))
-            }
+            LabelButton(R.string.remove) { action { it.removeDevice(device.id) } }
         },
         colors = rowColors(),
     ) {
@@ -357,10 +235,14 @@ private fun MailboxRow(mailbox: Mailbox, isRemovable: Boolean) {
         supportingContent = { Text(mailbox.address) },
         trailingContent = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                if (!mailbox.isOwn) CodeButton { isCodeOpen = !isCodeOpen }
+                if (!mailbox.isOwn) {
+                    ActionIcon(Icons.Default.QrCode, R.string.code) {
+                        isCodeOpen = !isCodeOpen
+                    }
+                }
                 if (isRemovable) {
-                    TextButton({ action { it.removeMailbox(mailbox.address) } }) {
-                        Text(stringResource(R.string.remove))
+                    LabelButton(R.string.remove) {
+                        action { it.removeMailbox(mailbox.address) }
                     }
                 }
             }
@@ -372,12 +254,5 @@ private fun MailboxRow(mailbox: Mailbox, isRemovable: Boolean) {
     if (!isCodeOpen) return
     Box(Modifier.padding(16.dp)) {
         SharedCode(mailbox.address, isSecret = false, isCopyable = false)
-    }
-}
-
-@Composable
-private fun CodeButton(onClick: () -> Unit) {
-    IconButton(onClick) {
-        Icon(Icons.Default.QrCode, stringResource(R.string.code))
     }
 }

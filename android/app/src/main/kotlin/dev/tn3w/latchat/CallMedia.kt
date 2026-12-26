@@ -74,8 +74,8 @@ class CallMedia(
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         @Suppress("DEPRECATION")
         audioManager.isSpeakerphoneOn = hasVideo
-        run("record audio", ::recordAudio)
-        run("play audio", ::playAudio)
+        runInThread("record audio", ::recordAudio)
+        runInThread("play audio", ::playAudio)
     }
 
     fun stop() {
@@ -90,10 +90,10 @@ class CallMedia(
     }
 
     fun showRemoteVideo(surface: Surface) {
-        run("play video") { playVideo(surface) }
+        runInThread("play video") { playVideo(surface) }
     }
 
-    private fun run(name: String, work: () -> Unit) = thread(name = name) {
+    private fun runInThread(name: String, work: () -> Unit) = thread(name = name) {
         try {
             work()
         } catch (_: RuntimeException) {
@@ -104,9 +104,8 @@ class CallMedia(
     }
 
     fun showOwnVideo(preview: Surface) {
-        val features = context.packageManager
-        if (!features.hasSystemFeature(FEATURE_CAMERA_ANY)) return
-        if (camera != null) return
+        val hasCamera = context.packageManager.hasSystemFeature(FEATURE_CAMERA_ANY)
+        if (!hasCamera || camera != null) return
         camera = Camera(context, preview, ::sendVideo).also(Camera::open)
     }
 
@@ -341,6 +340,7 @@ private class Camera(
     }
 }
 
+// Hardware decoders of vendors are a common target of attacks without any tap.
 private fun createSoftwareDecoder(type: String): MediaCodec {
     val software = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.find {
         !it.isEncoder && it.isSoftwareOnly && type in it.supportedTypes

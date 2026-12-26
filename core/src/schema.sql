@@ -83,6 +83,7 @@ CREATE TABLE messages (
     hides_delivery INTEGER NOT NULL DEFAULT 0,
     timer INTEGER NOT NULL,
     expires_at INTEGER,
+    -- Without the author, a member could block messages by reusing their identifier.
     UNIQUE (conversation, author, identifier)
 );
 
@@ -114,6 +115,7 @@ CREATE TABLE fragments (
     PRIMARY KEY (contact, message, position)
 );
 
+-- Messages take their sequence from this counter, so ids are never used again.
 CREATE TABLE outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,

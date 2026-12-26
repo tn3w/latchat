@@ -2,8 +2,10 @@ mod call;
 mod content;
 mod database;
 mod devices;
+mod error;
 mod groups;
 mod inbox;
+mod invite;
 mod moat;
 mod outbox;
 mod relay;
@@ -24,12 +26,10 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use futures::FutureExt;
 use latchat_server::Mailboxes;
-use libsignal_core::curve::CurveError;
-use libsignal_protocol::SignalProtocolError;
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::AbortHandle;
 use tokio::time::sleep;
 use tracing::debug;
 use zeroize::Zeroizing;
@@ -38,25 +38,25 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use call::{Host, Microphone, Outgoing, RING_TIMEOUT, media_queue};
+use LatchatError as Error;
+use call::{ActiveCall, Host};
 use content::{
-    CallOffer, Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_TEXT_SIZE,
+    Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_TEXT_SIZE,
     SharedConversation,
 };
 use database::{
-    ContactState, Database, NewContact, NewMessage, own_name, setting,
-    shared_conversation, store_message, store_setting,
+    ContactState, Database, NewMessage, own_name, shared_conversation, store_message,
+    store_setting, text_setting,
 };
+pub use error::{LatchatError, Result};
 use inbox::Event;
+use invite::Invite;
 use moat::{Bridges, Captcha, Moat};
 use relay::Pace;
-use secret::{Secret, Side};
 use tor::{Dialer, Tor};
 
 uniffi::setup_scaffolding!();
 
-const INVITE_PREFIX: &str = "latchat:";
-const MAX_CALL_OFFER_AGE: u64 = 2 * 60 * 1000;
 const MAX_BRIDGES: usize = 6;
 const MAX_HOSTED_BLOBS: usize = 8_000;
 const KEY_PREFIX: &str = "latchat-key:";
@@ -67,97 +67,6 @@ const PASSWORD_MEMORY_KIBIBYTES: u32 = 64 * 1024;
 const PASSWORD_PASSES: u32 = 3;
 const PASSWORD_LANES: u32 = 4;
 const MAX_PICTURE_SIDE: usize = 2048;
-
-use LatchatError as Error;
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum LatchatError {
-    #[error("the database is damaged or locked")]
-    Storage,
-    #[error("database: {0}")]
-    Database(rusqlite::Error),
-    #[error("signal protocol: {0}")]
-    Signal(SignalProtocolError),
-    #[error("the message is invalid")]
-    InvalidMessage,
-    #[error("the session is not post-quantum")]
-    NotPostQuantum,
-    #[error("the invite is invalid")]
-    InvalidInvite,
-    #[error("this conversation does not exist")]
-    UnknownConversation,
-    #[error("this contact is not connected yet")]
-    NotConnected,
-    #[error("only the admin of a group can change it")]
-    NotAdmin,
-    #[error("this is too large")]
-    TooLarge,
-    #[error("no bridges are set up")]
-    NoBridges,
-    #[error("the bridge service sent no usable answer")]
-    Moat,
-    #[error("the bridge service cannot be reached: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("tor: {0}")]
-    Tor(#[from] arti_client::Error),
-    #[error("tls: {0}")]
-    Tls(#[from] rustls::Error),
-    #[error("network: {0}")]
-    Network(#[from] std::io::Error),
-    #[error("not connected to the network")]
-    Offline,
-    #[error("this contact is offline")]
-    PeerOffline,
-    #[error("this is not the address of an onion service")]
-    InvalidServer,
-    #[error("one server or hidden service is needed to receive messages")]
-    LastMailbox,
-    #[error("only the first device can link and remove devices")]
-    NotPrimary,
-    #[error("only an app without chats can become another device")]
-    NotEmpty,
-    #[error("the call could not be set up")]
-    Call,
-}
-
-impl Error {
-    fn is_storage(&self) -> bool {
-        matches!(self, Self::Database(_) | Self::Storage)
-    }
-}
-
-impl From<rusqlite::Error> for Error {
-    fn from(error: rusqlite::Error) -> Self {
-        match error.sqlite_error_code() {
-            None | Some(ErrorCode::ConstraintViolation) => Self::InvalidMessage,
-            Some(_) => Self::Database(error),
-        }
-    }
-}
-
-impl From<SignalProtocolError> for Error {
-    fn from(error: SignalProtocolError) -> Self {
-        match error {
-            SignalProtocolError::InvalidState(signal::STORAGE, _) => Self::Storage,
-            other => Self::Signal(other),
-        }
-    }
-}
-
-impl From<CurveError> for Error {
-    fn from(error: CurveError) -> Self {
-        Self::Signal(error.into())
-    }
-}
-
-impl From<postcard::Error> for Error {
-    fn from(_: postcard::Error) -> Self {
-        Self::InvalidMessage
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum ConnectionStatus {
@@ -275,14 +184,6 @@ pub struct Device {
     pub is_confirmed: bool,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Invite {
-    secret: [u8; 32],
-    identity: Vec<u8>,
-    server: Option<String>,
-    is_device: bool,
-}
-
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct StoredMessage {
     pub id: i64,
@@ -332,17 +233,6 @@ pub trait Listener: Send + Sync {
     fn message_received(&self, conversation: i64, sender: String, text: String);
     fn call_changed(&self, status: CallStatus);
     fn media_received(&self, media: Media);
-}
-
-struct ActiveCall {
-    id: Identifier,
-    status: CallStatus,
-    offer: Option<CallOffer>,
-    is_trusted: bool,
-    microphone: Microphone,
-    outgoing: Option<Outgoing>,
-    reaching: JoinSet<Result<Box<dyn tor::Connection>>>,
-    task: Option<AbortHandle>,
 }
 
 struct Core {
@@ -402,7 +292,7 @@ impl Latchat {
     }
 
     pub fn name(&self) -> Result<String> {
-        self.core.database.transact(own_name)
+        self.read(own_name)
     }
 
     pub fn set_name(&self, name: String) -> Result<()> {
@@ -498,12 +388,13 @@ impl Latchat {
         self.change(|connection| {
             database::retire_mailbox(connection, &address)?;
             for contact in database::contacts(connection)? {
-                let is_affected = contact.reads_at == address;
-                if is_affected && contact.state == ContactState::Connected {
-                    let server = database::pick_mailbox(connection)?;
-                    database::read_at(connection, contact.id, &server)?;
-                    outbox::send(connection, contact.id, Content::Moved { server })?;
+                if contact.reads_at != address || contact.state != ContactState::Connected
+                {
+                    continue;
                 }
+                let server = database::pick_mailbox(connection)?;
+                database::read_at(connection, contact.id, &server)?;
+                outbox::send(connection, contact.id, Content::Moved { server })?;
             }
             Ok(())
         })
@@ -511,31 +402,21 @@ impl Latchat {
 
     pub fn create_invite(&self) -> Result<String> {
         self.change(|connection| {
-            let conversation = SharedConversation {
-                identifier: rand::random(),
-                name: String::new(),
-                is_hidden: false,
-                timer: 0,
-            };
+            let conversation = SharedConversation::new("");
             let id = database::create_conversation(connection, &conversation)?;
-            create_invite(connection, Some(id))
+            invite::create(connection, Some(id))
         })
     }
 
     pub fn accept_invite(&self, invite: String) -> Result<i64> {
-        let invite = parse_invite(&invite)?;
+        let invite = Invite::parse(&invite)?;
         if invite.is_device {
             return Err(Error::InvalidInvite);
         }
         self.change(|connection| {
-            let conversation = SharedConversation {
-                identifier: rand::random(),
-                name: String::new(),
-                is_hidden: false,
-                timer: 0,
-            };
+            let conversation = SharedConversation::new("");
             let id = database::create_conversation(connection, &conversation)?;
-            join(connection, Some(id), &invite)?;
+            invite::join(connection, Some(id), &invite)?;
             Ok(id)
         })
     }
@@ -548,12 +429,12 @@ impl Latchat {
             for unused in database::invited_devices(connection)? {
                 devices::remove(connection, unused.id)?;
             }
-            create_invite(connection, None)
+            invite::create(connection, None)
         })
     }
 
     pub fn link_to(&self, invite: String, device: String) -> Result<()> {
-        let invite = parse_invite(&invite)?;
+        let invite = Invite::parse(&invite)?;
         if !invite.is_device {
             return Err(Error::InvalidInvite);
         }
@@ -564,7 +445,7 @@ impl Latchat {
             let name = database::clean_name(&device);
             store_setting(connection, "device", name.as_bytes())?;
             devices::follow_primary(connection, &invite.identity)?;
-            join(connection, None, &invite)
+            invite::join(connection, None, &invite)
         })
     }
 
@@ -574,7 +455,7 @@ impl Latchat {
 
     pub fn devices(&self) -> Result<Vec<Device>> {
         self.read(|connection| {
-            let own = own_identity(connection)?;
+            let own = [signal::own_identity(connection)?];
             let mut devices = Vec::new();
             for device in database::all_devices(connection, None)? {
                 let is_confirmed = device.state == ContactState::Connected;
@@ -584,11 +465,10 @@ impl Latchat {
                 if !is_confirmed && device.state != ContactState::Waiting {
                     continue;
                 }
-                let own = std::slice::from_ref(&own);
                 devices.push(Device {
                     id: device.id,
                     name: device.name,
-                    safety_number: signal::safety_number(own, &[identity])?,
+                    safety_number: signal::safety_number(&own, &[identity])?,
                     is_confirmed,
                 });
             }
@@ -616,9 +496,7 @@ impl Latchat {
     }
 
     pub fn messages(&self, conversation: i64) -> Result<Vec<StoredMessage>> {
-        self.core
-            .database
-            .transact(|connection| database::messages(connection, conversation))
+        self.read(|connection| database::messages(connection, conversation))
     }
 
     pub fn mark_read(&self, conversation: i64) -> Result<()> {
@@ -656,7 +534,7 @@ impl Latchat {
     }
 
     pub fn file(&self, message: i64) -> Result<Vec<u8>> {
-        self.core.database.transact(|connection| {
+        self.read(|connection| {
             let statement = "SELECT file FROM messages WHERE id = ?";
             Ok(connection.query_row(statement, [message], |row| row.get(0))?)
         })
@@ -704,9 +582,7 @@ impl Latchat {
     }
 
     pub fn group_members(&self, group: i64) -> Result<Vec<GroupMember>> {
-        self.core
-            .database
-            .transact(|connection| database::group_members(connection, group))
+        self.read(|connection| database::group_members(connection, group))
     }
 
     pub fn safety_number(&self, conversation: i64) -> Result<String> {
@@ -750,70 +626,20 @@ impl Latchat {
 
     pub async fn start_call(&self, conversation: i64, video: bool) -> Result<()> {
         let tor = self.tor().await?;
-        let id = rand::random();
-        let outgoing = self.core.begin_call(
-            id,
-            conversation,
-            video,
-            CallState::Preparing,
-            None,
-            false,
-        )?;
-
-        let core = self.core.clone();
-        let outgoing = outgoing.ok_or(Error::Call)?;
-        self.core.run_call(id, async move {
-            let prepared = core.call_host().take();
-            let mut host = match prepared {
-                Some(host) => host,
-                None => Host::open(&*tor).await?,
-            };
-            core.tell(conversation, &Content::Call(host.offer(id, video)))?;
-            core.set_call_state(CallState::Ringing);
-
-            let stream = host.wait_for_answer().await?;
-            core.tell(conversation, &Content::CallAnswered { call: id })?;
-            core.set_call_state(CallState::Connected);
-            call::talk(stream, video, outgoing, core.listener.clone()).await
-        });
-        Ok(())
+        self.core.start_call(tor, conversation, video)
     }
 
     pub async fn accept_call(&self) -> Result<()> {
         let tor = self.tor().await?;
-        if let Some(call) = self.core.call().as_mut() {
-            call.is_trusted = true;
-        }
-        self.core.reach_caller(&tor);
-        let accepted = self.core.call().as_mut().and_then(|call| {
-            let reaching = std::mem::take(&mut call.reaching);
-            Some((call.offer.take()?, call.outgoing.take()?, reaching))
-        });
-        let (offer, outgoing, mut reaching) = accepted.ok_or(Error::Call)?;
-
-        let core = self.core.clone();
-        self.core.run_call(offer.call, async move {
-            core.set_call_state(CallState::Connecting);
-            let reached = reaching.join_next().await.ok_or(Error::Offline)?;
-            let stream = reached.map_err(|_| Error::Offline)??;
-            let stream = call::connect(stream, offer.certificate, &offer.token).await?;
-            core.set_call_state(CallState::Connected);
-            call::talk(stream, offer.video, outgoing, core.listener.clone()).await
-        });
-        Ok(())
+        self.core.accept_call(&tor)
     }
 
     pub fn end_call(&self) {
-        let id = self.core.call().as_ref().map(|call| call.id);
-        if let Some(id) = id {
-            self.core.finish_call(id, true);
-        }
+        self.core.end_call();
     }
 
     pub fn send_media(&self, media: Media) -> bool {
-        let call = self.core.call();
-        call.as_ref()
-            .is_some_and(|call| call.microphone.send(media))
+        self.core.send_media(media)
     }
 }
 
@@ -829,6 +655,7 @@ impl Latchat {
                         let is_foreground = is_foreground.clone();
                         let relay =
                             relay::run(core.clone(), dialer.clone(), pace, is_foreground);
+                        // After a panic the app would otherwise stay offline.
                         let finished = AssertUnwindSafe(relay).catch_unwind().await;
                         finished.unwrap_or(Err(Error::Offline))
                     }
@@ -969,21 +796,17 @@ impl Core {
         if let Some(mailboxes) = hosted.get(address) {
             return Ok(mailboxes.clone());
         }
+        // Only contacts know the address, so nobody has to solve puzzles.
         let mailboxes = Arc::new(Mailboxes::new(MAX_HOSTED_BLOBS, 0)?);
         hosted.insert(address.to_owned(), mailboxes.clone());
         Ok(mailboxes)
     }
 
     fn bridges(&self) -> Result<Vec<String>> {
-        let stored = self
+        let lines = self
             .database
-            .transact(|connection| setting(connection, "bridges"))?;
-        let lines = String::from_utf8(stored.unwrap_or_default());
-        Ok(lines
-            .map_err(|_| Error::Storage)?
-            .lines()
-            .map(str::to_owned)
-            .collect())
+            .transact(|connection| text_setting(connection, "bridges"))?;
+        Ok(lines.lines().map(str::to_owned).collect())
     }
 
     fn store_bridges(&self, bridges: &[String]) -> Result<()> {
@@ -1025,190 +848,17 @@ impl Core {
                 sent_at,
                 offer,
                 is_trusted,
-            } => {
-                self.receive_call(conversation, sent_at, offer, is_trusted)?;
-            }
+            } => self.receive_call(conversation, sent_at, offer, is_trusted),
             Event::CallAnswered { call } => self.dismiss_call(call),
             Event::Unlinked => {
                 self.database.transact(database::erase)?;
                 self.listener.data_changed();
             }
             Event::CallEnded { conversation, call } => {
-                let is_current = self
-                    .call()
-                    .as_ref()
-                    .is_some_and(|active| active.status.conversation == conversation);
-                if is_current {
-                    self.finish_call(call, false);
-                }
+                self.receive_call_end(conversation, call);
             }
         }
         Ok(())
-    }
-
-    fn receive_call(
-        self: &Arc<Self>,
-        conversation: i64,
-        sent_at: i64,
-        offer: CallOffer,
-        is_trusted: bool,
-    ) -> Result<()> {
-        if now().abs_diff(sent_at) > MAX_CALL_OFFER_AGE {
-            return Ok(());
-        }
-
-        let call = offer.call;
-        let video = offer.video;
-        let state = CallState::Incoming;
-        let offer = Some(offer);
-        let began = self.begin_call(call, conversation, video, state, offer, is_trusted);
-        if began.is_err() {
-            return Ok(());
-        }
-
-        let core = self.clone();
-        tokio::spawn(async move {
-            sleep(RING_TIMEOUT).await;
-            core.dismiss_call(call);
-        });
-        Ok(())
-    }
-
-    fn dismiss_call(&self, id: Identifier) {
-        let is_unanswered = self
-            .call()
-            .as_ref()
-            .is_some_and(|active| active.offer.is_some());
-        if is_unanswered {
-            self.finish_call(id, false);
-        }
-    }
-
-    fn call(&self) -> MutexGuard<'_, Option<ActiveCall>> {
-        self.call
-            .lock()
-            .expect("no code panics while it holds the call")
-    }
-
-    fn reach_caller(&self, dialer: &Arc<dyn Dialer>) {
-        let mut active = self.call();
-        let Some(call) = active.as_mut().filter(|call| call.is_trusted) else {
-            return;
-        };
-        let onion = call.offer.as_ref().map(|offer| offer.onion.clone());
-        if let Some(onion) = onion
-            && call.reaching.is_empty()
-        {
-            call.reaching.spawn(call::reach(dialer.clone(), onion));
-        }
-    }
-
-    fn call_host(&self) -> MutexGuard<'_, Option<Host>> {
-        self.call_host
-            .lock()
-            .expect("no code panics while it holds the host")
-    }
-
-    fn has_call_host(&self) -> bool {
-        self.call_host().is_some()
-    }
-
-    fn keep_call_host(&self, host: Host) {
-        *self.call_host() = Some(host);
-    }
-
-    fn is_talking(&self) -> bool {
-        self.call()
-            .as_ref()
-            .is_some_and(|call| call.status.state == CallState::Connected)
-    }
-
-    fn begin_call(
-        &self,
-        id: Identifier,
-        conversation: i64,
-        video: bool,
-        state: CallState,
-        offer: Option<CallOffer>,
-        is_trusted: bool,
-    ) -> Result<Option<Outgoing>> {
-        let name = self.database.transact(|connection| {
-            if database::devices(connection, Some(conversation))?.is_empty() {
-                return Err(Error::NotConnected);
-            }
-            Ok(shared_conversation(connection, conversation)?.name)
-        })?;
-        let status = CallStatus {
-            conversation,
-            name,
-            video,
-            state,
-        };
-
-        let mut call = self.call();
-        if call.is_some() {
-            return Err(Error::Call);
-        }
-        let (microphone, outgoing) = media_queue();
-        let (kept, returned) = match offer {
-            Some(_) => (Some(outgoing), None),
-            None => (None, Some(outgoing)),
-        };
-        *call = Some(ActiveCall {
-            id,
-            status: status.clone(),
-            offer,
-            is_trusted,
-            microphone,
-            outgoing: kept,
-            reaching: JoinSet::new(),
-            task: None,
-        });
-        drop(call);
-        self.listener.call_changed(status);
-        Ok(returned)
-    }
-
-    fn run_call(
-        self: &Arc<Self>,
-        id: Identifier,
-        work: impl Future<Output = Result<()>> + Send + 'static,
-    ) {
-        let core = self.clone();
-        let task = tokio::spawn(async move {
-            let _ = work.await;
-            core.finish_call(id, true);
-        });
-        if let Some(call) = self.call().as_mut() {
-            call.task = Some(task.abort_handle());
-        }
-    }
-
-    fn set_call_state(&self, state: CallState) {
-        let status = self.call().as_mut().map(|call| {
-            call.status.state = state;
-            call.status.clone()
-        });
-        if let Some(status) = status {
-            self.listener.call_changed(status);
-        }
-    }
-
-    fn finish_call(&self, id: Identifier, tells_contact: bool) {
-        let Some(call) = self.call().take_if(|call| call.id == id) else {
-            return;
-        };
-        if tells_contact {
-            let _ = self.tell(call.status.conversation, &Content::EndCall { call: id });
-        }
-        let status = CallStatus {
-            state: CallState::Ended,
-            ..call.status
-        };
-        self.listener.call_changed(status);
-        if let Some(task) = call.task {
-            task.abort();
-        }
     }
 
     fn tell(&self, conversation: i64, content: &Content) -> Result<()> {
@@ -1217,72 +867,6 @@ impl Core {
             outbox::send_to_devices(connection, devices, rand::random(), content)
         })
     }
-}
-
-fn create_invite(connection: &Connection, conversation: Option<i64>) -> Result<String> {
-    let secret = Secret::random();
-    let server = database::pick_mailbox(connection)?;
-    groups::invite(
-        connection,
-        &NewContact {
-            conversation,
-            name: "",
-            side: Side::Inviter,
-            secret,
-            server: &server,
-            identity: None,
-            is_synced: false,
-            is_primary: false,
-        },
-    )?;
-    let invite = Invite {
-        secret: secret.0,
-        identity: own_identity(connection)?,
-        server: Some(server).filter(|server| server != tor::DEFAULT_SERVER),
-        is_device: conversation.is_none(),
-    };
-    encode_invite(&invite)
-}
-
-fn encode_invite(invite: &Invite) -> Result<String> {
-    let encoded = BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(invite)?);
-    Ok(format!("{INVITE_PREFIX}{encoded}"))
-}
-
-fn parse_invite(invite: &str) -> Result<Invite> {
-    let encoded = invite.trim().strip_prefix(INVITE_PREFIX);
-    let bytes = BASE64_URL_SAFE_NO_PAD
-        .decode(encoded.ok_or(Error::InvalidInvite)?)
-        .map_err(|_| Error::InvalidInvite)?;
-    let mut invite: Invite =
-        postcard::from_bytes(&bytes).map_err(|_| Error::InvalidInvite)?;
-    if let Some(server) = &invite.server {
-        invite.server = Some(tor::parse_address(server)?);
-    }
-    Ok(invite)
-}
-
-fn join(
-    connection: &Connection,
-    conversation: Option<i64>,
-    invite: &Invite,
-) -> Result<()> {
-    let contacts = database::contacts(connection)?;
-    if contacts.iter().any(|known| known.secret.0 == invite.secret) {
-        return Err(Error::InvalidInvite);
-    }
-    let contact = NewContact {
-        conversation,
-        name: "",
-        side: Side::Joiner,
-        secret: Secret(invite.secret),
-        server: invite.server.as_deref().unwrap_or(tor::DEFAULT_SERVER),
-        identity: Some(&invite.identity),
-        is_synced: false,
-        is_primary: false,
-    };
-    database::create_contact(connection, &contact)?;
-    Ok(())
 }
 
 fn share(
@@ -1327,14 +911,9 @@ fn safety_number(connection: &Connection, conversation: i64) -> Result<String> {
 
 fn own_identities(connection: &Connection) -> Result<Vec<Vec<u8>>> {
     let mut own = identities(connection, None)?;
-    own.push(own_identity(connection)?);
+    own.push(signal::own_identity(connection)?);
     own.sort();
     Ok(own)
-}
-
-fn own_identity(connection: &Connection) -> Result<Vec<u8>> {
-    let identity = signal::own_identity(connection)?;
-    Ok(identity.identity_key().serialize().into())
 }
 
 fn identities(
@@ -1359,8 +938,8 @@ pub fn derive_key(password: String, salt: Vec<u8>) -> Result<Vec<u8>> {
         PASSWORD_PASSES,
         PASSWORD_LANES,
         None,
-    );
-    let parameters = parameters.map_err(|_| Error::Storage)?;
+    )
+    .map_err(|_| Error::Storage)?;
     Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
         .hash_password_into(password.as_bytes(), &salt, &mut key)
         .map_err(|_| Error::Storage)?;
@@ -1375,6 +954,7 @@ pub struct Picture {
 }
 
 #[uniffi::export]
+// Received pictures are decoded in Rust, because parsers in C are often attacked.
 pub fn decode_picture(jpeg: Vec<u8>) -> Option<Picture> {
     let options = DecoderOptions::default()
         .set_max_width(MAX_PICTURE_SIDE)

@@ -2,6 +2,7 @@ package dev.tn3w.latchat
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -10,14 +11,7 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -30,23 +24,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.latchat.Captcha
 import uniffi.latchat.LatchatException
 
-@SuppressLint("BatteryLife")
 @Composable
 fun SetupScreen(onReady: () -> Unit) {
-    val context = LocalContext.current
-    val application = context.latchat
+    val application = LocalContext.current.latchat
     val core = application.core
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
@@ -54,69 +44,39 @@ fun SetupScreen(onReady: () -> Unit) {
     var solution by remember { mutableStateOf("") }
     var ownBridges by remember { mutableStateOf("") }
     var isWorking by remember { mutableStateOf(false) }
+    val complete = rememberCompletion(onReady)
     LaunchedEffect(Unit) { name = withContext(Dispatchers.IO) { core.name() } }
-
-    val finish = {
-        val isExempt = context.getSystemService(PowerManager::class.java)
-            .isIgnoringBatteryOptimizations(context.packageName)
-        if (!isExempt) {
-            val action = Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
-            val app = Uri.parse("package:${context.packageName}")
-            context.startActivity(Intent(action, app))
-        }
-        onReady()
-    }
-    val permission = rememberLauncherForActivityResult(RequestPermission()) { finish() }
-    val complete = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            finish()
-        }
-    }
 
     fun connect() = scope.launch {
         isWorking = true
         try {
             core.setName(name)
             val open = captcha
-            if (ownBridges.isNotBlank()) {
-                core.useBridges(ownBridges)
-                captcha = null
-            } else if (open != null) {
-                core.solveCaptcha(open.challenge, solution)
-                captcha = null
-            } else {
-                captcha = core.requestBridges()
+            captcha = when {
+                ownBridges.isNotBlank() -> {
+                    core.useBridges(ownBridges)
+                    null
+                }
+                open != null -> {
+                    core.solveCaptcha(open.challenge, solution)
+                    null
+                }
+                else -> core.requestBridges()
             }
             if (captcha == null) complete()
         } catch (error: LatchatException) {
-            application.toast(application.getString(R.string.failed, error.message))
+            application.toast(R.string.failed, error.message)
             captcha = null
             solution = ""
         }
         isWorking = false
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        Alignment.CenterHorizontally,
-    ) {
+    CenteredPage {
         val title = stringResource(R.string.app_name)
         Text(title, style = MaterialTheme.typography.displaySmall)
         Text(stringResource(R.string.name_explanation))
-        OutlinedTextField(
-            value = name,
-            onValueChange = { name = it },
-            label = { Text(stringResource(R.string.name)) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        LineField(R.string.name, name) { name = it }
         OutlinedTextField(
             value = ownBridges,
             onValueChange = { ownBridges = it },
@@ -139,20 +99,38 @@ fun SetupScreen(onReady: () -> Unit) {
 }
 
 @Composable
+private fun rememberCompletion(onReady: () -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val finish = {
+        context.requestBatteryExemption()
+        onReady()
+    }
+    val permission = rememberLauncherForActivityResult(RequestPermission()) { finish() }
+    return {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            finish()
+        }
+    }
+}
+
+// There is no push service, so the connection has to survive in the background.
+@SuppressLint("BatteryLife")
+private fun Context.requestBatteryExemption() {
+    val power = getSystemService(PowerManager::class.java)
+    if (power.isIgnoringBatteryOptimizations(packageName)) return
+    val action = Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+    startActivity(Intent(action, Uri.parse("package:$packageName")))
+}
+
+@Composable
 private fun CaptchaFields(
     captcha: Captcha,
     solution: String,
     onChange: (String) -> Unit,
 ) {
-    val picture = remember(captcha) {
-        decodeBitmap(captcha.image)?.asImageBitmap()
-    }
+    val picture = remember(captcha) { decodeBitmap(captcha.image)?.asImageBitmap() }
     picture?.let { Image(it, stringResource(R.string.captcha), Modifier.fillMaxWidth()) }
-    OutlinedTextField(
-        value = solution,
-        onValueChange = onChange,
-        label = { Text(stringResource(R.string.captcha)) },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
+    LineField(R.string.captcha, solution, onChange)
 }

@@ -11,7 +11,7 @@ use crate::content::{
 use crate::database::{
     Contact, ContactState, NewMessage, clean_name, connect_contact, contact,
     conversation_by_identifier, is_newest, is_verified, mark_message_read, pick_mailbox,
-    settings, shared_conversation, store_message, store_notice,
+    query_all, settings, shared_conversation, store_message, store_notice,
 };
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
@@ -62,6 +62,7 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Even
         decrypted,
         Err(Error::Signal(SignalProtocolError::DuplicatedMessage(..)))
     );
+    // Duplicates are confirmed again, because the first receipt may have been lost.
     if is_duplicate || decrypted.is_ok() {
         connection.execute(
             "INSERT OR IGNORE INTO receipts (contact, hash) VALUES (?, ?)",
@@ -79,6 +80,7 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Even
             return Ok(Vec::new());
         };
         let message: Message = postcard::from_bytes(&bytes)?;
+        // Confirming receipts would never end.
         if matches!(message.content, Content::Receipt { .. }) {
             connection.execute(
                 "DELETE FROM receipts WHERE contact = ? AND hash = ?",
@@ -89,6 +91,7 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Even
     })
 }
 
+// Undoing the decryption too would let the sender repeat an invalid message forever.
 fn isolate(
     connection: &Connection,
     work: impl FnOnce() -> Result<Vec<Event>>,
@@ -121,6 +124,7 @@ fn apply_or_keep(
         Content::Hello { .. } | Content::Group { .. } | Content::InviteContact { .. }
     );
     let applied = apply(connection, contact(connection, id)?, identifier, message);
+    // Messages over different circuits can overtake each other.
     if matches!(applied, Err(Error::UnknownConversation)) {
         connection.execute(
             "INSERT OR IGNORE INTO early_messages
@@ -139,12 +143,11 @@ fn apply_or_keep(
 }
 
 fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
-    let mut statement = connection.prepare_cached(
-        "DELETE FROM early_messages RETURNING contact, identifier, bytes",
-    )?;
-    let early: Vec<(i64, Identifier, Vec<u8>)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let statement = "DELETE FROM early_messages RETURNING contact, identifier, bytes";
+    let early: Vec<(i64, Identifier, Vec<u8>)> =
+        query_all(connection, statement, [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
     let mut events = Vec::new();
     for (contact, identifier, bytes) in early {
         events.extend(isolate(connection, || {
@@ -244,15 +247,13 @@ fn assemble(
         return Ok(None);
     }
 
-    let mut statement = connection.prepare_cached(
-        "SELECT bytes FROM fragments WHERE contact = ? AND message = ? ORDER BY position",
-    )?;
-    let parts: Vec<Vec<u8>> = statement
-        .query_map(params![contact, fragment.message], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let values = params![contact, fragment.message];
+    let statement =
+        "SELECT bytes FROM fragments WHERE contact = ? AND message = ? ORDER BY position";
+    let parts: Vec<Vec<u8>> = query_all(connection, statement, values, |row| row.get(0))?;
     connection.execute(
         "DELETE FROM fragments WHERE contact = ? AND message = ?",
-        params![contact, fragment.message],
+        values,
     )?;
     Ok(Some(parts.concat()))
 }
@@ -278,6 +279,7 @@ fn apply(
         return Ok(None);
     }
     connection.execute(
+        // Nobody reads the mailboxes of older secrets any more.
         "DELETE FROM outbox WHERE contact = ? AND secret NOT IN (?, coalesce(?, x''))",
         params![contact.id, contact.secret, contact.old_secret],
     )?;
@@ -441,6 +443,7 @@ fn locate(
 ) -> Result<i64> {
     let Some(identifier) = identifier else {
         let conversation = sender.conversation.ok_or(Error::InvalidMessage)?;
+        // People known only from a group may not write or call directly.
         if shared_conversation(connection, conversation)?.is_hidden {
             return Err(Error::InvalidMessage);
         }
@@ -495,6 +498,7 @@ struct Received {
     timer: u32,
 }
 
+// A claimed type could start a parser that the user does not expect.
 fn recognized_type(file: &File) -> &'static str {
     let is_audio = file.mime.starts_with("audio/");
     match file.bytes.as_slice() {

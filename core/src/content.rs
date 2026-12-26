@@ -5,6 +5,7 @@ pub const MAX_TEXT_SIZE: usize = 64 * 1024;
 pub const MAX_NAME_LENGTH: usize = 64;
 pub const MAX_ENTRIES: usize = 200;
 pub const FRAGMENT_SIZE: usize = 3600;
+// The first messages of a session also carry a large post-quantum handshake.
 pub const HANDSHAKE_FRAGMENT_SIZE: usize = 1900;
 pub const MAX_FRAGMENTS: usize =
     (MAX_FILE_SIZE + MAX_FILE_SIZE / 8) / HANDSHAKE_FRAGMENT_SIZE + 10;
@@ -121,6 +122,17 @@ pub struct SharedConversation {
     pub name: String,
     pub is_hidden: bool,
     pub timer: u32,
+}
+
+impl SharedConversation {
+    pub fn new(name: &str) -> Self {
+        Self {
+            identifier: rand::random(),
+            name: name.to_owned(),
+            is_hidden: false,
+            timer: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

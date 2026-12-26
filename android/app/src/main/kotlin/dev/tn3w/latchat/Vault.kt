@@ -84,6 +84,7 @@ private fun random(size: Int) = ByteArray(size).also(SecureRandom()::nextBytes)
 
 private fun passwordKey(password: String, salt: ByteArray): SecretKey {
     val derived = deriveKey(password, salt)
+    // The key never leaves this phone, so passwords cannot be guessed anywhere else.
     val mac = Mac.getInstance(MAC).apply { init(storeKey(Lock.PASSWORD)) }
     return SecretKeySpec(mac.doFinal(derived), KeyProperties.KEY_ALGORITHM_AES)
 }
@@ -128,6 +129,7 @@ private fun createKey(lock: Lock, isInStrongBox: Boolean): SecretKey {
         specification.setBlockModes(KeyProperties.BLOCK_MODE_GCM)
         specification.setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
     }
+    // Before Android 15, the keystore could delete or refuse such keys.
     val isReliable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
     if (lock != Lock.NONE && isReliable) {
         specification.setUnlockedDeviceRequired(true)

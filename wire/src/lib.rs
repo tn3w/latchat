@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const TOR_CELL_SIZE: usize = 498;
 pub const TLS_OVERHEAD: usize = 22;
+// Fills exactly 8 Tor cells: a few bytes more would cost a ninth.
 pub const FRAME_SIZE: usize = 8 * TOR_CELL_SIZE - TLS_OVERHEAD;
 pub const BLOB_SIZE: usize = FRAME_SIZE - 96;
 pub const MAX_KEYS: usize = 90;

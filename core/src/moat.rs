@@ -15,9 +15,11 @@ use tokio::time::timeout;
 use crate::{Error, Result};
 
 const MOAT: &str = "https://bridges.torproject.org/moat";
+// Domain fronting: censors only see a connection to a content network.
 const FRONT: &str =
     "targets=https://1723079976.rsc.cdn77.org|www.cdn77.com+www.phpmyadmin.net";
 const TIMEOUT: Duration = Duration::from_secs(60);
+// The service currently shows the same word in every captcha.
 const PLACEHOLDER_ANSWER: &str = "freedom";
 
 #[derive(uniffi::Record)]
@@ -142,6 +144,7 @@ async fn listening_address(transport: &mut Child) -> Result<String> {
     while let Some(line) = lines.next_line().await? {
         if let Some(address) = line.strip_prefix("CMETHOD meek_lite socks5 ") {
             let address = address.to_owned();
+            // The transport would block once nobody reads its output.
             tokio::spawn(
                 async move { while let Ok(Some(_)) = lines.next_line().await {} },
             );

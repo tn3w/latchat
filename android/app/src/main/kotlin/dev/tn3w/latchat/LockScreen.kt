@@ -2,7 +2,6 @@ package dev.tn3w.latchat
 
 import android.app.Activity
 import android.app.ActivityManager
-import android.content.Context
 import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
@@ -12,22 +11,16 @@ import androidx.activity.compose.LocalActivity
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -36,7 +29,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -55,15 +47,7 @@ fun UnlockScreen(isRinging: Boolean) {
     val application = LocalContext.current.latchat
     val lock = remember { application.vault.lock }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        Alignment.CenterHorizontally,
-    ) {
+    CenteredPage {
         val title = stringResource(R.string.locked)
         Text(title, style = MaterialTheme.typography.headlineMedium)
         if (isRinging) Text(stringResource(R.string.call_incoming))
@@ -199,40 +183,17 @@ private fun ConfirmPassword(onCancel: () -> Unit, onConfirmed: () -> Unit) {
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.confirm_password)) },
         text = { PasswordField(password, R.string.password, isWrong, check) },
-        dismissButton = {
-            TextButton(onCancel) { Text(stringResource(R.string.cancel)) }
-        },
-        confirmButton = {
-            TextButton(check) { Text(stringResource(R.string.confirm)) }
-        },
+        dismissButton = { LabelButton(R.string.cancel, onClick = onCancel) },
+        confirmButton = { LabelButton(R.string.confirm, onClick = check) },
     )
 }
 
 @Composable
 fun EraseButton() {
     val context = LocalContext.current
-    var isAsking by remember { mutableStateOf(false) }
-
-    TextButton({ isAsking = true }) {
-        Text(stringResource(R.string.erase), color = MaterialTheme.colorScheme.error)
+    QuestionButton(R.string.erase, R.string.erase_question, R.string.erase) {
+        context.getSystemService(ActivityManager::class.java).clearApplicationUserData()
     }
-    if (!isAsking) return
-    AlertDialog(
-        onDismissRequest = { isAsking = false },
-        text = { Text(stringResource(R.string.erase_question)) },
-        dismissButton = {
-            TextButton({ isAsking = false }) { Text(stringResource(R.string.cancel)) }
-        },
-        confirmButton = {
-            TextButton({ context.eraseEverything() }) {
-                Text(stringResource(R.string.erase))
-            }
-        },
-    )
-}
-
-private fun Context.eraseEverything() {
-    getSystemService(ActivityManager::class.java).clearApplicationUserData()
 }
 
 @Composable
@@ -309,12 +270,8 @@ private fun NewPassword(onCancel: () -> Unit, onChosen: (String) -> Unit) {
                 Text(stringResource(R.string.password_warning))
             }
         },
-        dismissButton = {
-            TextButton(onCancel) { Text(stringResource(R.string.cancel)) }
-        },
-        confirmButton = {
-            TextButton(save, enabled = isValid) { Text(stringResource(R.string.save)) }
-        },
+        dismissButton = { LabelButton(R.string.cancel, onClick = onCancel) },
+        confirmButton = { LabelButton(R.string.save, isValid, save) },
     )
 }
 
@@ -340,15 +297,3 @@ private fun LockDelay(application: LatchatApplication) {
 @Composable
 private fun Choice(label: Int, isChosen: Boolean, onClick: () -> Unit) =
     Choice(stringResource(label), isChosen, onClick)
-
-@Composable
-fun Choice(label: String, isChosen: Boolean, onClick: () -> Unit) {
-    ListItem(
-        selected = isChosen,
-        onClick = onClick,
-        leadingContent = { RadioButton(isChosen, null) },
-        colors = rowColors(),
-    ) {
-        Text(label)
-    }
-}

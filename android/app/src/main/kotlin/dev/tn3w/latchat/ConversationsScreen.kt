@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,13 +15,11 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.Badge
-import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -40,7 +37,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.text.DateFormat
@@ -95,24 +91,10 @@ fun ConversationsScreen(navigate: (String) -> Unit) {
 }
 
 @Composable
-fun EmptyState(text: Int, button: Int, onClick: () -> Unit) {
-    Column(
-        Modifier.fillMaxWidth().padding(32.dp),
-        Arrangement.spacedBy(16.dp),
-        Alignment.CenterHorizontally,
-    ) {
-        Text(stringResource(text), textAlign = TextAlign.Center)
-        Button(onClick) { Text(stringResource(button)) }
-    }
-}
-
-@Composable
 private fun Menu(navigate: (String) -> Unit) {
     var isOpen by remember { mutableStateOf(false) }
 
-    IconButton(onClick = { isOpen = true }) {
-        Icon(Icons.Default.MoreVert, stringResource(R.string.menu))
-    }
+    ActionIcon(Icons.Default.MoreVert, R.string.menu) { isOpen = true }
     DropdownMenu(isOpen, { isOpen = false }) {
         DropdownMenuItem(
             text = { Text(stringResource(R.string.new_group)) },
@@ -139,9 +121,7 @@ private fun ConversationRow(conversation: Conversation, onClick: () -> Unit) {
         supportingContent = {
             Text(conversation.summary(), maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
-        leadingContent = {
-            Icon(icon, null)
-        },
+        leadingContent = { Icon(icon, null) },
         trailingContent = {
             Column(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -170,6 +150,15 @@ private fun UnreadBadge(count: UInt) {
     ) {
         Text("$count")
     }
+}
+
+val Conversation.isConnected get() = state == ConversationState.CONNECTED
+
+val Conversation.isConnectedContact get() = isConnected && !isGroup
+
+@Composable
+fun observeConversation(id: Long) = observe<Conversation?>(null, id) { core ->
+    core.conversations().find { it.id == id }
 }
 
 @Composable

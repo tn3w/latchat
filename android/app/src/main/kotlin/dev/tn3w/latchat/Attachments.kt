@@ -40,10 +40,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
-const val MAX_PICTURE_SIDE = 2048
-private const val MAX_FILE_SIZE = 1024 * 1024
 const val MAX_VOICE_SECONDS = 5 * 60
 const val VOICE_MESSAGE_FILE = "Voice message.ogg"
+private const val MAX_PICTURE_SIDE = 2048
+private const val MAX_FILE_SIZE = 1024 * 1024
 private const val SAMPLE_RATE = 48_000
 private const val SPEECH_BITRATE = 24_000
 private const val MAX_AUDIO_BITRATE = 96_000
@@ -63,6 +63,7 @@ suspend fun Context.readAttachment(uri: Uri): AttachmentFile? =
         null
     }
 
+// Encoding again removes the location and other metadata.
 private suspend fun Context.reencode(uri: Uri): AttachmentFile? {
     val mime = contentResolver.getType(uri) ?: "application/octet-stream"
     if (mime.startsWith("image/")) {
@@ -160,6 +161,7 @@ private fun Context.transformer(bitrate: Int, isVideo: Boolean): Transformer? {
         .setAudioMimeType(MimeTypes.AUDIO_OPUS)
         .setVideoMimeType(MimeTypes.VIDEO_H265)
         .setEncoderFactory(encoders)
+        // The muxer would copy metadata such as the location.
         .setMuxerFactory(InAppMp4Muxer.Factory { it.clear() })
         .setLooper(mainLooper)
         .build()

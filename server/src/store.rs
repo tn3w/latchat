@@ -15,6 +15,7 @@ struct Stored {
 
 pub type Delivered = HashMap<u64, Address>;
 
+// Never written to disk, so there is nothing to seize.
 pub struct Store {
     capacity: usize,
     effort: u32,
@@ -39,6 +40,7 @@ impl Store {
     }
 
     pub fn effort(&self) -> u32 {
+        // Flooding has to become expensive before the server is full.
         self.effort << (EFFORT_DOUBLINGS * self.blobs / self.capacity)
     }
 
