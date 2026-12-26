@@ -13,9 +13,11 @@ use tokio::time::{sleep, timeout};
 use crate::content::{
     Answer, CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member, Standing,
 };
+use crate::database::{Contact, NewContact};
 use crate::groups;
 use crate::invite::Invite;
 use crate::relay::Pace;
+use crate::secret::{Secret, Side};
 use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService, Tor};
 use crate::{
     CallState, CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener,
@@ -224,7 +226,7 @@ impl Phone {
         }
     }
 
-    fn contact_with(&self, other: &Phone) -> crate::database::Contact {
+    fn contact_with(&self, other: &Phone) -> Contact {
         let identity = other.identity();
         self.app
             .read(|connection| crate::database::connected_contact(connection, &identity))
@@ -716,6 +718,50 @@ async fn all_devices_of_two_people_share_their_conversation() {
     ] {
         assert_eq!(phone.app.safety_number(conversation).unwrap(), number);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_devices_that_invite_each_other_gives_in() {
+    let server = Server::start();
+    let (alice, bob, _, _) = friends(&server.network).await;
+    let bobs_tablet = Phone::new("Bob");
+    let identity = bobs_tablet.identity();
+    let endorsement = bobs_tablet
+        .app
+        .read(|connection| crate::signal::endorse(connection, &bob.identity()))
+        .unwrap();
+    let introduced = Introduction {
+        name: "Bob".into(),
+        identity: identity.clone(),
+        secret: [1; 32],
+        server: DEFAULT_SERVER.into(),
+        standing: Standing {
+            is_primary: false,
+            endorsement: Some(endorsement),
+        },
+    };
+
+    let sender = alice.contact_with(&bob);
+    let entries = alice.app.core.database.transact(|connection| {
+        let invited = NewContact {
+            conversation: sender.conversation,
+            name: "Bob",
+            side: Side::Inviter,
+            secret: Secret([2; 32]),
+            server: DEFAULT_SERVER,
+            identity: Some(&identity),
+            is_synced: true,
+            is_primary: false,
+        };
+        crate::database::create_contact(connection, &invited)?;
+        crate::devices::join_device(connection, &sender, &introduced)?;
+        crate::devices::join_device(connection, &sender, &introduced)?;
+        let known = crate::database::all_devices(connection, sender.conversation)?;
+        let is_tablet = |known: &&Contact| known.identity.as_ref() == Some(&identity);
+        Ok(known.iter().filter(is_tablet).count())
+    });
+    let expected = if alice.identity() < identity { 2 } else { 1 };
+    assert_eq!(entries.unwrap(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]

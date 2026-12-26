@@ -178,7 +178,13 @@ pub fn join_device(
     }
 
     let known = all_devices(connection, conversation)?;
-    if is_listed(&known, &device.identity) {
+    // Introduced from both sides, two devices can invite each other. One has to give in.
+    let gives_in = own_identity(connection)? < device.identity;
+    let is_settled = known
+        .iter()
+        .filter(|known| known.identity.as_ref() == Some(&device.identity))
+        .any(|known| known.state != ContactState::Invited || !gives_in);
+    if is_settled {
         return Ok(());
     }
     if known.len() >= MAX_DEVICES {
