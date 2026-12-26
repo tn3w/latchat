@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use latchat_wire::{Address, BLOB_SIZE, Outcome, ReadKey, address_of};
+use latchat_wire::{Address, BLOB_SIZE, Outcome, ReadKey, Request, address_of};
 
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_BLOBS_PER_MAILBOX: usize = 2_000;
+// One mailbox must not fill a small server.
+const MAILBOX_SHARE: usize = 20;
+const MAX_UNACKNOWLEDGED: usize = 1_000;
 const EFFORT_DOUBLINGS: usize = 8;
 
 struct Stored {
@@ -39,6 +42,24 @@ impl Store {
         self.expected = Some(expected);
     }
 
+    pub fn is_private(&self) -> bool {
+        self.expected.is_some()
+    }
+
+    pub fn expects(&self, request: &Request) -> bool {
+        let is_expected = |address: &Address| {
+            self.expected
+                .as_ref()
+                .is_none_or(|expected| expected.contains(address))
+        };
+        match request {
+            Request::Put { address, .. } => is_expected(address),
+            Request::Take { keys, .. } => {
+                keys.iter().any(|key| is_expected(&address_of(key)))
+            }
+        }
+    }
+
     pub fn effort(&self) -> u32 {
         // Flooding has to become expensive before the server is full.
         self.effort << (EFFORT_DOUBLINGS * self.blobs / self.capacity)
@@ -54,7 +75,8 @@ impl Store {
         }
 
         let mailbox = self.mailboxes.entry(address).or_default();
-        if mailbox.len() >= MAX_BLOBS_PER_MAILBOX {
+        let limit = MAX_BLOBS_PER_MAILBOX.min(self.capacity.div_ceil(MAILBOX_SHARE));
+        if mailbox.len() >= limit {
             return Outcome::Full;
         }
 
@@ -77,6 +99,11 @@ impl Store {
             if let Some(address) = delivered.remove(id) {
                 self.retain(&address, |stored| stored.id != *id);
             }
+        }
+
+        // Every request looks past these blobs, which would slow down all others.
+        if delivered.len() >= MAX_UNACKNOWLEDGED {
+            return Outcome::Empty;
         }
 
         let addresses: HashSet<Address> = keys.iter().map(address_of).collect();
@@ -197,7 +224,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(store.put([0; 32], vec![0; 5], now), Outcome::Full);
 
-        for _ in 0..MAX_BLOBS_PER_MAILBOX {
+        for _ in 0..CAPACITY / MAILBOX_SHARE {
             assert_eq!(store.put([0; 32], blob(0), now), Outcome::Stored);
         }
         assert_eq!(store.put([0; 32], blob(0), now), Outcome::Full);

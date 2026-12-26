@@ -65,27 +65,33 @@ class Vault(context: Context) {
     fun lockWithPassword(key: ByteArray, password: String) {
         val salt = random(SALT_SIZE)
         val sealed = sealCipher(passwordKey(password, salt)).encrypt(key)
-        write(Lock.PASSWORD, salt + sealed)
+        write(Lock.PASSWORD, salt + sealed, passwordAlias(salt))
     }
 
     private fun exists() = file.baseFile.exists()
 
     private fun content() = file.readFully().let { it.copyOfRange(1, it.size) }
 
-    private fun write(lock: Lock, content: ByteArray) {
+    private fun write(lock: Lock, content: ByteArray, alias: String = lock.name) {
         val output = file.startWrite()
         output.write(byteArrayOf(lock.ordinal.toByte()) + content)
         file.finishWrite(output)
-        Lock.entries.filter { it != lock }.forEach { keyStore().deleteEntry(it.name) }
+        val store = keyStore()
+        store.aliases().toList().filter { it != alias }.forEach(store::deleteEntry)
     }
 }
 
 private fun random(size: Int) = ByteArray(size).also(SecureRandom()::nextBytes)
 
+// A new key for each password, so an old password opens no old copy of the file.
+@OptIn(ExperimentalStdlibApi::class)
+private fun passwordAlias(salt: ByteArray) = Lock.PASSWORD.name + salt.toHexString()
+
 private fun passwordKey(password: String, salt: ByteArray): SecretKey {
     val derived = deriveKey(password, salt)
-    // The key never leaves this phone, so passwords cannot be guessed anywhere else.
-    val mac = Mac.getInstance(MAC).apply { init(storeKey(Lock.PASSWORD)) }
+    // The key never leaves this phone, so every guess needs the phone.
+    val key = storeKey(Lock.PASSWORD, passwordAlias(salt))
+    val mac = Mac.getInstance(MAC).apply { init(key) }
     return SecretKeySpec(mac.doFinal(derived), KeyProperties.KEY_ALGORITHM_AES)
 }
 
@@ -105,16 +111,16 @@ private fun Cipher.decrypt(sealed: ByteArray): ByteArray =
 
 private fun keyStore() = KeyStore.getInstance(STORE).apply { load(null) }
 
-private fun storeKey(lock: Lock): SecretKey {
-    (keyStore().getKey(lock.name, null) as SecretKey?)?.let { return it }
+private fun storeKey(lock: Lock, alias: String = lock.name): SecretKey {
+    (keyStore().getKey(alias, null) as SecretKey?)?.let { return it }
     return try {
-        createKey(lock, isInStrongBox = true)
+        createKey(lock, alias, isInStrongBox = true)
     } catch (_: StrongBoxUnavailableException) {
-        createKey(lock, isInStrongBox = false)
+        createKey(lock, alias, isInStrongBox = false)
     }
 }
 
-private fun createKey(lock: Lock, isInStrongBox: Boolean): SecretKey {
+private fun createKey(lock: Lock, alias: String, isInStrongBox: Boolean): SecretKey {
     val isMac = lock == Lock.PASSWORD
     val algorithm = if (isMac) MAC else KeyProperties.KEY_ALGORITHM_AES
     val purposes = if (isMac) {
@@ -122,7 +128,7 @@ private fun createKey(lock: Lock, isInStrongBox: Boolean): SecretKey {
     } else {
         KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
     }
-    val specification = KeyGenParameterSpec.Builder(lock.name, purposes)
+    val specification = KeyGenParameterSpec.Builder(alias, purposes)
         .setKeySize(KEY_SIZE * 8)
         .setIsStrongBoxBacked(isInStrongBox)
     if (!isMac) {

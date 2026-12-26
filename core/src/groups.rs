@@ -13,7 +13,9 @@ use crate::signal::{create_card, own_identity};
 use crate::{Error, Notice, Result};
 
 const MAX_MEMBERS: usize = 32;
-const MAX_PENDING_MEMBERS: i64 = 64;
+// Every member can cost a connection, so nobody may add any number of them.
+pub const MAX_GROUPS_PER_ADMIN: i64 = 8;
+const MAX_HIDDEN_CONTACTS: i64 = 1024;
 pub const MAX_LISTED_MEMBERS: usize = MAX_MEMBERS + 1;
 
 pub struct Group {
@@ -182,6 +184,17 @@ pub fn has_member(connection: &Connection, id: i64, contact: &Contact) -> Result
         .any(|member| member.identity == contact.identity))
 }
 
+pub fn identities_of(
+    connection: &Connection,
+    id: i64,
+    contact: i64,
+) -> Result<Vec<Vec<u8>>> {
+    let statement = "SELECT identity FROM members WHERE group_id = ?1 AND person IN
+         (SELECT person FROM members WHERE group_id = ?1 AND contact = ?2)
+         ORDER BY identity";
+    query_all(connection, statement, [id, contact], |row| row.get(0))
+}
+
 pub fn receive_update(
     connection: &Connection,
     sender: &Contact,
@@ -205,6 +218,9 @@ pub fn receive_update(
     let is_new = known.is_none();
     let id = match known {
         Some(group) => group.id,
+        None if groups_of(connection, sender)? >= MAX_GROUPS_PER_ADMIN => {
+            return Err(Error::TooLarge);
+        }
         None => insert(connection, conversation, sender.identity.as_deref())?,
     };
     let others: Vec<&Member> = listed
@@ -245,7 +261,7 @@ fn meet(
     let known = connected_contact(connection, &member.identity)?;
     let invites = known.is_none()
         && *own < *member.identity
-        && pending_members(connection)? < MAX_PENDING_MEMBERS;
+        && hidden_contacts(connection)? < MAX_HIDDEN_CONTACTS;
     let contact = if invites {
         Some(invite_member(connection, group, admin, member)?)
     } else {
@@ -297,11 +313,35 @@ fn invite_member(
     Ok(contact)
 }
 
-fn pending_members(connection: &Connection) -> Result<i64> {
+fn hidden_contacts(connection: &Connection) -> Result<i64> {
     let statement = "SELECT count(*) FROM contacts
-         JOIN conversations ON conversations.id = conversation
-         WHERE is_hidden AND state != 'connected'";
+         JOIN conversations ON conversations.id = conversation WHERE is_hidden";
     Ok(connection.query_row(statement, [], |row| row.get(0))?)
+}
+
+fn groups_of(connection: &Connection, admin: &Contact) -> Result<i64> {
+    let statement = "SELECT count(*) FROM groups WHERE admin = ?";
+    Ok(connection.query_row(statement, [&admin.identity], |row| row.get(0))?)
+}
+
+// Members choose their own names, so equal ones have to look different.
+pub fn member_name(
+    connection: &Connection,
+    id: i64,
+    contact: &Contact,
+) -> Result<String> {
+    let statement = "SELECT name, (SELECT count(DISTINCT person) FROM members AS other
+             WHERE group_id = member.group_id AND name = member.name
+             AND person < member.person)
+         FROM members AS member WHERE group_id = ? AND identity = ?";
+    let values = params![id, contact.identity];
+    let (name, namesakes): (String, i64) =
+        connection.query_row(statement, values, |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(if namesakes == 0 {
+        name
+    } else {
+        format!("{name} ({})", namesakes + 1)
+    })
 }
 
 fn hidden_conversation(connection: &Connection, name: &str) -> Result<i64> {
@@ -381,6 +421,9 @@ pub fn receive_introduction(
     else {
         return Ok(());
     };
+    if hidden_contacts(connection)? >= MAX_HIDDEN_CONTACTS {
+        return Err(Error::TooLarge);
+    }
 
     let id = create_contact(
         connection,

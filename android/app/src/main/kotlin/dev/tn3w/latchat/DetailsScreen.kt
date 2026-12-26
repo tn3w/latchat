@@ -1,5 +1,6 @@
 package dev.tn3w.latchat
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ListItem
@@ -94,7 +95,7 @@ private fun Members(group: Long, onInvite: () -> Unit) {
     if (members.isEmpty()) Text(stringResource(R.string.no_members))
     if (members.isNotEmpty()) {
         Section(R.string.members) {
-            for (member in members) MemberRow(member) { contact ->
+            for (member in members) MemberRow(group, member) { contact ->
                 action { it.removeFromGroup(group, contact) }
             }
         }
@@ -112,10 +113,20 @@ private fun Members(group: Long, onInvite: () -> Unit) {
 }
 
 @Composable
-private fun MemberRow(member: GroupMember, onRemove: (Long) -> Unit) {
+private fun MemberRow(group: Long, member: GroupMember, onRemove: (Long) -> Unit) {
+    var isOpen by remember { mutableStateOf(false) }
+    val state = when {
+        !member.isConnected -> R.string.member_connecting
+        member.isVerified -> R.string.verified
+        else -> R.string.not_verified
+    }
     ListItem(
+        onClick = { isOpen = !isOpen },
         supportingContent = {
-            if (!member.isConnected) Text(stringResource(R.string.member_connecting))
+            Column {
+                Text(stringResource(state))
+                if (isOpen) member.contact?.let { MemberNumber(group, it) }
+            }
         },
         trailingContent = {
             val contact = member.contact ?: return@ListItem
@@ -125,6 +136,13 @@ private fun MemberRow(member: GroupMember, onRemove: (Long) -> Unit) {
     ) {
         Text(member.name)
     }
+}
+
+@Composable
+private fun MemberNumber(group: Long, contact: Long) {
+    val number by observe("", group, contact) { it.memberNumber(group, contact) }
+    SafetyDigits(number)
+    Text(stringResource(R.string.member_number_explanation))
 }
 
 @Composable

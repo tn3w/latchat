@@ -1,6 +1,6 @@
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use latchat_wire::{Address, ReadKey};
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
@@ -54,16 +54,21 @@ impl Database {
     }
 
     pub fn transact<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let mut connection = self.0.lock().map_err(|_| Error::Storage)?;
+        let mut connection = self.lock();
         let transaction = connection.transaction()?;
         let result = work(&transaction)?;
         transaction.commit()?;
         Ok(result)
     }
 
+    // A panic rolls its transaction back, so the connection stays usable.
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn empty_log(&self) -> Result<()> {
-        let connection = self.0.lock().map_err(|_| Error::Storage)?;
-        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        self.lock()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
 }
@@ -120,7 +125,9 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
     connection.execute("DELETE FROM fragments WHERE received_at < ?", [oldest])?;
     connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
     connection.execute(
-        "DELETE FROM outbox WHERE created_at < ?",
+        // A contact who misses a new secret could never be reached again.
+        "DELETE FROM outbox WHERE created_at < ? AND contact IN
+         (SELECT id FROM contacts WHERE NOT is_inviter OR secret = outbox.secret)",
         [now - UNDELIVERED_LIFETIME],
     )?;
     connection.execute(
@@ -286,7 +293,10 @@ pub fn clean_name(name: &str) -> String {
     let is_visible = |letter: &char| {
         !letter.is_control()
             && !matches!(letter,
-                '\u{61c}' | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                '\u{ad}' | '\u{34f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
+                | '\u{e0000}'..='\u{e007f}' | '\u{61c}' | '\u{200b}'
+                | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{2069}' | '\u{feff}')
     };
     let visible: String = name.chars().filter(is_visible).collect();
@@ -550,6 +560,7 @@ pub struct NewMessage<'a> {
     pub conversation: i64,
     pub identifier: Identifier,
     pub sender: Option<&'a Contact>,
+    pub sender_name: &'a str,
     pub text: &'a str,
     pub mime: Option<&'a str>,
     pub file: Option<&'a [u8]>,
@@ -570,7 +581,7 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             message.conversation,
             message.identifier,
             message.sender.and_then(|sender| sender.identity.as_deref()),
-            message.sender.map(|sender| &sender.name),
+            message.sender.map(|_| message.sender_name),
             message.text,
             message.mime,
             message.file,
@@ -627,6 +638,7 @@ pub fn mark_message_read(
 pub fn messages(
     connection: &Connection,
     conversation: i64,
+    count: u32,
 ) -> Result<Vec<StoredMessage>> {
     let recipients: i64 = connection.query_row(
         "SELECT max(1, count(DISTINCT identity)) FROM contacts
@@ -643,10 +655,13 @@ pub fn messages(
          SELECT id, sender, text, mime, notice, sent_at, expires_at, is_seen,
          hides_delivery,
          (SELECT count(*) FROM waiting WHERE message = identifier),
-         (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent)
+         (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent),
+         hex(author)
          FROM messages
-         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY id";
-    query_all(connection, statement, [conversation, now()], |row| {
+         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY id DESC LIMIT ?";
+    let values = params![conversation, now(), count];
+    let mut messages = query_all(connection, statement, values, |row| {
         let sender: Option<String> = row.get(1)?;
         let notice: Option<String> = row.get(4)?;
         let (is_seen, hides_delivery): (bool, bool) = (row.get(7)?, row.get(8)?);
@@ -665,6 +680,7 @@ pub fn messages(
         Ok(StoredMessage {
             id: row.get(0)?,
             sender,
+            author: row.get(11)?,
             text: row.get(2)?,
             mime: row.get(3)?,
             notice: notice.and_then(|notice| serde_json::from_str(&notice).ok()),
@@ -672,7 +688,9 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
         })
-    })
+    })?;
+    messages.reverse();
+    Ok(messages)
 }
 
 pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
@@ -758,7 +776,10 @@ pub fn delete_conversation(connection: &Connection, id: i64) -> Result<()> {
 
     // Deleting the contact would end the session that shared groups still need.
     connection.execute("DELETE FROM messages WHERE conversation = ?", [id])?;
-    connection.execute("UPDATE conversations SET is_hidden = 1 WHERE id = ?", [id])?;
+    connection.execute(
+        "UPDATE conversations SET is_hidden = 1, is_verified = 0 WHERE id = ?",
+        [id],
+    )?;
     Ok(())
 }
 

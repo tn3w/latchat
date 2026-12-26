@@ -6,7 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.os.PersistableBundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.Image
@@ -46,6 +48,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.journeyapps.barcodescanner.BarcodeEncoder
+import com.journeyapps.barcodescanner.CaptureActivity
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
@@ -115,6 +118,15 @@ fun ScanButton(label: Int, onClick: () -> Unit) {
     }
 }
 
+class ScannerActivity : CaptureActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.protect()
+        // The codes often contain secrets.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+}
+
 @Composable
 fun rememberScanner(onScanned: (String) -> Unit): () -> Unit {
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -124,6 +136,7 @@ fun rememberScanner(onScanned: (String) -> Unit): () -> Unit {
         val options = ScanOptions()
             .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
             .setBeepEnabled(false)
+            .setCaptureActivity(ScannerActivity::class.java)
         scanner.launch(options)
     }
 }

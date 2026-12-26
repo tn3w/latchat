@@ -148,7 +148,7 @@ pub struct Member {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CallOffer {
     pub call: Identifier,
     pub onion: String,

@@ -94,7 +94,7 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
             }
         }
         ["read", id] => {
-            for message in app.messages(id.parse()?)? {
+            for message in app.messages(id.parse()?, 100)? {
                 let sender = message.sender.unwrap_or("me".into());
                 println!("{sender}: {} ({:?})", message.text, message.state);
             }
@@ -123,7 +123,7 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
             app.send_file(id.parse()?, name.into(), mime, std::fs::read(path)?)?;
         }
         ["save", id, directory] => {
-            for message in app.messages(id.parse()?)? {
+            for message in app.messages(id.parse()?, 100)? {
                 let Some(mime) = message.mime else { continue };
                 let name = message.text.replace('/', "_");
                 let path = Path::new(directory).join(format!("{}-{name}", message.id));

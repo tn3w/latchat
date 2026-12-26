@@ -64,6 +64,7 @@ class LatchatApplication :
     private val preferences by lazy { getSharedPreferences("lock", MODE_PRIVATE) }
     private var leftAt = 0L
     private var closing: Job? = null
+    private var locksAfterCall = false
 
     var lockMinutes: Int
         get() = preferences.getInt(LOCK_DELAY, 1)
@@ -72,8 +73,10 @@ class LatchatApplication :
     override fun onCreate() {
         super.onCreate()
         // A killed app can leave unencrypted recordings and videos behind.
-        cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        clearCache()
     }
+
+    private fun clearCache() = cacheDir.listFiles()?.forEach { it.deleteRecursively() }
 
     @Synchronized
     fun unlockWithoutPrompt(): Boolean {
@@ -101,7 +104,9 @@ class LatchatApplication :
         val away = SystemClock.elapsedRealtime() - leftAt
         val isExpired = away >= lockMinutes.minutes.inWholeMilliseconds
         val isCalling = call.value?.let { it.state != CallState.INCOMING } == true
-        if (vault.lock != Lock.NONE && isExpired && !isCalling) isLocked.value = true
+        if (vault.lock != Lock.NONE && isExpired) {
+            if (isCalling) locksAfterCall = true else isLocked.value = true
+        }
         setForeground(true)
     }
 
@@ -118,6 +123,8 @@ class LatchatApplication :
 
     fun close() {
         stopService(Intent(this, ConnectionService::class.java))
+        notifications.keepMessages(emptySet())
+        clearCache()
         // Only the end of the process surely removes the key from memory.
         exitProcess(0)
     }
@@ -135,8 +142,8 @@ class LatchatApplication :
         if (!::core.isInitialized) return
         settings.value = core.settings()
         if (!notifications.hasMessages()) return
-        core.conversations().filter { it.unread == 0u }
-            .forEach { notifications.cancelMessages(it.id) }
+        val unread = core.conversations().filter { it.unread > 0u }
+        notifications.keepMessages(unread.map { it.id }.toSet())
     }
 
     override fun messageReceived(conversation: Long, sender: String, text: String) {
@@ -147,6 +154,10 @@ class LatchatApplication :
     override fun callChanged(status: CallStatus) {
         if (status.state == CallState.CONNECTED) {
             callConnectedAt = SystemClock.elapsedRealtime()
+        }
+        if (status.state == CallState.ENDED && locksAfterCall) {
+            locksAfterCall = false
+            isLocked.value = true
         }
         call.value = status.takeIf { it.state != CallState.ENDED }
         endedCall.value = status.takeIf { it.state == CallState.ENDED }

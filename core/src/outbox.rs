@@ -85,8 +85,8 @@ fn enqueue_content(
     let is_receipt = matches!(content, Content::Receipt { .. });
     let shows_time = matches!(content, Content::Text { .. } | Content::Call(_));
     let sequence = connection.query_row(
-        "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'outbox'",
-        [],
+        "UPDATE contacts SET sequence = sequence + 1 WHERE id = ? RETURNING sequence",
+        [contact.id],
         |row| row.get(0),
     )?;
     let message = Message {

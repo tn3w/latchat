@@ -73,6 +73,12 @@ class Notifications(private val context: Context) {
 
     fun cancelMessages(conversation: Long) = manager.cancel("$conversation", 0)
 
+    fun keepMessages(conversations: Set<Long>) {
+        val kept = conversations.map { "$it" }
+        manager.activeNotifications.filter { it.tag != null && it.tag !in kept }
+            .forEach { manager.cancel(it.tag, it.id) }
+    }
+
     fun hasMessages() = manager.activeNotifications.any { it.tag != null }
 
     fun showCall(status: CallStatus, settings: Settings) {

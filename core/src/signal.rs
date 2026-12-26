@@ -139,8 +139,8 @@ pub fn start_session(connection: &Connection, contact: i64, card: &Card) -> Resu
     finish(initiate_session(
         &address_of(contact),
         &own_address(),
-        &mut SignalStore(connection),
-        &mut SignalStore(connection),
+        &mut SignalStore(connection, contact),
+        &mut SignalStore(connection, contact),
         &bundle,
         SystemTime::now(),
         &mut random(),
@@ -149,7 +149,8 @@ pub fn start_session(connection: &Connection, contact: i64, card: &Card) -> Resu
 }
 
 pub fn carries_handshake(connection: &Connection, contact: i64) -> Result<bool> {
-    let session = finish(SignalStore(connection).load_session(&address_of(contact)))?;
+    let session =
+        finish(SignalStore(connection, contact).load_session(&address_of(contact)))?;
     let session = session.ok_or(Error::NotConnected)?;
     Ok(session.get_kyber_ciphertext()?.is_some())
 }
@@ -159,9 +160,11 @@ pub fn encrypt(connection: &Connection, contact: i64, plain: &[u8]) -> Result<Ve
         plain,
         &address_of(contact),
         &own_address(),
-        &mut SignalStore(connection),
-        &mut SignalStore(connection),
-        SystemTime::now(),
+        &mut SignalStore(connection, contact),
+        &mut SignalStore(connection, contact),
+        // Unanswered sessions would otherwise expire after 30 days, and one silent
+        // contact could then block messages to whole groups and the removal of devices.
+        SystemTime::UNIX_EPOCH,
         &mut random(),
     ))?;
     require_post_quantum(connection, contact)?;
@@ -184,11 +187,11 @@ pub fn decrypt(connection: &Connection, contact: i64, sealed: &[u8]) -> Result<V
         &message,
         &address_of(contact),
         &own_address(),
-        &mut SignalStore(connection),
-        &mut SignalStore(connection),
-        &mut SignalStore(connection),
-        &SignalStore(connection),
-        &mut SignalStore(connection),
+        &mut SignalStore(connection, contact),
+        &mut SignalStore(connection, contact),
+        &mut SignalStore(connection, contact),
+        &SignalStore(connection, contact),
+        &mut SignalStore(connection, contact),
         &mut random(),
     ))?;
     require_post_quantum(connection, contact)?;
@@ -216,7 +219,8 @@ pub fn safety_number(own: &[Vec<u8>], other: &[Vec<u8>]) -> Result<String> {
 
 // Checked in both directions, so no contact can downgrade a session.
 fn require_post_quantum(connection: &Connection, contact: i64) -> Result<()> {
-    let session = finish(SignalStore(connection).load_session(&address_of(contact)))?;
+    let session =
+        finish(SignalStore(connection, contact).load_session(&address_of(contact)))?;
     let requirements = SessionUsabilityRequirements::EstablishedWithPqxdh
         | SessionUsabilityRequirements::Spqr;
     let is_usable = session.is_some_and(|session| {
@@ -255,14 +259,14 @@ fn registration(connection: &Connection) -> Result<u32> {
     ))
 }
 
-struct SignalStore<'a>(&'a Connection);
+struct SignalStore<'a>(&'a Connection, i64);
 
 impl SignalStore<'_> {
     fn pre_key(&self, kind: &str, id: u32) -> SignalResult<Option<Vec<u8>>> {
         self.0
             .query_row(
-                "SELECT record FROM pre_keys WHERE kind = ? AND id = ?",
-                params![kind, id],
+                "SELECT record FROM pre_keys WHERE kind = ? AND id = ? AND contact = ?",
+                params![kind, id, self.1],
                 |row| row.get(0),
             )
             .optional()

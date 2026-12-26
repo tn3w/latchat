@@ -55,8 +55,24 @@
 
         <activity
             android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            tools:node="remove" />
+
+        <activity
+            android:name=".ScannerActivity"
+            android:exported="false"
             android:screenOrientation="fullSensor"
-            tools:replace="screenOrientation" />
+            android:theme="@style/zxing_CaptureTheme" />
+
+        <!-- Would ask an app of Google for a font at every start. -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            tools:ignore="MissingClass"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.emoji2.text.EmojiCompatInitializer"
+                tools:node="remove" />
+        </provider>
 
         <service
             android:name=".ConnectionService"

@@ -131,6 +131,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.2",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -695,6 +696,7 @@ dependencies = [
  "cipher 0.5.3",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -707,6 +709,7 @@ dependencies = [
  "chacha20",
  "cipher 0.5.3",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]

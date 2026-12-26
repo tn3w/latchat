@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -39,7 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val MIN_PASSWORD_LENGTH = 6
+private const val MIN_PASSWORD_LENGTH = 10
 private val LOCK_MINUTES = listOf(0, 1, 5, 30)
 
 @Composable
@@ -179,12 +178,11 @@ private fun ConfirmPassword(onCancel: () -> Unit, onConfirmed: () -> Unit) {
         Unit
     }
 
-    AlertDialog(
-        onDismissRequest = onCancel,
-        title = { Text(stringResource(R.string.confirm_password)) },
+    Question(
+        onDismiss = onCancel,
+        title = R.string.confirm_password,
         text = { PasswordField(password, R.string.password, isWrong, check) },
-        dismissButton = { LabelButton(R.string.cancel, onClick = onCancel) },
-        confirmButton = { LabelButton(R.string.confirm, onClick = check) },
+        answer = { LabelButton(R.string.confirm, onClick = check) },
     )
 }
 
@@ -257,9 +255,9 @@ private fun NewPassword(onCancel: () -> Unit, onChosen: (String) -> Unit) {
     val isValid = chosen.length >= MIN_PASSWORD_LENGTH && chosen == "${repeated.text}"
     val save = { if (isValid) onChosen(chosen) }
 
-    AlertDialog(
-        onDismissRequest = onCancel,
-        title = { Text(stringResource(R.string.new_password)) },
+    Question(
+        onDismiss = onCancel,
+        title = R.string.new_password,
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -270,14 +268,18 @@ private fun NewPassword(onCancel: () -> Unit, onChosen: (String) -> Unit) {
                 Text(stringResource(R.string.password_warning))
             }
         },
-        dismissButton = { LabelButton(R.string.cancel, onClick = onCancel) },
-        confirmButton = { LabelButton(R.string.save, isValid, save) },
+        answer = { LabelButton(R.string.save, isValid, save) },
     )
 }
 
 @Composable
 private fun LockDelay(application: LatchatApplication) {
+    val confirm = rememberConfirmation()
     var chosen by remember { mutableIntStateOf(application.lockMinutes) }
+    val choose: (Int) -> Unit = {
+        application.lockMinutes = it
+        chosen = it
+    }
     Section(R.string.lock_after) {
         for (minutes in LOCK_MINUTES) {
             val label = if (minutes == 0) {
@@ -286,8 +288,7 @@ private fun LockDelay(application: LatchatApplication) {
                 stringResource(R.string.minutes, minutes)
             }
             Choice(label, chosen == minutes) {
-                application.lockMinutes = minutes
-                chosen = minutes
+                if (minutes > chosen) confirm { choose(minutes) } else choose(minutes)
             }
         }
     }

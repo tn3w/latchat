@@ -22,7 +22,7 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 | --- | --- |
 | Phone network, ISP, state | HTTPS to the website of a WebTunnel bridge, in frames of one size at random intervals that do not depend on your messages |
 | Bridge | Your IP address and that you use Tor, not what for |
-| Server | Random mailbox addresses and sealed blobs of 4 KiB. It can tell which mailboxes one client reads, and when that client is online |
+| Server | Random mailbox addresses and sealed blobs of 4 KiB. It can tell which mailboxes one client reads, and when that client is online. After several interruptions it can also link the mailboxes that the client writes to |
 | Contact | Your name, your messages and roughly when you are online, not your IP address |
 
 - **Contacts** meet through invites that work once and name the key of the inviter. Nothing
@@ -44,12 +44,13 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
   a phone a moment and gains little from graphics cards or special chips. The price doubles
   with every eighth of the server that is full. The app solves puzzles in advance.
   Calls and servers on phones ask for no puzzles, as only contacts know their addresses.
+  They accept few visits per second and turn away everybody without a mailbox there.
 - **The phone** keeps everything in an SQLCipher database. Its key is in the Android keystore
   and can be locked with a password (Argon2id), a fingerprint or the screen lock.
 - **Pictures and videos** are always encoded again before sending, which shrinks them and
   removes the location and other metadata. Audio is encoded again above 1 MB. Other files
-  are sent unchanged and can have up to 1 MB. Received media is only opened when you tap it,
-  and pictures are decoded by memory-safe code.
+  are sent unchanged and can have up to 1 MB. Received media is only opened when you tap
+  it. Pictures are decoded by memory-safe code, videos and sound only by software decoders.
 
 ## Settings
 
@@ -83,7 +84,17 @@ can see when it exchanges messages.
 - Free WebTunnel bridges are often slow. Calls then lose some sound, and connecting can take
   half a minute.
 - Somebody who watches both ends for long can still notice when a client is online, transfers
-  a large file or is in a call.
+  a large file or is in a call. The pace also shows the network and the server when the
+  app is open.
+- Members of a group see each other's delivery receipts and can thereby test who is
+  online, also after one of them deleted the other as a contact.
+- Writing to a contact who hosts a hidden service sends extra frames. The regular visits
+  there while an invite is open do so too.
+- Filling the shared server for a week costs an attacker about 60 processor hours. Nothing
+  is lost then, but new messages wait until there is room.
+- Whoever knows the address of a hidden service on a phone can keep others from reaching
+  it. Contacts you delete still know it; host a new one and remove the old one.
+- Members of a group choose their own names. Compare the safety number in the member list.
 - Cover traffic costs about 70 MB per hour each way with the app open and 100 MB per day
   in the background.
 - Files are slow, because a faster pace would reveal them: 300 KB take about 40 seconds and
@@ -116,7 +127,17 @@ cd android && ./gradlew assembleDebug
 ```
 
 To run your own server, start `cargo run --release -p latchat-server`, point a Tor onion
-service with port 80 at it and add its address under Settings → Servers.
+service with port 80 at it and add its address under Settings → Servers. These lines in
+the `torrc` keep strangers from exhausting its connections:
+
+```
+HiddenServiceMaxStreams 4
+HiddenServiceMaxStreamsCloseCircuit 1
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServicePoWDefensesEnabled 1
+```
+
+Also allow the server and Tor many open files, for example 20,000.
 
 ## License
 

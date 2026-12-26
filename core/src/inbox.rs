@@ -20,9 +20,13 @@ use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
 const IDENTITY_SIZE: usize = 33;
 const MAX_UNFINISHED_MESSAGES: i64 = 32;
 const MAX_EARLY_MESSAGES: i64 = 16;
+// Shorter ones would delete messages before anybody could read them.
+const MIN_TIMER: u32 = 30;
 
+#[derive(PartialEq)]
 pub enum Event {
     Changed,
+    Repeated,
     Message {
         conversation: i64,
         sender: String,
@@ -70,7 +74,7 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Even
         )?;
     }
     if is_duplicate {
-        return Ok(Vec::new());
+        return Ok(vec![Event::Repeated]);
     }
     let plain = decrypted?;
     isolate(connection, || {
@@ -159,13 +163,20 @@ fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
 
 fn require_limits(content: &Content) -> Result<()> {
     let is_within = match content {
-        Content::Text { text, file, .. } => {
+        Content::Text {
+            text, file, timer, ..
+        } => {
             let size = file.as_ref().map_or(0, |file| file.bytes.len());
-            text.len() <= MAX_TEXT_SIZE && size <= MAX_FILE_SIZE
+            text.len() <= MAX_TEXT_SIZE && size <= MAX_FILE_SIZE && is_timer(*timer)
         }
+        Content::Timer { seconds, .. } => is_timer(*seconds),
+        Content::InviteContact {
+            conversation: Some(conversation),
+            ..
+        } => is_timer(conversation.timer),
         Content::Receipt { hashes, .. } => hashes.len() <= MAX_ENTRIES,
         Content::Read { messages, .. } => messages.len() <= MAX_ENTRIES,
-        Content::Group { members, .. } => {
+        Content::Group { members, timer, .. } => {
             let identities: HashSet<&[u8]> = members
                 .iter()
                 .map(|member| member.identity.as_slice())
@@ -173,11 +184,16 @@ fn require_limits(content: &Content) -> Result<()> {
             identities.len() == members.len()
                 && members.len() <= groups::MAX_LISTED_MEMBERS
                 && identities.iter().all(|identity| is_identity(identity))
+                && is_timer(*timer)
         }
         Content::JoinDevice(device) => is_identity(&device.identity),
         _ => true,
     };
     is_within.then_some(()).ok_or(Error::TooLarge)
+}
+
+fn is_timer(seconds: u32) -> bool {
+    seconds == 0 || seconds >= MIN_TIMER
 }
 
 fn is_identity(identity: &[u8]) -> bool {
@@ -360,11 +376,8 @@ fn apply(
                 is_hidden: false,
                 timer,
             };
-            let is_allowed = contact.is_own_device()
-                || !settings(connection)?.lockdown
-                || groups::find(connection, &group)?.is_some()
-                || is_verified(connection, contact.conversation)?;
-            if is_allowed && is_newest(&group)? {
+            let is_known = groups::find(connection, &group)?.is_some();
+            if (is_known || may_open_group(connection, &contact)?) && is_newest(&group)? {
                 groups::receive_update(connection, &contact, &conversation, &members)?;
             }
         }
@@ -434,6 +447,17 @@ fn apply(
         }
     }
     Ok(Some(Event::Changed))
+}
+
+fn may_open_group(connection: &Connection, sender: &Contact) -> Result<bool> {
+    let Some(conversation) = sender.conversation else {
+        return Ok(true);
+    };
+    // Deleted contacts must not be able to return with a new group.
+    if shared_conversation(connection, conversation)?.is_hidden {
+        return Ok(false);
+    }
+    Ok(!settings(connection)?.lockdown || is_verified(connection, sender.conversation)?)
 }
 
 fn locate(
@@ -522,12 +546,19 @@ fn store(
     } else {
         received.text
     };
+    let is_group = groups::get(connection, received.conversation)?.is_some();
+    let sender_name = if is_group && !is_own {
+        groups::member_name(connection, received.conversation, sender)?
+    } else {
+        sender.name.clone()
+    };
     let is_new = store_message(
         connection,
         &NewMessage {
             conversation: received.conversation,
             identifier: received.identifier,
             sender: (!is_own).then_some(sender),
+            sender_name: &sender_name,
             text: &text,
             mime: received.file.as_ref().map(recognized_type),
             file: received.file.as_ref().map(|file| file.bytes.as_slice()),
@@ -539,9 +570,9 @@ fn store(
     if is_own {
         return Ok(Some(Event::Changed));
     }
-    Ok(is_new.then(|| Event::Message {
+    Ok(is_new.then_some(Event::Message {
         conversation: received.conversation,
-        sender: sender.name.clone(),
+        sender: sender_name,
         text,
     }))
 }

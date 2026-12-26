@@ -1,9 +1,11 @@
 package dev.tn3w.latchat
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
@@ -49,15 +51,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // Overlays of other apps could catch taps and passwords.
-            window.setHideOverlayWindows(true)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // Keeps spyware with accessibility access from reading chats and passwords.
-            window.decorView
-                .setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
-        }
+        window.protect()
         if (savedInstanceState == null) opened.value = intent
         setContent { Theme { Surface { Protected { App(opened) } } } }
     }
@@ -75,6 +69,17 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         latchat.leaveForeground()
         super.onStop()
+    }
+}
+
+fun Window.protect() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // Overlays of other apps could catch taps and passwords.
+        setHideOverlayWindows(true)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        // Keeps spyware with accessibility access from reading chats and passwords.
+        decorView.setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
     }
 }
 
@@ -168,7 +173,9 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
         val invite = intent?.dataString
         opened.value = null
         if (conversation != 0L) navigation.navigate("chat/$conversation")
-        if (invite != null) navigation.navigate("invite?received=$invite")
+        if (invite != null) {
+            navigation.navigate("invite?received=${Uri.encode(invite)}")
+        }
     }
 
     Screens(navigation)

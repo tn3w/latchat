@@ -13,7 +13,7 @@ use arti_client::{
 };
 use async_trait::async_trait;
 use futures::future::select_ok;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, future};
 use safelog::DisplayRedacted;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -23,7 +23,7 @@ use tor_config::{ExplicitOrAuto, Reconfigure};
 use tor_guardmgr::{ExternalActivity, VanguardMode};
 use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
 use tor_hsservice::config::{OnionServiceConfigBuilder, TokenBucketConfig};
-use tor_hsservice::{RunningOnionService, handle_rend_requests};
+use tor_hsservice::{RendRequest, RunningOnionService};
 use tor_keymgr::config::ArtiKeystoreKind;
 use tor_llcrypto::pk::ed25519::{ExpandedKeypair, Keypair};
 use tor_proto::stream::IncomingStreamRequest;
@@ -44,9 +44,11 @@ const DEAD_BRIDGE_TIMEOUT: Duration = Duration::from_secs(20);
 const SLOW_BRIDGE_TIMEOUT: Duration = Duration::from_secs(60);
 const BRIDGE_REACHED_PERCENT: u32 = 15;
 // Limits replace puzzles, which services on phones do not ask for.
-const VISITS_PER_SECOND: u32 = 10;
-const MAX_VISITS_AT_ONCE: u32 = 50;
-const MAX_STREAMS_PER_VISIT: u32 = 4;
+const VISITS_PER_SECOND: u32 = 1;
+const MAX_VISITS_AT_ONCE: u32 = 20;
+const MAX_STREAMS_PER_VISIT: u32 = 1;
+const MAX_OPENING_VISITS: usize = 256;
+const VISIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
@@ -134,6 +136,8 @@ fn is_peer_offline(error: &arti_client::Error) -> bool {
         ErrorKind::OnionServiceNotFound
             | ErrorKind::OnionServiceNotRunning
             | ErrorKind::OnionServiceConnectionFailed
+            // The service has not come to the meeting point in time.
+            | ErrorKind::RemoteNetworkTimeout
     )
 }
 
@@ -212,22 +216,31 @@ impl Dialer for Tor {
             .launch_onion_service_with_hsid(config, keypair(seed))?
             .ok_or(Error::Offline)?;
 
-        let streams = handle_rend_requests(requests).filter_map(|request| async {
-            let IncomingStreamRequest::Begin(begin) = request.request() else {
-                return None;
-            };
-            if begin.port().get() != PORT {
-                return None;
-            }
-            let stream = request.accept(Connected::new_empty()).await.ok()?;
-            Some(Box::new(stream) as Box<dyn Connection>)
-        });
+        let streams = requests
+            .map(|visit| async {
+                // Silent visitors must not hold circuits.
+                timeout(VISIT_TIMEOUT, receive_visit(visit)).await.ok()?
+            })
+            .buffer_unordered(MAX_OPENING_VISITS)
+            .filter_map(future::ready);
         Ok(OnionService {
             address: address_of(seed),
             streams: Box::pin(streams),
             _service: Some(service),
         })
     }
+}
+
+async fn receive_visit(visit: RendRequest) -> Option<Box<dyn Connection>> {
+    let request = visit.accept().await.ok()?.next().await?;
+    let IncomingStreamRequest::Begin(begin) = request.request() else {
+        return None;
+    };
+    if begin.port().get() != PORT {
+        return None;
+    }
+    let stream = request.accept(Connected::new_empty()).await.ok()?;
+    Some(Box::new(stream))
 }
 
 async fn bootstrap(

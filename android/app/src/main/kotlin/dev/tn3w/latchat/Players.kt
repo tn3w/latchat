@@ -1,10 +1,12 @@
+@file:OptIn(UnstableApi::class)
+
 package dev.tn3w.latchat
 
+import android.content.Context
 import android.graphics.Bitmap
-import android.media.MediaDataSource
-import android.media.MediaMetadataRetriever
-import android.media.MediaPlayer
+import android.net.Uri
 import android.text.format.DateUtils
+import androidx.annotation.OptIn
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -39,9 +41,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +60,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.createBitmap
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ByteArrayDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import java.nio.ByteBuffer
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.Dispatchers
@@ -65,20 +78,6 @@ import uniffi.latchat.Latchat
 import uniffi.latchat.LatchatException
 import uniffi.latchat.StoredMessage
 import uniffi.latchat.decodePicture
-
-private class BytesSource(private val bytes: ByteArray) : MediaDataSource() {
-    override fun getSize() = bytes.size.toLong()
-
-    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (position >= bytes.size) return -1
-        val start = position.toInt()
-        val length = minOf(size, bytes.size - start)
-        bytes.copyInto(buffer, offset, start, start + length)
-        return length
-    }
-
-    override fun close() = Unit
-}
 
 private val MAX_PREVIEW_HEIGHT = 400.dp
 
@@ -101,16 +100,35 @@ private fun rememberBitmap(id: Long, decode: (ByteArray) -> Bitmap?): State<Bitm
 }
 
 @Composable
-private fun rememberPlayer(id: Long): State<MediaPlayer?> {
-    val core = LocalContext.current.latchat.core
+private fun rememberPlayer(id: Long): State<ExoPlayer?> {
+    val context = LocalContext.current
     return produceState(null, id) {
-        val bytes = core.read(id) ?: return@produceState
-        val opened = MediaPlayer()
-        opened.setDataSource(BytesSource(bytes))
-        opened.setOnPreparedListener { value = opened }
-        opened.prepareAsync()
+        val bytes = context.latchat.core.read(id) ?: return@produceState
+        val opened = context.openPlayer(bytes)
+        opened.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) value = opened
+            }
+        })
+        opened.prepare()
         awaitDispose(opened::release)
     }
+}
+
+private fun Context.openPlayer(bytes: ByteArray): ExoPlayer {
+    // The decoders of phone makers run with more rights and are attacked more often.
+    val softwareOnly = MediaCodecSelector { type, isSecure, isTunneling ->
+        MediaCodecSelector.DEFAULT.getDecoderInfos(type, isSecure, isTunneling)
+            .filter { it.softwareOnly }
+    }
+    val renderers = DefaultRenderersFactory(this).setMediaCodecSelector(softwareOnly)
+    val source = ProgressiveMediaSource.Factory { ByteArrayDataSource(bytes) }
+        .createMediaSource(MediaItem.fromUri(Uri.EMPTY))
+    return ExoPlayer.Builder(this, renderers)
+        // Android would otherwise collect statistics about what is played.
+        .setUsePlatformDiagnostics(false)
+        .build()
+        .apply { setMediaSource(source) }
 }
 
 @Composable
@@ -120,6 +138,7 @@ private fun Fullscreen(onClose: () -> Unit, content: @Composable () -> Unit) {
         decorFitsSystemWindows = false,
     )
     Dialog(onClose, edgeToEdge) {
+        ProtectDialog()
         Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
             content()
             IconButton(onClose, Modifier.align(Alignment.TopEnd).safeDrawingPadding()) {
@@ -170,14 +189,16 @@ fun AudioPlayer(message: StoredMessage, modifier: Modifier = Modifier) {
 
     LaunchedEffect(open, isPlaying) {
         if (!isPlaying) {
-            if (open.isPlaying) open.pause()
+            open.pause()
             return@LaunchedEffect
         }
-        open.start()
-        while (open.isPlaying) {
+        open.play()
+        while (open.playbackState != Player.STATE_ENDED) {
             position.value = open.currentPosition.toFloat()
             delay(100.milliseconds)
         }
+        open.pause()
+        open.seekTo(0)
         position.value = 0f
         playingMessage = null
     }
@@ -191,10 +212,10 @@ fun AudioPlayer(message: StoredMessage, modifier: Modifier = Modifier) {
             val label = if (isPlaying) R.string.pause else R.string.play
             Icon(icon, stringResource(label))
         }
-        Progress(position, Modifier.weight(1f)) { open.seekTo(it.toInt()) }
-        val shown = if (position.value > 0f) position.value.toInt() else open.duration
+        Progress(position, Modifier.weight(1f)) { open.seekTo(it.toLong()) }
+        val shown = if (position.value > 0f) position.value.toLong() else open.duration
         Text(
-            DateUtils.formatElapsedTime(shown / 1000L),
+            DateUtils.formatElapsedTime(shown / 1000),
             style = MaterialTheme.typography.labelLarge,
         )
     }
@@ -230,19 +251,15 @@ private fun Progress(state: SliderState, modifier: Modifier, onSeek: (Float) -> 
 @Composable
 fun VideoPlayer(message: StoredMessage) {
     var isOpen by remember { mutableStateOf(false) }
-    val preview by rememberBitmap(message.id, ::decodeFirstFrame)
     Box(
-        Modifier.clip(MaterialTheme.shapes.medium).clickable { isOpen = true },
+        Modifier
+            .clip(MaterialTheme.shapes.medium)
+            .clickable { isOpen = true }
+            .fillMaxWidth()
+            .aspectRatio(16f / 9)
+            .background(Color.Black),
         Alignment.Center,
     ) {
-        preview?.let {
-            Image(
-                it.asImageBitmap(),
-                null,
-                Modifier.fillMaxWidth().heightIn(max = MAX_PREVIEW_HEIGHT),
-                contentScale = ContentScale.Fit,
-            )
-        }
         Icon(
             Icons.Default.PlayCircle,
             stringResource(R.string.play),
@@ -253,32 +270,31 @@ fun VideoPlayer(message: StoredMessage) {
     if (isOpen) FullscreenVideo(message.id) { isOpen = false }
 }
 
-private fun decodeFirstFrame(bytes: ByteArray): Bitmap? =
-    try {
-        MediaMetadataRetriever().use { retriever ->
-            retriever.setDataSource(BytesSource(bytes))
-            retriever.frameAtTime
-        }
-    } catch (_: RuntimeException) {
-        null
-    }
-
 @Composable
 private fun FullscreenVideo(id: Long, onClose: () -> Unit) {
     val player by rememberPlayer(id)
+    var ratio by remember { mutableFloatStateOf(1f) }
+    val close by rememberUpdatedState(onClose)
     Fullscreen(onClose) {
-        val open = player?.takeIf { it.videoHeight > 0 } ?: return@Fullscreen
+        val open = player ?: return@Fullscreen
         DisposableEffect(open) {
-            open.setOnCompletionListener { onClose() }
-            onDispose { open.setOnCompletionListener(null) }
+            val listener = object : Player.Listener {
+                override fun onVideoSizeChanged(size: VideoSize) {
+                    if (size.height > 0) ratio = size.width.toFloat() / size.height
+                }
+
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_ENDED) close()
+                }
+            }
+            open.addListener(listener)
+            onDispose { open.removeListener(listener) }
         }
-        AndroidExternalSurface(
-            Modifier.aspectRatio(open.videoWidth.toFloat() / open.videoHeight),
-            isSecure = hidesScreen(),
-        ) {
+        AndroidExternalSurface(Modifier.aspectRatio(ratio), isSecure = hidesScreen()) {
             onSurface { surface, _, _ ->
-                open.setSurface(surface)
-                open.start()
+                open.setVideoSurface(surface)
+                open.play()
+                surface.onDestroyed { open.clearVideoSurface(surface) }
             }
         }
     }

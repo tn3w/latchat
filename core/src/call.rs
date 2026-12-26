@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use futures::StreamExt;
@@ -20,6 +21,8 @@ use crate::{
 };
 
 const MAX_OFFER_AGE: u64 = 2 * 60 * 1000;
+// Without a pause, a caller could keep the call screen in front of the app.
+const DECLINED_PAUSE: Duration = Duration::from_secs(60);
 const RING_TIMEOUT: Duration = Duration::from_secs(90);
 const REDIAL_DELAY: Duration = Duration::from_secs(1);
 const VOICE_INTERVAL: Duration = Duration::from_millis(60);
@@ -65,6 +68,12 @@ impl Core {
             .expect("no code panics while it holds the host")
     }
 
+    fn declined_calls(&self) -> MutexGuard<'_, HashMap<i64, Instant>> {
+        self.declined_calls
+            .lock()
+            .expect("no code panics while it holds the declined calls")
+    }
+
     pub fn is_talking(&self) -> bool {
         self.call()
             .as_ref()
@@ -89,12 +98,12 @@ impl Core {
                 None => Host::open(&*dialer).await?,
             };
             core.tell(conversation, &Content::Call(host.offer(id, video)))?;
-            core.set_call_state(CallState::Ringing);
+            core.set_call_state(id, CallState::Ringing);
 
             let stream = host.wait_for_answer().await?;
             // Stops the ringing on the other devices of the contact.
             core.tell(conversation, &Content::CallAnswered { call: id })?;
-            core.set_call_state(CallState::Connected);
+            core.set_call_state(id, CallState::Connected);
             talk(stream, video, outgoing, core.listener.clone()).await
         });
         Ok(())
@@ -117,21 +126,28 @@ impl Core {
 
         let core = self.clone();
         self.run_call(offer.call, async move {
-            core.set_call_state(CallState::Connecting);
+            core.set_call_state(offer.call, CallState::Connecting);
             let reached = reaching.join_next().await.ok_or(Error::Offline)?;
             let stream = reached.map_err(|_| Error::Offline)??;
             let stream = connect(stream, offer.certificate, &offer.token).await?;
-            core.set_call_state(CallState::Connected);
+            core.set_call_state(offer.call, CallState::Connected);
             talk(stream, offer.video, outgoing, core.listener.clone()).await
         });
         Ok(())
     }
 
     pub fn end_call(&self) {
-        let id = self.call().as_ref().map(|call| call.id);
-        if let Some(id) = id {
-            self.finish_call(id, true);
+        let current = self
+            .call()
+            .as_ref()
+            .map(|call| (call.id, call.status.conversation, call.incoming.is_some()));
+        let Some((id, conversation, is_declined)) = current else {
+            return;
+        };
+        if is_declined {
+            self.declined_calls().insert(conversation, Instant::now());
         }
+        self.finish_call(id, true);
     }
 
     pub fn send_media(&self, media: Media) -> bool {
@@ -147,7 +163,11 @@ impl Core {
         offer: CallOffer,
         is_trusted: bool,
     ) {
-        if now().abs_diff(sent_at) > MAX_OFFER_AGE {
+        let is_declined = self
+            .declined_calls()
+            .get(&conversation)
+            .is_some_and(|declined_at| declined_at.elapsed() < DECLINED_PAUSE);
+        if is_declined || now().abs_diff(sent_at) > MAX_OFFER_AGE {
             return;
         }
 
@@ -262,11 +282,13 @@ impl Core {
         }
     }
 
-    fn set_call_state(&self, state: CallState) {
-        let status = self.call().as_mut().map(|call| {
+    fn set_call_state(&self, id: Identifier, state: CallState) {
+        let mut call = self.call();
+        let status = call.as_mut().filter(|call| call.id == id).map(|call| {
             call.status.state = state;
             call.status.clone()
         });
+        drop(call);
         if let Some(status) = status {
             self.listener.call_changed(status);
         }
@@ -276,6 +298,9 @@ impl Core {
         let Some(call) = self.call().take_if(|call| call.id == id) else {
             return;
         };
+        if let Some(task) = call.task {
+            task.abort();
+        }
         if tells_contact {
             let _ = self.tell(call.status.conversation, &Content::EndCall { call: id });
         }
@@ -284,9 +309,6 @@ impl Core {
             ..call.status
         };
         self.listener.call_changed(status);
-        if let Some(task) = call.task {
-            task.abort();
-        }
     }
 }
 

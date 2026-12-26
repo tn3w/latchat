@@ -20,7 +20,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
@@ -188,6 +188,7 @@ pub struct Device {
 pub struct StoredMessage {
     pub id: i64,
     pub sender: Option<String>,
+    pub author: String,
     pub text: String,
     pub mime: Option<String>,
     pub notice: Option<Notice>,
@@ -241,6 +242,7 @@ struct Core {
     mailboxes: Mutex<HashMap<String, Arc<Mailboxes>>>,
     call: Mutex<Option<ActiveCall>>,
     call_host: Mutex<Option<Host>>,
+    declined_calls: Mutex<HashMap<i64, Instant>>,
 }
 
 struct Network {
@@ -278,6 +280,7 @@ impl Latchat {
             mailboxes: Mutex::default(),
             call: Mutex::default(),
             call_host: Mutex::default(),
+            declined_calls: Mutex::default(),
         });
         let cleaned = Arc::downgrade(&core);
         thread::spawn(move || clean_regularly(&cleaned));
@@ -495,8 +498,8 @@ impl Latchat {
         })
     }
 
-    pub fn messages(&self, conversation: i64) -> Result<Vec<StoredMessage>> {
-        self.read(|connection| database::messages(connection, conversation))
+    pub fn messages(&self, conversation: i64, count: u32) -> Result<Vec<StoredMessage>> {
+        self.read(|connection| database::messages(connection, conversation, count))
     }
 
     pub fn mark_read(&self, conversation: i64) -> Result<()> {
@@ -583,6 +586,13 @@ impl Latchat {
 
     pub fn group_members(&self, group: i64) -> Result<Vec<GroupMember>> {
         self.read(|connection| database::group_members(connection, group))
+    }
+
+    pub fn member_number(&self, group: i64, contact: i64) -> Result<String> {
+        self.read(|connection| {
+            let member = groups::identities_of(connection, group, contact)?;
+            signal::safety_number(&own_identities(connection)?, &member)
+        })
     }
 
     pub fn safety_number(&self, conversation: i64) -> Result<String> {
@@ -721,6 +731,7 @@ impl Latchat {
                 conversation,
                 identifier,
                 sender: None,
+                sender_name: "",
                 text: &text,
                 mime: file.as_ref().map(|file| file.mime.as_str()),
                 file: file.as_ref().map(|file| file.bytes.as_slice()),
@@ -825,16 +836,21 @@ impl Core {
         dialer.use_bridges(&bridges)
     }
 
-    fn receive(self: &Arc<Self>, contact: i64, blob: &[u8]) -> Result<()> {
+    fn receive(self: &Arc<Self>, contact: i64, blob: &[u8]) -> Result<bool> {
         let events = self
             .database
             .transact(|connection| inbox::receive(connection, contact, blob))?;
-        events.into_iter().try_for_each(|event| self.handle(event))
+        let is_new = !events.contains(&Event::Repeated);
+        for event in events {
+            self.handle(event)?;
+        }
+        Ok(is_new)
     }
 
     fn handle(self: &Arc<Self>, event: Event) -> Result<()> {
         match event {
             Event::Changed => self.listener.data_changed(),
+            Event::Repeated => {}
             Event::Message {
                 conversation,
                 sender,

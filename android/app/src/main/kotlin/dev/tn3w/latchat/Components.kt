@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,12 +40,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -152,9 +155,9 @@ fun <T> Selection(
         Text(stringResource(title))
     }
     if (!isOpen) return
-    AlertDialog(
-        onDismissRequest = { isOpen = false },
-        title = { Text(stringResource(title)) },
+    Question(
+        onDismiss = { isOpen = false },
+        title = title,
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 for ((value, name) in choices) {
@@ -165,7 +168,7 @@ fun <T> Selection(
                 }
             }
         },
-        confirmButton = { LabelButton(R.string.cancel) { isOpen = false } },
+        answer = {},
     )
 }
 
@@ -222,10 +225,35 @@ fun QuestionButton(label: Int, question: Int, answer: Int, onConfirmed: () -> Un
         Text(stringResource(label), color = MaterialTheme.colorScheme.error)
     }
     if (!isAsking) return
-    AlertDialog(
-        onDismissRequest = { isAsking = false },
+    Question(
+        onDismiss = { isAsking = false },
         text = { Text(stringResource(question)) },
-        dismissButton = { LabelButton(R.string.cancel) { isAsking = false } },
-        confirmButton = { LabelButton(answer, onClick = onConfirmed) },
+        answer = { LabelButton(answer, onClick = onConfirmed) },
     )
+}
+
+@Composable
+fun Question(
+    onDismiss: () -> Unit,
+    text: @Composable () -> Unit,
+    answer: @Composable () -> Unit,
+    title: Int? = null,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = title?.let { { Text(stringResource(it)) } },
+        text = {
+            ProtectDialog()
+            text()
+        },
+        dismissButton = { LabelButton(R.string.cancel, onClick = onDismiss) },
+        confirmButton = answer,
+    )
+}
+
+@Composable
+fun ProtectDialog() {
+    // A dialog has a window of its own, which does not inherit the protection.
+    val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+    SideEffect { window?.protect() }
 }

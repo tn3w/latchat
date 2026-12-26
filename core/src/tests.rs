@@ -10,7 +10,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::content::{CallOffer, Content, Identifier, MAX_TEXT_SIZE, Member};
+use crate::content::{
+    CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member, Standing,
+};
+use crate::groups;
 use crate::invite::Invite;
 use crate::relay::Pace;
 use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService};
@@ -261,7 +264,7 @@ impl Phone {
     }
 
     fn states(&self, conversation: i64) -> Vec<MessageState> {
-        let messages = self.app.messages(conversation).unwrap();
+        let messages = self.app.messages(conversation, 100).unwrap();
         messages
             .into_iter()
             .filter(|message| message.notice.is_none())
@@ -292,7 +295,7 @@ impl Phone {
     }
 
     fn texts(&self, conversation: i64) -> Vec<String> {
-        let messages = self.app.messages(conversation).unwrap();
+        let messages = self.app.messages(conversation, 100).unwrap();
         messages
             .into_iter()
             .filter(|message| message.notice.is_none())
@@ -301,7 +304,7 @@ impl Phone {
     }
 
     fn is_delivered(&self, conversation: i64) -> bool {
-        let messages = self.app.messages(conversation).unwrap();
+        let messages = self.app.messages(conversation, 100).unwrap();
         messages.iter().all(|message| {
             matches!(
                 message.state,
@@ -398,7 +401,7 @@ async fn contacts_exchange_texts_and_files() {
     })
     .await;
 
-    let received = alice.app.messages(to_bob).unwrap();
+    let received = alice.app.messages(to_bob, 100).unwrap();
     let received = received
         .iter()
         .find(|message| message.mime.is_some())
@@ -424,7 +427,7 @@ async fn messages_survive_a_server_that_forgets_everything() {
         .send_text(to_bob, "Are you there?".into())
         .unwrap();
     eventually("the server has the message", || {
-        let messages = alice.app.messages(to_bob).unwrap();
+        let messages = alice.app.messages(to_bob, 100).unwrap();
         messages[0].state == MessageState::Sent
     })
     .await;
@@ -654,7 +657,7 @@ async fn a_removed_device_loses_everything() {
     .await;
     let notices: Vec<Notice> = bob
         .app
-        .messages(to_alice)
+        .messages(to_alice, 100)
         .unwrap()
         .into_iter()
         .filter_map(|message| message.notice)
@@ -711,17 +714,19 @@ async fn messages_disappear_on_both_sides() {
     let server = Server::start();
     let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
 
-    alice.app.set_timer(to_bob, 1).unwrap();
+    alice.app.set_timer(to_bob, 30).unwrap();
     alice.app.send_text(to_bob, "Burn this".into()).unwrap();
     eventually("the message arrives", || !bob.texts(to_alice).is_empty()).await;
-    assert_eq!(bob.app.conversations().unwrap()[0].timer, 1);
+    assert_eq!(bob.app.conversations().unwrap()[0].timer, 30);
 
-    sleep(Duration::from_millis(1200)).await;
+    let pass_time = "UPDATE messages SET expires_at = expires_at - 30000";
+    run_sql(&alice, pass_time);
+    run_sql(&bob, pass_time);
     assert!(alice.texts(to_bob).is_empty());
     assert_eq!(bob.texts(to_alice), ["Burn this"]);
 
     bob.app.mark_read(to_alice).unwrap();
-    sleep(Duration::from_millis(1200)).await;
+    run_sql(&bob, pass_time);
     assert!(bob.texts(to_alice).is_empty());
 }
 
@@ -993,4 +998,189 @@ async fn mailbox_secrets_are_renewed() {
         alice.texts(to_bob).len() == 2 && bob.texts(to_alice).len() == 2
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn members_with_the_same_name_look_different() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let imitator = Phone::online("Bob", &server.network);
+    let invite = alice.app.create_invite().unwrap();
+    imitator.app.accept_invite(invite).unwrap();
+    let is_ready = || alice.app.conversations().unwrap().len() == 2;
+    eventually("both are known", || {
+        let conversations = alice.app.conversations().unwrap();
+        let is_connected = |shown: &crate::Conversation| shown.name == "Bob";
+        is_ready() && conversations.iter().all(is_connected)
+    })
+    .await;
+    let conversations = alice.app.conversations().unwrap();
+    let to_imitator = conversations.iter().find(|shown| shown.id != to_bob);
+    let trip = vec![to_bob, to_imitator.unwrap().id];
+    let group = alice.app.create_group("Trip".into(), trip).unwrap();
+
+    for phone in [&bob, &imitator] {
+        eventually("the group is known", || {
+            phone.conversation("Trip").is_some()
+        })
+        .await;
+        let id = phone.conversation("Trip").unwrap();
+        phone.app.send_text(id, "It is me".into()).unwrap();
+    }
+    eventually("both texts arrive", || alice.texts(group).len() == 2).await;
+    let messages = alice.app.messages(group, 100).unwrap();
+    let mut names: Vec<_> = messages
+        .iter()
+        .map(|message| message.sender.clone().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Bob", "Bob (2)"]);
+    assert_ne!(messages[0].author, messages[1].author);
+
+    let id = alice.contact_with(&bob).id;
+    let number = alice.app.member_number(group, id).unwrap();
+    assert_eq!(number, alice.app.safety_number(to_bob).unwrap());
+}
+
+fn run_sql(phone: &Phone, statement: &str) {
+    phone
+        .app
+        .read(|connection| Ok(connection.execute(statement, [])?))
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_device_cannot_add_devices_to_the_account() {
+    let server = Server::start();
+    let alice = Phone::online("Alice", &server.network);
+    let tablet = alice.link(&server.network).await;
+    let mallory = Phone::new("Mallory");
+
+    let introduced = Introduction {
+        name: "Alice".into(),
+        identity: mallory.identity(),
+        secret: [5; 32],
+        server: DEFAULT_SERVER.into(),
+        standing: Standing {
+            is_primary: true,
+            endorsement: None,
+        },
+    };
+    let to_alice = tablet.contact_with(&alice).id;
+    let planted = Content::InviteContact {
+        conversation: None,
+        contact: introduced,
+    };
+    let renamed = Content::Account {
+        name: "Mallory".into(),
+        standing: Standing::default(),
+    };
+    for content in [planted, renamed] {
+        tablet
+            .app
+            .read(|connection| crate::outbox::send(connection, to_alice, content))
+            .unwrap();
+    }
+    eventually("the messages arrive", || tablet.is_settled()).await;
+    let devices = alice
+        .app
+        .read(|connection| crate::database::all_devices(connection, None));
+    assert_eq!(devices.unwrap().len(), 1);
+    assert_eq!(alice.app.name().unwrap(), "Alice");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_contacts_cannot_return_with_a_group() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    alice.app.create_group("Old".into(), vec![to_bob]).unwrap();
+    eventually("the group is known", || bob.conversation("Old").is_some()).await;
+    bob.app.delete_conversation(to_alice).unwrap();
+
+    alice.app.create_group("New".into(), vec![to_bob]).unwrap();
+    eventually("the invitation arrives", || alice.is_settled()).await;
+    assert_eq!(bob.conversation("New"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_contact_can_only_open_a_few_groups() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    for number in 0..groups::MAX_GROUPS_PER_ADMIN + 3 {
+        let name = format!("Spam {number}");
+        alice.app.create_group(name, vec![to_bob]).unwrap();
+    }
+    eventually("everything arrives", || alice.is_settled()).await;
+    let shown = bob.app.conversations().unwrap();
+    let count = shown.iter().filter(|shown| shown.is_group).count();
+    assert_eq!(count as i64, groups::MAX_GROUPS_PER_ADMIN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_absence_does_not_break_a_contact() {
+    let server = Server::start();
+    let alice = Phone::online("Alice", &server.network);
+    let bob = Phone::new("Bob");
+    let bob_online = bob.connect(&server.network);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+    eventually("nothing waits", || alice.is_settled() && bob.is_settled()).await;
+
+    bob_online.abort();
+    run_sql(&alice, "UPDATE contacts SET renewed_at = 0");
+    alice.app.core.clean(true).unwrap();
+    run_sql(&alice, "UPDATE contacts SET renewed_at = 0");
+    run_sql(&alice, "UPDATE outbox SET created_at = 0");
+    alice.app.core.clean(true).unwrap();
+
+    bob.connect(&server.network);
+    alice.app.send_text(to_bob, "Welcome back".into()).unwrap();
+    eventually("the text arrives", || bob.texts(to_alice).len() == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contacts_cannot_count_messages_to_others() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let carol = Phone::online("Carol", &server.network);
+    introduce(&alice, &carol).await;
+    let sequence = |of: &Phone| -> i64 {
+        let id = alice.contact_with(of).id;
+        let statement = "SELECT sequence FROM contacts WHERE id = ?";
+        let read = |connection: &rusqlite::Connection| {
+            Ok(connection.query_row(statement, [id], |row| row.get(0))?)
+        };
+        alice.app.read(read).unwrap()
+    };
+
+    eventually("nothing waits", || {
+        [&alice, &bob, &carol]
+            .iter()
+            .all(|phone| phone.is_settled())
+    })
+    .await;
+    let before = sequence(&carol);
+    alice.app.send_text(to_bob, "Secret".into()).unwrap();
+    assert_eq!(sequence(&carol), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_caller_cannot_ring_again_at_once() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+
+    alice.app.start_call(to_bob, false).await.unwrap();
+    eventually("Bob's phone rings", || bob.call_state().is_some()).await;
+    bob.app.end_call();
+    eventually("Alice stops ringing", || alice.call_state().is_none()).await;
+
+    alice.app.start_call(to_bob, false).await.unwrap();
+    eventually("the offer arrives", || alice.is_settled()).await;
+    assert_eq!(bob.call_state(), None);
+}
+
+#[test]
+fn names_are_never_invisible() {
+    for hidden in ["\u{3164}", "\u{2800}", "\u{ad}\u{34f}", "\u{e0041}"] {
+        assert_eq!(crate::database::clean_name(hidden), "");
+    }
 }

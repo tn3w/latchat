@@ -19,6 +19,7 @@ CREATE TABLE conversations (
     timer INTEGER NOT NULL DEFAULT 0
 );
 
+-- One sequence for all contacts would tell each how much is written to the others.
 CREATE TABLE contacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation INTEGER REFERENCES conversations ON DELETE CASCADE,
@@ -35,6 +36,7 @@ CREATE TABLE contacts (
     reads_at TEXT NOT NULL,
     moved_from TEXT,
     writes_to TEXT NOT NULL,
+    sequence INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 
@@ -115,7 +117,7 @@ CREATE TABLE fragments (
     PRIMARY KEY (contact, message, position)
 );
 
--- Messages take their sequence from this counter, so ids are never used again.
+-- The relay still refers to deleted rows, so ids are never used again.
 CREATE TABLE outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,

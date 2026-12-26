@@ -87,6 +87,7 @@
     <string name="locked">latchat is locked</string>
     <string name="member_added">%1$s joined the group</string>
     <string name="member_connecting">connecting…</string>
+    <string name="member_number_explanation">Compare this number with the one that this person sees for you. Names in groups are chosen by the members themselves.</string>
     <string name="members">Members</string>
     <string name="menu">Menu</string>
     <string name="message">Message</string>
@@ -107,6 +108,7 @@
     <string name="no_members">This group has no other members yet. Add somebody.</string>
     <string name="no_messages">No messages</string>
     <string name="not_primary">Your first device links and removes devices. Compare the number above with the one shown there, then confirm this device there.</string>
+    <string name="not_verified">Not verified</string>
     <string name="notifications">Notifications show</string>
     <string name="notify_name">Only the name</string>
     <string name="notify_nothing">Nothing</string>
@@ -116,7 +118,7 @@
     <string name="own_bridges">Own WebTunnel bridges (optional)</string>
     <string name="own_bridges_explanation">Leave this empty to get bridges automatically.</string>
     <string name="password">Password</string>
-    <string name="password_warning">Nobody can reset a forgotten password. At least 6 characters; longer is safer.</string>
+    <string name="password_warning">Nobody can reset a forgotten password. At least 10 characters; several random words are safest.</string>
     <string name="paste_device">Paste the code of the other device</string>
     <string name="paste_invite">Paste an invite</string>
     <string name="pause">Pause</string>

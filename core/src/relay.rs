@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,9 +26,11 @@ const RECEIVE_CIRCUITS: usize = 2;
 const PREPARED_CIRCUITS: usize = 16;
 const SPARE_CIRCUITS: usize = 2;
 const PREPARE_CHANCE: f64 = 0.02;
+const SAME_CIRCUIT_CHANCE: f64 = 0.9;
 const MAX_IN_FLIGHT: usize = 128;
 const MAX_UNANSWERED: usize = 32;
-const MAX_UNANSWERED_POLLS: usize = 4;
+// Less than the whole line, so one silent server cannot stop the traffic to others.
+const MAX_UNANSWERED_PER_CIRCUIT: usize = 3;
 // Some bridges carry only 15 KB/s. More frames would queue for seconds and delay calls.
 const MAX_FRAMES_UNDERWAY: usize = 5;
 const MAX_VISITORS: usize = 256;
@@ -36,6 +39,7 @@ const MAX_FAILURES: usize = 2;
 const USUAL_EFFORT: u32 = 16;
 // A hostile server must not be able to drain the battery.
 const MAX_EFFORT: u32 = 4096;
+const MAX_EFFORT_ELSEWHERE: u32 = 256;
 const MAX_REDIAL_DOUBLINGS: u32 = 4;
 const LOCAL_BUFFER: usize = 64 * 1024;
 const CALL_SLOWDOWN: u32 = 4;
@@ -154,9 +158,9 @@ struct Circuit {
     is_open: bool,
     unanswered: usize,
     instance: Option<u64>,
+    price: u32,
     puzzle: Option<Puzzle>,
     proof: Option<Proof>,
-    is_solving: bool,
     used_at: Instant,
 }
 
@@ -171,6 +175,7 @@ pub struct Relay {
     servers: Servers,
     circuits: HashMap<Route, Circuit>,
     exchanges: JoinSet<()>,
+    is_solving: bool,
     hosts: HashMap<String, AbortHandle>,
     call_host: Option<AbortHandle>,
     to_prepare: VecDeque<i64>,
@@ -251,6 +256,7 @@ impl Relay {
             servers: Servers::default(),
             circuits: HashMap::new(),
             exchanges: JoinSet::new(),
+            is_solving: false,
             hosts: HashMap::new(),
             call_host: None,
             to_prepare,
@@ -321,7 +327,6 @@ impl Relay {
                 self.open(Route::Receive(server, lane));
             }
         }
-        // Cover and real frames count the same, so skipping one reveals nothing.
         if self.is_line_full() {
             return Ok(());
         }
@@ -355,11 +360,18 @@ impl Relay {
             .core
             .database
             .transact(|connection| outbox::due(connection, MAX_UNANSWERED))?;
+        let mut has_opened = false;
         for row in &due {
-            self.assign_sender(&row.server, row.contact)?;
+            has_opened = self.assign_sender(&row.server, row.contact)?;
+            // Many new circuits at once would show that somebody writes to a group.
+            if has_opened {
+                break;
+            }
         }
         if Instant::now() >= self.warmed_up_at {
-            self.prepare_circuits()?;
+            if !has_opened {
+                self.prepare_circuits()?;
+            }
             self.prepare_call_host();
         }
 
@@ -430,8 +442,10 @@ impl Relay {
             .call_host
             .as_ref()
             .is_some_and(|task| !task.is_finished());
-        // The circuits of another host would compete with a running call.
+        // The circuits of another host would compete with a running call. One right
+        // after it would show who has called.
         let is_needed = *self.is_foreground.borrow()
+            && !self.is_talking.is_on
             && self.core.call().is_none()
             && self.core.call_host().is_none();
         if is_preparing || !is_needed {
@@ -457,7 +471,7 @@ impl Relay {
             let circuit = self.circuits.get(route)?;
             let is_ready = circuit.is_open
                 && circuit.proof.is_some()
-                && circuit.requests.capacity() > 0
+                && has_room(circuit)
                 && !self.in_flight.contains_key(&row.id);
             is_ready.then(|| (row.id, route.clone()))
         });
@@ -490,23 +504,30 @@ impl Relay {
             return circuit.proof;
         };
         puzzle.number += 1;
+        puzzle.effort = circuit.price;
         let proof = circuit.proof.take();
-        self.solve(route);
+        self.solve_next();
         proof
     }
 
-    fn solve(&mut self, route: &Route) {
-        let Some(circuit) = self.circuits.get_mut(route) else {
-            return;
-        };
-        let Some(puzzle) = circuit.puzzle.filter(|_| !route.is_receiving()) else {
-            return;
-        };
-        if circuit.is_solving {
+    // One at a time, so a server that asks for much cannot use the whole processor.
+    fn solve_next(&mut self) {
+        if self.is_solving {
             return;
         }
+        let unsolved = self.circuits.iter().filter(|(route, circuit)| {
+            !route.is_receiving() && circuit.is_open && circuit.proof.is_none()
+        });
+        let cheapest = unsolved
+            .filter_map(|(route, circuit)| {
+                Some((route, circuit.puzzle?, circuit.used_at))
+            })
+            .min_by_key(|(_, puzzle, used_at)| (puzzle.effort, Reverse(*used_at)));
+        let Some((route, puzzle, _)) = cheapest else {
+            return;
+        };
 
-        circuit.is_solving = true;
+        self.is_solving = true;
         let route = route.clone();
         let signals = self.signals.clone();
         self.exchanges.spawn_blocking(move || {
@@ -515,26 +536,38 @@ impl Relay {
     }
 
     fn adapt_puzzle(&mut self, route: &Route, effort: u32) {
-        if let Some(circuit) = self.circuits.get_mut(route)
-            && let Some(puzzle) = &mut circuit.puzzle
-            && puzzle.effort != effort
+        // Contacts choose the other servers, so those get less work out of the phone.
+        let limit = if self.servers.is_shared(route.server()) {
+            MAX_EFFORT
+        } else {
+            MAX_EFFORT_ELSEWHERE
+        };
+        let Some(circuit) = self.circuits.get_mut(route) else {
+            return;
+        };
+        // Rounding keeps a server from raising the price in thousands of small steps.
+        circuit.price = match effort.min(limit) {
+            0 => 0,
+            effort => effort.next_power_of_two(),
+        };
+        // Proofs are also valid for lower prices.
+        if let Some(puzzle) = &mut circuit.puzzle
+            && puzzle.effort < circuit.price
         {
-            puzzle.effort = effort;
+            puzzle.effort = circuit.price;
             circuit.proof = None;
-            self.solve(route);
+            self.solve_next();
         }
     }
 
     fn keep_proof(&mut self, route: &Route, puzzle: Puzzle, proof: Proof) {
-        let Some(circuit) = self.circuits.get_mut(route) else {
-            return;
-        };
-        circuit.is_solving = false;
-        if circuit.puzzle == Some(puzzle) {
+        self.is_solving = false;
+        if let Some(circuit) = self.circuits.get_mut(route)
+            && circuit.puzzle == Some(puzzle)
+        {
             circuit.proof = Some(proof);
-        } else {
-            self.solve(route);
         }
+        self.solve_next();
     }
 
     fn take(&mut self, route: &Route) -> Result<bool> {
@@ -555,7 +588,15 @@ impl Relay {
 
     fn send_cover(&mut self) {
         let idle = self.idle_routes(|route| !route.is_receiving());
-        if let Some(route) = idle.choose(&mut rand::rng()) {
+        // Real frames follow each other on one circuit, so cover has to do the same.
+        let route = if rand::random_bool(SAME_CIRCUIT_CHANCE) {
+            idle.iter().max_by_key(|route| {
+                self.circuits.get(route).map(|circuit| circuit.used_at)
+            })
+        } else {
+            idle.choose(&mut rand::rng())
+        };
+        if let Some(route) = route {
             let request = Request::Take {
                 keys: Vec::new(),
                 acknowledged: Vec::new(),
@@ -646,6 +687,7 @@ impl Relay {
         let effort = if is_shared { USUAL_EFFORT } else { 0 };
         if let Some(circuit) = self.circuits.get_mut(route) {
             circuit.is_open = true;
+            circuit.price = effort;
             circuit.puzzle = challenge.map(|challenge| Puzzle {
                 challenge,
                 number: 0,
@@ -653,7 +695,7 @@ impl Relay {
             });
             circuit.proof = challenge.is_none().then(Proof::default);
         }
-        self.solve(route);
+        self.solve_next();
         if !self.shows_connection(route) {
             return;
         }
@@ -665,15 +707,29 @@ impl Relay {
     }
 
     fn close(&mut self, route: Route, is_failure: bool) -> Result<()> {
+        let closed = self.circuits.remove(&route);
+        let reads_shared = self.circuits.iter().any(|(route, circuit)| {
+            circuit.is_open
+                && route.is_receiving()
+                && self.servers.is_shared(route.server())
+        });
         // The server of a contact must not push the user from bridge to bridge.
-        let is_own_server =
-            self.servers.shared.is_empty() || self.servers.is_shared(route.server());
-        if is_failure && is_own_server {
+        let is_telling = self.servers.is_shared(route.server())
+            || self.servers.shared.is_empty() && !self.has_open_circuits();
+        if is_failure && is_telling {
             self.failures += 1;
             self.change_bridge()?;
         }
+        if closed.is_some_and(|circuit| circuit.is_open)
+            && route.is_receiving()
+            && !reads_shared
+        {
+            // Circuits that return together would show that they belong to one user.
+            let now = Instant::now();
+            self.second_lane_at = now + jitter(self.pace.warm_up);
+            self.warmed_up_at = now + jitter(self.pace.warm_up * 2);
+        }
 
-        self.circuits.remove(&route);
         self.acknowledged.remove(&route);
         self.in_flight.retain(|_, used| *used != route);
         let is_shared = self.servers.is_shared(route.server());
@@ -711,7 +767,7 @@ impl Relay {
         if let Some(circuit) = self.circuits.get_mut(&route) {
             circuit.unanswered = circuit.unanswered.saturating_sub(1);
             let known = circuit.instance.replace(response.instance);
-            self.adapt_puzzle(&route, response.effort.min(MAX_EFFORT));
+            self.adapt_puzzle(&route, response.effort);
             if known != Some(response.instance) {
                 self.resend_after_restart(&route, response.instance)?;
             }
@@ -771,7 +827,10 @@ impl Relay {
             match self.core.receive(*contact, blob) {
                 Err(error) if error.is_storage() => return Err(error),
                 Err(error) => debug!("ignored a blob: {error}"),
-                Ok(()) => {
+                // Repeats are confirmed later, or a server could repeat old messages to
+                // see which mailbox the answer goes to.
+                Ok(false) => {}
+                Ok(true) => {
                     let planned = Instant::now() + jitter(self.pace.receipt);
                     self.receipts_at.get_or_insert(planned);
                 }
@@ -807,31 +866,33 @@ impl Relay {
             .transact(|connection| database::contact(connection, id));
         match contact {
             Ok(contact) if self.servers.is_shared(&contact.writes_to) => {
-                self.assign_sender(&contact.writes_to, id)
+                self.assign_sender(&contact.writes_to, id).map(|_| ())
             }
             Err(error) if error.is_storage() => Err(error),
             _ => Ok(()),
         }
     }
 
-    fn assign_sender(&mut self, server: &str, contact: i64) -> Result<()> {
+    fn assign_sender(&mut self, server: &str, contact: i64) -> Result<bool> {
         let key = (server.to_owned(), contact);
         if self.senders.contains_key(&key) {
-            return Ok(());
+            return Ok(false);
         }
         let spares = self.spares(server);
         let spare = spares.iter().find(|route| self.is_open(route));
-        let route = spare.or(spares.first()).cloned().unwrap_or_else(|| {
+        let spare = spare.or(spares.first()).cloned();
+        let opens = spare.is_none();
+        let route = spare.unwrap_or_else(|| {
             let route = Route::Send(server.to_owned(), rand::random());
             self.open(route.clone());
             route
         });
         self.senders.insert(key, route.clone());
         let circuit = self.circuits.get(&route);
-        match circuit.and_then(|circuit| circuit.instance) {
-            Some(instance) => self.resend_after_restart(&route, instance),
-            None => Ok(()),
+        if let Some(instance) = circuit.and_then(|circuit| circuit.instance) {
+            self.resend_after_restart(&route, instance)?;
         }
+        Ok(opens)
     }
 
     fn spares(&self, server: &str) -> Vec<Route> {
@@ -857,12 +918,21 @@ impl Relay {
             .is_some_and(|circuit| circuit.is_open)
     }
 
+    fn has_open_circuits(&self) -> bool {
+        self.circuits.iter().any(|(route, circuit)| {
+            circuit.is_open
+                && !circuit.requests.is_closed()
+                && !self.servers.is_hosted(route.server())
+        })
+    }
+
+    // Cover counts like real frames, so skipping one reveals nothing. Frames to other
+    // servers do not count: a contact could name a silent one to stop the traffic.
     fn is_line_full(&self) -> bool {
-        let remote = self
-            .circuits
-            .iter()
-            .filter(|(route, _)| !self.servers.is_hosted(route.server()));
-        let underway: usize = remote.map(|(_, circuit)| circuit.unanswered).sum();
+        let shared = self.circuits.iter().filter(|(route, circuit)| {
+            self.servers.is_shared(route.server()) && !circuit.requests.is_closed()
+        });
+        let underway: usize = shared.map(|(_, circuit)| circuit.unanswered).sum();
         underway >= MAX_FRAMES_UNDERWAY
     }
 
@@ -895,9 +965,9 @@ impl Relay {
                 is_open: false,
                 unanswered: 0,
                 instance: None,
+                price: 0,
                 puzzle: None,
                 proof: None,
-                is_solving: false,
                 used_at: Instant::now(),
             },
         );
@@ -941,7 +1011,9 @@ impl Relay {
 }
 
 fn has_room(circuit: &Circuit) -> bool {
-    circuit.unanswered < MAX_UNANSWERED_POLLS && circuit.requests.capacity() > 0
+    circuit.unanswered < MAX_UNANSWERED_PER_CIRCUIT
+        && circuit.requests.capacity() > 0
+        && !circuit.requests.is_closed()
 }
 
 async fn connect(
@@ -949,8 +1021,12 @@ async fn connect(
     server: &str,
 ) -> Result<(Box<dyn Connection>, Option<[u8; 32]>)> {
     let stream = dialer.dial(server).await?;
+    // The bridge has worked by now. If this counted against it, a server could push the
+    // user from bridge to bridge.
     let connected = timeout(HANDSHAKE_TIMEOUT, tls::connect(stream, None)).await;
-    let stream = connected.map_err(|_| Error::Offline)??;
+    let stream = connected
+        .map_err(|_| Error::PeerOffline)?
+        .map_err(|_| Error::PeerOffline)?;
     let challenge = tls::challenge(stream.get_ref().1)?;
     Ok((Box::new(stream), Some(challenge)))
 }

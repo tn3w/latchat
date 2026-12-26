@@ -42,7 +42,7 @@ private val DETAILS = listOf(
 )
 
 fun timerLabel(seconds: UInt) =
-    TIMERS.lastOrNull { it.first <= seconds }?.second ?: R.string.timer_off
+    TIMERS.last { it.first <= seconds }.second
 
 @Composable
 fun SettingsScreen(onBack: () -> Unit, navigate: (String) -> Unit) {
@@ -91,14 +91,19 @@ private fun ChatSettings(settings: Settings, change: (Settings) -> Unit) {
 
 @Composable
 private fun SecuritySettings(settings: Settings, change: (Settings) -> Unit) {
+    // Somebody who holds the open phone for a moment must not weaken it unnoticed.
+    val confirm = rememberConfirmation()
+    val changeSafely = { isWeaker: Boolean, changed: Settings ->
+        if (isWeaker) confirm { change(changed) } else change(changed)
+    }
     Toggle(R.string.lockdown, R.string.lockdown_hint, settings.lockdown) {
-        change(settings.copy(lockdown = it))
+        changeSafely(!it, settings.copy(lockdown = it))
     }
     Toggle(R.string.screenshots, R.string.screenshots_hint, settings.allowsScreenshots) {
-        change(settings.copy(allowsScreenshots = it))
+        changeSafely(it, settings.copy(allowsScreenshots = it))
     }
     Toggle(R.string.keyboard, R.string.keyboard_hint, settings.allowsKeyboardLearning) {
-        change(settings.copy(allowsKeyboardLearning = it))
+        changeSafely(it, settings.copy(allowsKeyboardLearning = it))
     }
 }
 

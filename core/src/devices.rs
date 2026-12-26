@@ -118,7 +118,7 @@ pub fn confirm(connection: &Connection, id: i64) -> Result<()> {
     let statement = "SELECT min(contacts.id) FROM contacts
          LEFT JOIN conversations ON conversations.id = conversation
          WHERE state = 'connected' AND contacts.id != ?
-         AND (NOT coalesce(is_hidden, 0) OR identity IN (SELECT admin FROM groups))
+         AND NOT coalesce(is_hidden, 0)
          GROUP BY identity";
     let known: Vec<i64> = query_all(connection, statement, [id], |row| row.get(0))?;
     for id in known {
@@ -212,7 +212,9 @@ pub fn invite_contact(
     conversation: Option<&SharedConversation>,
     introduced: &Introduction,
 ) -> Result<()> {
-    if !sender.is_own_device() {
+    // A stolen second device must not be able to add devices to the account.
+    let is_allowed = conversation.is_some() || sender.is_primary;
+    if !sender.is_own_device() || !is_allowed {
         return Err(Error::InvalidMessage);
     }
     let conversation = conversation
@@ -232,7 +234,8 @@ pub fn invite_contact(
             server: &introduced.server,
             identity: Some(&introduced.identity),
             is_synced: true,
-            is_primary: introduced.standing.is_primary,
+            is_primary: introduced.standing.is_primary
+                && !has_primary(connection, conversation)?,
         },
     )?;
     Ok(())
@@ -325,7 +328,7 @@ pub fn adopt_account(
     name: &str,
     standing: Standing,
 ) -> Result<()> {
-    if !sender.is_own_device() {
+    if !sender.is_own_device() || !sender.is_primary {
         return Err(Error::InvalidMessage);
     }
     accept_standing(connection, sender, standing)?;

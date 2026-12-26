@@ -17,7 +17,8 @@ use tokio::time::{interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_BLOBS: usize = 120_000;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -59,8 +60,19 @@ impl Mailboxes {
     ) -> Result<()> {
         let mut delivered = Delivered::new();
         let mut number = 0;
+        // Strangers could otherwise take all places of a server that has few.
+        let mut is_stranger = challenge.is_some() && self.store().is_private();
         loop {
-            let request = timeout(IDLE_TIMEOUT, read_frame(&mut stream)).await??;
+            let patience = if is_stranger {
+                FIRST_REQUEST_TIMEOUT
+            } else {
+                IDLE_TIMEOUT
+            };
+            let request = timeout(patience, read_frame(&mut stream)).await??;
+            if is_stranger && !self.store().expects(&request) {
+                return Err(Error::from(ErrorKind::PermissionDenied));
+            }
+            is_stranger = false;
             let outcome = match request {
                 Request::Put {
                     address,
@@ -135,8 +147,8 @@ async fn remove_expired(mailboxes: Arc<Mailboxes>) {
 
 #[cfg(test)]
 mod tests {
-    use latchat_wire::BLOB_SIZE;
     use latchat_wire::proof::Proof;
+    use latchat_wire::{BLOB_SIZE, address_of};
     use tokio::io::duplex;
 
     use super::*;
@@ -167,6 +179,24 @@ mod tests {
             write_frame(&mut stream, &request).await.unwrap();
             let response: Response = read_frame(&mut stream).await.unwrap();
             assert_eq!(response.outcome, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn private_mailboxes_turn_strangers_away() {
+        for (key, is_expected) in [([1; 32], true), ([2; 32], false)] {
+            let mailboxes = Mailboxes::new(1_000, 0).unwrap();
+            mailboxes.accept_only(HashSet::from([address_of(&[1; 32])]));
+            let (near, far) = duplex(64 * 1024);
+            tokio::spawn(async move { mailboxes.welcome(far).await });
+            let mut stream = tls::connect(near, None).await.unwrap();
+            let request = Request::Take {
+                keys: vec![key],
+                acknowledged: Vec::new(),
+            };
+            write_frame(&mut stream, &request).await.unwrap();
+            let response: Result<Response> = read_frame(&mut stream).await;
+            assert_eq!(response.is_ok(), is_expected);
         }
     }
 }
