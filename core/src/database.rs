@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use latchat_wire::{Address, ReadKey};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
+use unicode_security::skeleton;
 use zeroize::Zeroizing;
 
 use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation};
@@ -38,6 +40,11 @@ impl Database {
         // Deleted messages must not stay on the flash storage, here and in the log.
         connection.pragma_update(None, "secure_delete", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
+
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        connection.create_scalar_function("look", 1, flags, |context| {
+            Ok(look(&context.get::<String>(0)?))
+        })?;
 
         let database = Self(Mutex::new(connection));
         database.transact(|transaction| {
@@ -209,6 +216,7 @@ pub struct Servers {
     pub shared: Vec<String>,
     pub hosted: Vec<String>,
     pub visited: Vec<String>,
+    pub distrusted: Vec<String>,
 }
 
 impl Servers {
@@ -218,6 +226,13 @@ impl Servers {
 
     pub fn is_hosted(&self, server: &str) -> bool {
         self.hosted.iter().any(|hosted| hosted == server)
+    }
+
+    // Only strangers from groups use these.
+    pub fn is_distrusted(&self, server: &str) -> bool {
+        self.distrusted
+            .iter()
+            .any(|distrusted| distrusted == server)
     }
 
     pub fn is_known(&self, server: &str) -> bool {
@@ -237,6 +252,15 @@ pub fn servers(connection: &Connection) -> Result<Servers> {
         visited: select(
             "SELECT reads_at FROM contacts
              UNION SELECT moved_from FROM contacts WHERE moved_from IS NOT NULL
+             EXCEPT SELECT address FROM mailboxes WHERE is_active OR seed IS NOT NULL",
+        )?,
+        distrusted: select(
+            "WITH used AS (
+                 SELECT writes_to, coalesce(is_hidden, 0) AS is_hidden FROM contacts
+                 LEFT JOIN conversations ON conversations.id = conversation
+             )
+             SELECT writes_to FROM used WHERE is_hidden
+             EXCEPT SELECT writes_to FROM used WHERE NOT is_hidden
              EXCEPT SELECT address FROM mailboxes WHERE is_active OR seed IS NOT NULL",
         )?,
     })
@@ -313,6 +337,19 @@ pub fn clean_name(name: &str) -> String {
     let short: String = visible.trim().chars().take(MAX_NAME_LENGTH).collect();
     // Cleaning a name again must not change it, or members would see different names.
     short.trim_end().to_owned()
+}
+
+// Names that look the same to people have the same look.
+pub fn look(name: &str) -> String {
+    let is_ignored = |letter: &char| {
+        matches!(letter,
+            '\u{200c}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    let visible: String = name.chars().filter(|letter| !is_ignored(letter)).collect();
+    // A large i looks like a small l.
+    skeleton(&visible.to_lowercase())
+        .map(|letter| if letter == 'i' { 'l' } else { letter })
+        .collect()
 }
 
 pub fn is_newest(
@@ -683,6 +720,7 @@ pub fn messages(
             message: row.get(13)?,
         };
         let responses = responses.get(&target).map_or(&[][..], Vec::as_slice);
+        let text: String = row.get(2)?;
         let poll: Option<String> = row.get(14)?;
         let sender: Option<String> = row.get(1)?;
         let notice: Option<String> = row.get(4)?;
@@ -703,7 +741,6 @@ pub fn messages(
             id: row.get(0)?,
             sender,
             author: row.get(11)?,
-            text: row.get(2)?,
             mime: row.get(3)?,
             notice: notice.and_then(|notice| serde_json::from_str(&notice).ok()),
             sent_at: row.get(5)?,
@@ -712,7 +749,8 @@ pub fn messages(
             reactions: responses::reactions(responses),
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())
-                .map(|poll| responses::count(poll, responses)),
+                .map(|poll| responses::count(&text, poll, responses)),
+            text,
         })
     })?;
     messages.reverse();
@@ -755,7 +793,7 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
 
 pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMember>> {
     let statement = "WITH known AS (
-             SELECT contacts.identity, conversations.name FROM contacts
+             SELECT contacts.identity, look(conversations.name) AS look FROM contacts
              JOIN conversations ON conversations.id = conversation
              WHERE state = 'connected' AND NOT is_hidden
          )
@@ -763,16 +801,17 @@ pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMem
          max(coalesce(state = 'connected', 0)),
          min(coalesce(is_verified, 0))
              OR (SELECT is_verified FROM conversations WHERE id = ?1),
-         max(members.name COLLATE NOCASE IN (SELECT name FROM known) AND NOT EXISTS
+         max(look(members.name) IN (SELECT look FROM known) AND NOT EXISTS
              (SELECT 1 FROM known WHERE identity = members.identity
-              AND name = members.name COLLATE NOCASE)),
-         max(coalesce(differs_since < ?2 AND seen_number != ?3, 0))
+              AND look = look(members.name))),
+         max(coalesce(seen_at - differs_since > ?2 AND seen_number != ?3, 0)),
+         count(*)
          FROM members LEFT JOIN contacts ON contacts.id = contact
          LEFT JOIN conversations ON conversations.id = conversation
-         WHERE group_id = ?1 GROUP BY person
-         HAVING count(contact) = 0 OR count(conversation) > 0 ORDER BY members.name";
+         WHERE group_id = ?1 AND (contact IS NULL OR conversation NOT NULL)
+         GROUP BY person, members.name ORDER BY members.name";
     let number = groups::safety_number(connection, group)?;
-    let values = params![group, now() - DIFFERENCE_PATIENCE, number];
+    let values = params![group, DIFFERENCE_PATIENCE, number];
     query_all(connection, statement, values, |row| {
         let (imitates, differs): (bool, bool) = (row.get(5)?, row.get(6)?);
         Ok(GroupMember {
@@ -781,6 +820,7 @@ pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMem
             conversation: row.get(2)?,
             is_connected: row.get(3)?,
             is_verified: row.get(4)?,
+            devices: row.get(7)?,
             warning: if imitates {
                 Some(MemberWarning::NameOfContact)
             } else {

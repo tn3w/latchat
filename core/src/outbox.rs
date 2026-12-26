@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use latchat_wire::Address;
+use rand::seq::IndexedRandom;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -19,6 +20,10 @@ use crate::{Error, Result, now};
 // Servers forget blobs after this time, so they have to be sent again.
 const STORED_LIFETIME: i64 = 7 * DAY;
 const BULK_FRAGMENTS: usize = 8;
+// More late contacts at once wait longer, or an attacker with many names could see all
+// the time whether the phone is online.
+const MAX_LATE_CONTACTS: usize = 4;
+const LATE_RESEND: Duration = Duration::from_secs(60 * 60);
 const SECRET_LIFETIME: i64 = UNDELIVERED_LIFETIME;
 
 pub struct Due {
@@ -272,9 +277,19 @@ pub fn move_to(connection: &Connection, contact: i64, server: &str) -> Result<()
         "UPDATE contacts SET writes_to = ? WHERE id = ?",
         params![server, contact],
     )?;
+    let resent_at = if is_late(connection, &self::contact(connection, contact)?)? {
+        now()
+            + LATE_RESEND
+                .mul_f64(rand::random_range(1.0..3.0))
+                .as_millis() as i64
+    } else {
+        now()
+    };
     connection.execute(
-        "UPDATE outbox SET stored_at = NULL WHERE contact = ?",
-        [contact],
+        // A contact who moves again and again must not get an answer sooner.
+        "UPDATE outbox SET stored_at = min(stored_at, ?)
+         WHERE contact = ? AND stored_at NOT NULL",
+        [resent_at - STORED_LIFETIME - 1, contact],
     )?;
     Ok(())
 }
@@ -301,7 +316,7 @@ pub fn confirm(
 }
 
 pub fn send_prompt_receipts(connection: &Connection) -> Result<()> {
-    for contact in unconfirmed(connection)? {
+    for contact in unconfirmed(connection, now())? {
         if !is_late(connection, &contact)? {
             send_receipts(connection, contact.id, now())?;
         }
@@ -316,12 +331,19 @@ pub fn send_late_receipts(
     minimum_age: Duration,
 ) -> Result<()> {
     let newest = now() - minimum_age.as_millis() as i64;
-    for contact in unconfirmed(connection)? {
-        if is_late(connection, &contact)? && rand::random_bool(chance) {
-            send_receipts(connection, contact.id, newest)?;
+    let mut waiting = Vec::new();
+    for contact in unconfirmed(connection, newest)? {
+        if is_late(connection, &contact)? {
+            waiting.push(contact.id);
         }
     }
-    Ok(())
+    let chance = chance * waiting.len().min(MAX_LATE_CONTACTS) as f64;
+    match waiting.choose(&mut rand::rng()) {
+        Some(contact) if rand::random_bool(chance) => {
+            send_receipts(connection, *contact, newest)
+        }
+        _ => Ok(()),
+    }
 }
 
 // A prompt receipt would tell strangers in a group, and everybody from whom the user
@@ -334,10 +356,10 @@ fn is_late(connection: &Connection, contact: &Contact) -> Result<bool> {
         || shared_conversation(connection, conversation)?.is_hidden)
 }
 
-fn unconfirmed(connection: &Connection) -> Result<Vec<Contact>> {
+fn unconfirmed(connection: &Connection, newest: i64) -> Result<Vec<Contact>> {
     let statement = "SELECT id FROM contacts WHERE state = 'connected'
-         AND id IN (SELECT contact FROM receipts)";
-    let ids: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
+         AND id IN (SELECT contact FROM receipts WHERE received_at <= ?)";
+    let ids: Vec<i64> = query_all(connection, statement, [newest], |row| row.get(0))?;
     ids.into_iter().map(|id| contact(connection, id)).collect()
 }
 

@@ -1,0 +1,23 @@
+[package]
+name = "latchat-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+latchat-server = { path = "../server" }
+latchat-wire = { path = "../wire" }
+libfuzzer-sys = "0.4"
+tokio = { version = "1", features = ["rt", "io-util"] }
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+
+# Fuzzing needs a nightly compiler, so it stays outside of the other packages.
+[workspace]

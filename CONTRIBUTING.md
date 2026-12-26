@@ -140,6 +140,7 @@ days or when it restarts.
 | Cover follows the last circuit in 9 of 10 cases | Real messages follow each other on one circuit too |
 | At most one new circuit per beat, and a random pause before reconnecting | Circuits that appear together belong to the same user |
 | Leaving the app or starting and ending a call changes the pace only after a random delay | The network would otherwise see the exact moment |
+| Servers that only strangers from groups use are asked at growing intervals | They could otherwise refuse messages, or claim a restart, to see when the phone is online |
 | Receipts wait for hours, and at random, if the sender is no contact or the user hides the delivery | A receipt would otherwise tell everybody in a group when the phone is online |
 | Repeated messages are not confirmed at once | A server could repeat old blobs to see which mailbox the answer goes to |
 | At most 5 frames underway on shared servers | Some bridges carry only 15 KB/s, more would queue for seconds |
@@ -153,8 +154,9 @@ days or when it restarts.
 | Sessions without post-quantum protection are refused in both directions | No contact can downgrade a session |
 | One key exchange in TLS, no tickets and no resumption | Nobody can negotiate the protection away or link two connections |
 | Servers are authenticated by their onion address, calls by the certificate in the offer | There is no authority to trust |
-| One safety number for a whole group, a SHA-512 hash over all keys and names | The admin tells every member who the others are, so all have to see the same list |
-| Members tell each other this number at random times | An admin who shows different lists is noticed without anybody comparing |
+| One safety number for a whole group, a SHA-512 hash over all keys, their names and which of them belong to one person | The admin tells every member who the others are, so all have to see the same list |
+| Members tell each other this number about once a day | An admin who shows different lists is noticed without anybody comparing |
+| Votes contain a hash of the poll | Its author could show everybody the options in another order |
 | Invites are plain text without a scheme | Another app could register for the scheme and catch them |
 | Only the first device adds and removes others, and contacts are told | A stolen second device cannot take over the account |
 
@@ -180,7 +182,7 @@ everybody without a mailbox there.
 | Memory tagging, GWP-ASan and zeroed memory are on, where the phone supports them | Memory bugs become crashes instead of exploits |
 | Screens are marked as sensitive from Android 14 on | Accessibility services that are not declared as tools for people with disabilities cannot read them |
 | The keys of Tor stay in memory or in the encrypted database | Tor would write them to plain files |
-| The bridge is deleted from the files of Tor every minute | Tor cannot be told to keep it in memory only |
+| The bridge is deleted from the files of Tor every few seconds | Tor writes it again every minute. Its read-only mode would not learn how slow a bridge is |
 | Reactions are limited to a fixed list of emoji | Any other text could pretend to be a message |
 
 ### Bridges
@@ -265,7 +267,8 @@ cargo test --workspace --locked
 cd android && ./gradlew assembleDebug lintDebug
 ```
 
-CodeQL and Semgrep also scan the code and the workflows, OpenSSF Scorecard rates the
+The checks also fuzz the server for a minute with
+[`fuzz/`](fuzz/fuzz_targets/server.rs). CodeQL and Semgrep scan the code and the workflows, OpenSSF Scorecard rates the
 repository, and pull requests must not add packages with known vulnerabilities.
 
 The tests in [`core/src/tests.rs`](core/src/tests.rs) start whole phones and a server in

@@ -163,7 +163,11 @@ pub struct Poll {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Answer {
     Reaction(Option<String>),
-    Votes(Vec<u32>),
+    Votes {
+        // The author could show everybody the options in another order.
+        poll: [u8; 32],
+        options: Vec<u32>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

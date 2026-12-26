@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use sha2::{Digest, Sha256};
 
 use crate::content::{Answer, Identifier, MAX_POLL_OPTIONS, Poll};
 use crate::database::{Contact, query_all};
@@ -12,6 +13,8 @@ pub const REACTIONS: [&str; 40] = [
     "❓", "👀", "😀", "😅", "😉", "😊", "😍", "😘", "😎", "🤔", "😐", "🙄", "😴", "😭",
     "😱", "🤯", "🥳", "🤗", "🤝", "💪", "👋", "👌", "✌️", "🤞", "☕", "🚀",
 ];
+
+const MAX_EARLY_RESPONSES: i64 = 64;
 
 #[derive(Eq, Hash, PartialEq)]
 pub struct Target {
@@ -28,9 +31,9 @@ pub fn is_valid(answer: &Answer) -> bool {
     match answer {
         Answer::Reaction(None) => true,
         Answer::Reaction(Some(emoji)) => REACTIONS.contains(&emoji.as_str()),
-        Answer::Votes(votes) => {
-            votes.len() <= MAX_POLL_OPTIONS
-                && votes.iter().all(|vote| *vote < MAX_POLL_OPTIONS as u32)
+        Answer::Votes { options, .. } => {
+            options.len() <= MAX_POLL_OPTIONS
+                && options.iter().all(|vote| *vote < MAX_POLL_OPTIONS as u32)
         }
     }
 }
@@ -48,6 +51,34 @@ pub fn target(connection: &Connection, message: i64) -> Result<(i64, Target)> {
     found.optional()?.ok_or(Error::UnknownConversation)
 }
 
+pub fn vote(connection: &Connection, message: i64, options: Vec<u32>) -> Result<Answer> {
+    let statement = "SELECT text, poll FROM messages WHERE id = ? AND poll NOT NULL";
+    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
+    let (text, poll): (String, String) = connection
+        .query_row(statement, [message], read)
+        .optional()?
+        .ok_or(Error::InvalidMessage)?;
+    let poll = serde_json::from_str(&poll).map_err(|_| Error::Storage)?;
+    Ok(Answer::Votes {
+        poll: digest(&text, &poll),
+        options,
+    })
+}
+
+fn digest(question: &str, poll: &Poll) -> [u8; 32] {
+    let bytes = postcard::to_stdvec(&(question, poll)).expect("texts can be encoded");
+    Sha256::digest(bytes).into()
+}
+
+fn count_early(connection: &Connection, conversation: i64, person: &[u8]) -> Result<i64> {
+    let statement = "SELECT count(*) FROM responses WHERE conversation = ? AND person = ?
+         AND NOT EXISTS (SELECT 1 FROM messages
+          WHERE messages.conversation = responses.conversation
+          AND messages.author = responses.author AND identifier = message)";
+    Ok(connection
+        .query_row(statement, params![conversation, person], |row| row.get(0))?)
+}
+
 pub fn store(
     connection: &Connection,
     conversation: i64,
@@ -61,6 +92,9 @@ pub fn store(
         Some(sender) => groups::person_of(connection, conversation, sender)?,
         None => Vec::new(),
     };
+    if count_early(connection, conversation, &person)? >= MAX_EARLY_RESPONSES {
+        return Ok(());
+    }
     let name = sender
         .map(|sender| groups::name_of(connection, conversation, sender))
         .transpose()?;
@@ -74,7 +108,7 @@ pub fn store(
             target.author,
             target.message,
             person,
-            matches!(answer, Answer::Votes(_)),
+            matches!(answer, Answer::Votes { .. }),
             name,
             serde_json::to_string(answer).map_err(|_| Error::Storage)?,
             sent_at,
@@ -88,8 +122,9 @@ pub fn all(
     connection: &Connection,
     conversation: i64,
 ) -> Result<HashMap<Target, Vec<Response>>> {
-    let statement = "SELECT author, message, name, answer FROM responses
-         WHERE conversation = ? ORDER BY received_at";
+    let statement = "SELECT author, message, responses.name, answer
+         FROM responses JOIN messages USING (conversation, author)
+         WHERE conversation = ? AND identifier = message ORDER BY received_at";
     let rows = query_all(connection, statement, [conversation], |row| {
         let target = Target {
             author: row.get(0)?,
@@ -130,7 +165,8 @@ pub fn reactions(responses: &[Response]) -> Vec<Reaction> {
     reactions
 }
 
-pub fn count(poll: Poll, responses: &[Response]) -> PollResult {
+pub fn count(question: &str, poll: Poll, responses: &[Response]) -> PollResult {
+    let asked = digest(question, &poll);
     let mut options: Vec<PollOption> = poll
         .options
         .into_iter()
@@ -141,9 +177,16 @@ pub fn count(poll: Poll, responses: &[Response]) -> PollResult {
         })
         .collect();
     for Response { name, answer } in responses {
-        let Answer::Votes(votes) = answer else {
+        let Answer::Votes {
+            poll: answered,
+            options: votes,
+        } = answer
+        else {
             continue;
         };
+        if *answered != asked {
+            continue;
+        }
         let limit = if poll.allows_several { votes.len() } else { 1 };
         for (index, option) in (0..).zip(&mut options) {
             if !votes.iter().take(limit).any(|vote| *vote == index) {

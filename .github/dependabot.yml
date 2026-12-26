@@ -11,7 +11,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: cargo
-    directory: /
+    directories: [/, /fuzz]
     schedule:
       interval: monthly
     cooldown:
@@ -19,6 +19,10 @@ updates:
     groups:
       all:
         patterns: ["*"]
+    ignore:
+      # Random generators for libsignal have to come from the version it uses.
+      - dependency-name: rand
+        update-types: [version-update:semver-minor]
 
   - package-ecosystem: gradle
     directory: /android

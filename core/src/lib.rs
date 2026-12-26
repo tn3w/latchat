@@ -102,6 +102,7 @@ pub struct GroupMember {
     pub conversation: Option<i64>,
     pub is_connected: bool,
     pub is_verified: bool,
+    pub devices: u32,
     pub warning: Option<MemberWarning>,
 }
 
@@ -387,10 +388,6 @@ impl Latchat {
         self.is_foreground.send_replace(is_foreground);
     }
 
-    pub fn forget_bridge_files(&self) {
-        tor::forget_bridges(&self.directory);
-    }
-
     pub fn settings(&self) -> Result<Settings> {
         self.read(|connection| Ok(database::settings(connection)?.in_effect()))
     }
@@ -616,7 +613,9 @@ impl Latchat {
     }
 
     pub fn vote(&self, message: i64, options: Vec<u32>) -> Result<()> {
-        self.respond(message, &Answer::Votes(options))
+        let answer =
+            self.read(|connection| responses::vote(connection, message, options))?;
+        self.respond(message, &answer)
     }
 
     pub fn send_file(
@@ -847,6 +846,12 @@ impl Drop for Latchat {
     }
 }
 
+// Only while Tor does not run, because it still needs some of these files.
+#[uniffi::export]
+pub fn forget_tor_traces(directory: String) {
+    tor::forget_traces(Path::new(&directory));
+}
+
 fn clean_regularly(core: &Weak<Core>, directory: &Path) {
     for round in 1.. {
         thread::sleep(CLEANING_INTERVAL);
@@ -857,9 +862,7 @@ fn clean_regularly(core: &Weak<Core>, directory: &Path) {
         if let Err(error) = core.clean(is_thorough) {
             debug!("cleaning failed: {error}");
         }
-        if is_thorough {
-            tor::forget_bridges(directory);
-        }
+        tor::forget_bridges(directory);
     }
 }
 

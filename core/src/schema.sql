@@ -58,7 +58,8 @@ CREATE TABLE sessions (
 CREATE TABLE groups (
     id INTEGER PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
     admin BLOB,
-    own_name TEXT NOT NULL
+    own_name TEXT NOT NULL,
+    own_person BLOB NOT NULL
 );
 
 CREATE TABLE members (
@@ -67,8 +68,9 @@ CREATE TABLE members (
     person BLOB NOT NULL,
     name TEXT NOT NULL,
     contact INTEGER REFERENCES contacts ON DELETE SET NULL,
-    told_number TEXT,
+    told_at INTEGER,
     seen_number TEXT,
+    seen_at INTEGER,
     differs_since INTEGER,
     PRIMARY KEY (group_id, identity)
 );

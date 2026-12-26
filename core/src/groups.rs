@@ -3,7 +3,7 @@ use sha2::{Digest, Sha512};
 
 use crate::content::{Content, Identifier, Member, SharedConversation};
 use crate::database::{
-    Contact, ContactState, NewContact, clean_name, connected_contact, contact,
+    Contact, ContactState, DAY, NewContact, clean_name, connected_contact, contact,
     conversation_by_identifier, create_contact, create_conversation, devices, own_name,
     pick_mailbox, query_all, set_verified, settings, shared_conversation, store_notice,
     text_setting,
@@ -19,6 +19,7 @@ const MAX_MEMBERS: usize = 32;
 pub const MAX_GROUPS_PER_ADMIN: i64 = 8;
 const MAX_HIDDEN_CONTACTS: i64 = 1024;
 pub const MAX_LISTED_MEMBERS: usize = MAX_MEMBERS + 1;
+const NUMBER_INTERVAL: i64 = DAY;
 const NUMBER_PARTS: usize = 12;
 const NUMBER_PART_BYTES: usize = 5;
 
@@ -27,6 +28,7 @@ pub struct Group {
     pub identifier: Identifier,
     admin: Option<Vec<u8>>,
     own_name: String,
+    own_person: Identifier,
 }
 
 impl Group {
@@ -48,15 +50,15 @@ pub fn find(connection: &Connection, identifier: &Identifier) -> Result<Option<G
 }
 
 pub fn get(connection: &Connection, id: i64) -> Result<Option<Group>> {
-    let statement =
-        "SELECT id, identifier, admin, own_name FROM groups JOIN conversations USING (id)
-         WHERE id = ?";
+    let statement = "SELECT id, identifier, admin, own_name, own_person
+         FROM groups JOIN conversations USING (id) WHERE id = ?";
     let group = connection.query_row(statement, [id], |row| {
         Ok(Group {
             id: row.get(0)?,
             identifier: row.get(1)?,
             admin: row.get(2)?,
             own_name: row.get(3)?,
+            own_person: row.get(4)?,
         })
     });
     Ok(group.optional()?)
@@ -67,8 +69,14 @@ pub fn create(connection: &Connection, name: &str, contacts: &[i64]) -> Result<i
         timer: settings(connection)?.default_timer,
         ..SharedConversation::new(name)
     };
-    let id = insert(connection, &conversation, None, &own_name(connection)?)?;
     let own_person = conversation.identifier;
+    let id = insert(
+        connection,
+        &conversation,
+        None,
+        &own_name(connection)?,
+        own_person,
+    )?;
     for device in devices(connection, None)? {
         insert_member(connection, id, own_person, &device)?;
     }
@@ -195,15 +203,21 @@ pub fn has_member(connection: &Connection, id: i64, contact: &Contact) -> Result
         .any(|member| member.identity == contact.identity))
 }
 
-// Covers all keys and names, because the admin tells every member who the others are.
+// Covers keys, names and whose keys belong together, because the admin tells every
+// member who the others are.
 pub fn safety_number(connection: &Connection, id: i64) -> Result<String> {
     let group = get(connection, id)?.ok_or(Error::UnknownConversation)?;
-    let mut listed: Vec<(Vec<u8>, String)> = members(connection, id)?
+    let own = Member {
+        identity: own_identity(connection)?,
+        person: group.own_person,
+        name: group.own_name,
+    };
+    let mut listed: Vec<Member> = members(connection, id)?
         .into_iter()
-        .map(|known| (known.member.identity, known.member.name))
-        .chain([(own_identity(connection)?, group.own_name)])
+        .map(|known| known.member)
+        .chain([own])
         .collect();
-    listed.sort();
+    listed.sort_by(|first, second| first.identity.cmp(&second.identity));
 
     let bytes = postcard::to_stdvec(&("latchat group", group.identifier, listed))?;
     // All 60 digits come from one hash, or an admin could search for two lists of
@@ -218,44 +232,30 @@ pub fn safety_number(connection: &Connection, id: i64) -> Result<String> {
         .collect())
 }
 
-pub fn tell_numbers(connection: &Connection, chance: f64) -> Result<()> {
-    let statement = "SELECT DISTINCT group_id FROM members";
-    let ids: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
-    for id in ids {
-        let number = safety_number(connection, id)?;
-        connection.execute(
-            "UPDATE members SET differs_since = NULL
-             WHERE group_id = ? AND seen_number = ?",
-            params![id, number],
-        )?;
-        let statement =
-            "SELECT contact FROM members JOIN contacts ON contacts.id = contact
-             WHERE group_id = ? AND state = 'connected' AND told_number IS NOT ?";
-        let untold: Vec<i64> =
-            query_all(connection, statement, params![id, number], |row| row.get(0))?;
-        for contact in untold {
-            if rand::random_bool(chance) {
-                tell_number(connection, id, contact, &number)?;
-            }
-        }
+// Does not depend on what others send, or they could ask whether the phone is online.
+pub fn tell_a_number(connection: &Connection, chance: f64) -> Result<()> {
+    if !rand::random_bool(chance) {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn tell_number(
-    connection: &Connection,
-    id: i64,
-    contact: i64,
-    number: &str,
-) -> Result<()> {
+    let statement =
+        "SELECT group_id, contact FROM members JOIN contacts ON contacts.id = contact
+         WHERE state = 'connected' AND coalesce(told_at, 0) < ?
+         ORDER BY random() LIMIT 1";
+    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
+    let found = connection
+        .query_row(statement, [now() - NUMBER_INTERVAL], read)
+        .optional()?;
+    let Some((id, contact)) = found else {
+        return Ok(());
+    };
     let content = Content::GroupNumber {
         group: shared_conversation(connection, id)?.identifier,
-        number: number.to_owned(),
+        number: safety_number(connection, id)?,
     };
     send(connection, contact, content)?;
     connection.execute(
-        "UPDATE members SET told_number = ? WHERE group_id = ? AND contact = ?",
-        params![number, id, contact],
+        "UPDATE members SET told_at = ? WHERE group_id = ? AND contact = ?",
+        [now(), id, contact],
     )?;
     Ok(())
 }
@@ -267,15 +267,11 @@ pub fn compare_number(
     number: &str,
 ) -> Result<()> {
     let differs = number != safety_number(connection, id)?;
-    // The other app has to learn about a difference too, but only once, or both would
-    // answer each other forever.
     connection.execute(
-        "UPDATE members SET seen_number = ?1,
-         told_number = CASE WHEN ?2 AND differs_since IS NULL THEN NULL
-             ELSE told_number END,
-         differs_since = CASE WHEN ?2 THEN coalesce(differs_since, ?3) END
+        "UPDATE members SET seen_number = ?1, seen_at = ?2,
+         differs_since = CASE WHEN ?3 THEN coalesce(differs_since, ?2) END
          WHERE group_id = ?4 AND identity = ?5",
-        params![number, differs, now(), id, sender.identity],
+        params![number, now(), differs, id, sender.identity],
     )?;
     Ok(())
 }
@@ -308,14 +304,15 @@ pub fn receive_update(
         }
         None => {
             let admin = sender.identity.as_deref();
-            insert(connection, conversation, admin, &own_name)?
+            insert(connection, conversation, admin, &own_name, own_entry.person)?
         }
     };
-    let renamed = connection.execute(
-        "UPDATE groups SET own_name = ?1 WHERE id = ?2 AND own_name != ?1",
-        params![own_name, id],
+    let changed = connection.execute(
+        "UPDATE groups SET own_name = ?1, own_person = ?2
+         WHERE id = ?3 AND (own_name, own_person) != (?1, ?2)",
+        params![own_name, own_entry.person, id],
     )?;
-    if renamed > 0 {
+    if changed > 0 {
         set_verified(connection, id, false)?;
     }
     let others: Vec<&Member> = listed
@@ -491,7 +488,9 @@ pub fn forward_introduction(
         return Ok(());
     };
 
-    let are_members = has_member(connection, group.id, sender)?
+    // Nobody needs this for themselves, but it would show that the phone is online.
+    let are_members = recipient.id != sender.id
+        && has_member(connection, group.id, sender)?
         && has_member(connection, group.id, &recipient)?;
     if !are_members {
         return Ok(());
@@ -563,16 +562,10 @@ pub fn receive_leave(
         return Ok(());
     }
     let members = members(connection, group.id)?;
-    let leaving = members
-        .iter()
-        .find(|known| Some(&known.member.identity) == sender.identity.as_ref());
-    if let Some(KnownMember {
-        contact: Some(contact),
-        ..
-    }) = leaving
-    {
-        remove_person(connection, group.id, *contact)?;
+    if !members.iter().any(|known| known.contact == Some(sender.id)) {
+        return Ok(());
     }
+    remove_person(connection, group.id, sender.id)?;
     if group.admin.is_none() {
         announce(connection, group.id)?;
     }
@@ -584,7 +577,7 @@ fn announce(connection: &Connection, id: i64) -> Result<()> {
     let group = get(connection, id)?.ok_or(Error::UnknownConversation)?;
     let own = Member {
         identity: own_identity(connection)?,
-        person: conversation.identifier,
+        person: group.own_person,
         name: group.own_name,
     };
     let members = members(connection, id)?;
@@ -624,11 +617,12 @@ fn insert(
     conversation: &SharedConversation,
     admin: Option<&[u8]>,
     own_name: &str,
+    own_person: Identifier,
 ) -> Result<i64> {
     let id = create_conversation(connection, conversation)?;
     connection.execute(
-        "INSERT INTO groups (id, admin, own_name) VALUES (?, ?, ?)",
-        params![id, admin, own_name],
+        "INSERT INTO groups (id, admin, own_name, own_person) VALUES (?, ?, ?, ?)",
+        params![id, admin, own_name, own_person],
     )?;
     Ok(id)
 }

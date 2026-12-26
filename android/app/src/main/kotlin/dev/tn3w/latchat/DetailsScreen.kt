@@ -127,7 +127,15 @@ private fun MemberRow(member: GroupMember, onRemove: (Long) -> Unit) {
     ListItem(
         supportingContent = {
             Column {
-                Text(stringResource(state))
+                val devices = member.devices.toInt()
+                val shown = stringResource(state)
+                Text(
+                    if (devices < 2) {
+                        shown
+                    } else {
+                        stringResource(R.string.on_devices, shown, devices)
+                    },
+                )
                 member.warning?.let {
                     val color = MaterialTheme.colorScheme.error
                     Text(stringResource(describe(it)), color = color)

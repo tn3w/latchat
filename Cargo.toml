@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 [workspace.dependencies]
 latchat-server = { path = "server" }
 latchat-wire = { path = "wire" }
-postcard = { version = "1", features = ["use-std"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 rand = "0.9"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -21,10 +21,26 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 
+# Tests spend most of their time in cryptography and the database.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [profile.dev.package.equix]
 opt-level = 3
 
 [profile.dev.package.hashx]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.spqr]
 opt-level = 3
 
 [profile.release]

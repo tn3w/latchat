@@ -58,8 +58,8 @@ flowchart LR
 - **Invites** work once. Compare the safety number to rule out that somebody replaced an
   invite on its way or opened it first.
 - **Groups** have one safety number that covers all members and their keys. The apps also
-  compare their lists of members, and warn about a member who has the name of a contact
-  but a different key.
+  compare their lists of members, and warn about a member whose name looks like the one of
+  a contact but who has a different key.
 - **Traffic** looks the same whether you write or not. The app sends cover traffic for
   that.
 - **Calls** run over a temporary onion service on the phone of the caller. The server only
@@ -93,15 +93,20 @@ flowchart LR
   content.
 - **Groups**: the admin introduces members to each other and could replace the keys of
   members you do not know otherwise. Compare the safety number of the group, best with
-  everybody. A warning about different lists takes at least two days and needs another
-  member who is a contact of yours.
+  everybody, and look at how many devices each member has. A warning about different
+  lists takes at least two days and needs another member who is a contact of yours.
 - **Receipts**: your app still confirms messages if you hide the delivery, and to members
   of a group who are not your contacts, because their apps would otherwise repeat them. It
-  does so hours later at a random time, which shows only that you were online then.
+  does so hours later at a random time, which shows only that you were online then. Many
+  members who work together learn it more often, up to every half hour.
+- **Servers of others**: whoever runs a server sees when your app delivers something there.
+  If only strangers from a group use it, your app asks at growing intervals of up to 85
+  minutes, so your messages can also reach them that much later. Hidden delivery does not
+  slow this down for your contacts, and joining a group is answered at once.
 - **Tor's files**: Tor writes the address of your bridge into unencrypted files. latchat
-  deletes it every minute and when it locks or closes. If Android ends the app, it can
-  stay until the next start. The other files of Tor show that you use Tor, but not what
-  for.
+  deletes it within a few seconds, when it closes and when it starts. If Android ends the
+  app in between, it stays until then. The other files of Tor show that you use Tor, but
+  not what for.
 
 ## Get latchat
 

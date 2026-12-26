@@ -1,0 +1,33 @@
+# Every entry has to say why the problem cannot reach latchat.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0071"
+reason = "rsa: only private keys leak. Tor pins this version and latchat has no RSA keys."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+reason = "crypto-bigint: listed in Cargo.lock for an unused feature, never compiled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+reason = "bincode: unmaintained. Listed for an unused feature, never compiled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono: unmaintained. Listed for an unused feature, never compiled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+reason = "basic-toml: unmaintained. UniFFI uses it only during the build."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste: unmaintained. Tor uses it only during the build."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0173"
+reason = "proc-macro-error2: unmaintained. libsignal uses it only during the build."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542"
+reason = "humantime: unmaintained, without a known problem. Tor needs it for its settings."

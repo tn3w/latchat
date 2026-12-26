@@ -79,6 +79,7 @@ impl Dialer for Network {
             address,
             streams: Box::pin(streams),
             _service: None,
+            _state: None,
         })
     }
 }
@@ -1216,6 +1217,13 @@ async fn trip(network: &Arc<Network>) -> Trip {
     }
 }
 
+fn count(phone: &Phone, statement: &str) -> i64 {
+    let read = |connection: &rusqlite::Connection| {
+        Ok(connection.query_row(statement, [], |row| row.get(0))?)
+    };
+    phone.app.read(read).unwrap()
+}
+
 fn warnings(phone: &Phone, group: i64) -> Vec<(String, MemberWarning)> {
     let members = phone.app.group_members(group).unwrap();
     members
@@ -1288,13 +1296,17 @@ async fn members_notice_when_the_admin_shows_them_different_lists() {
         members,
     };
     trip.alice.app.core.tell(trip.to_carol, &forged).unwrap();
+    eventually("Carol gets the forged list", || {
+        count(&trip.carol, "SELECT count(*) FROM members") == 3
+    })
+    .await;
+    for phone in [&trip.bob, &trip.carol] {
+        run_sql(phone, "UPDATE members SET told_at = NULL");
+    }
 
     let has_seen_difference = |phone: &Phone| {
         let statement = "SELECT count(*) FROM members WHERE differs_since NOT NULL";
-        let read = |connection: &rusqlite::Connection| {
-            Ok(connection.query_row(statement, [], |row| row.get::<_, i64>(0))?)
-        };
-        phone.app.read(read).unwrap() > 0
+        count(phone, statement) > 0
     };
     eventually("Bob and Carol see that their lists differ", || {
         has_seen_difference(&trip.bob) && has_seen_difference(&trip.carol)
@@ -1533,7 +1545,7 @@ fn bridges_do_not_stay_in_the_files_of_tor() {
         .execute("INSERT INTO BridgeDescs VALUES (?)", [secret])
         .unwrap();
 
-    phone.app.forget_bridge_files();
+    crate::forget_tor_traces(phone.directory.to_string_lossy().into());
     assert!(!guards.exists());
     let bytes = std::fs::read(&cache).unwrap();
     let mut parts = bytes.windows(secret.len());
@@ -1545,4 +1557,238 @@ fn cleaning_a_name_twice_changes_nothing() {
     let name = format!("{} b", "a".repeat(63));
     let cleaned = crate::database::clean_name(&name);
     assert_eq!(crate::database::clean_name(&cleaned), cleaned);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_cannot_hide_a_key_behind_another_member() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let carol = Phone::new("Carol").member();
+    let mut hidden = Phone::new("Mallory").member();
+    hidden.name = "Carol".into();
+    let mut show = |group, hidden_as| {
+        hidden.person = hidden_as;
+        let members = vec![alice.member(), bob.member(), carol.clone(), hidden.clone()];
+        let forged = Content::Group {
+            group: [group; 16],
+            name: format!("Group {group}"),
+            timer: 0,
+            members,
+        };
+        alice.app.core.tell(to_bob, &forged).unwrap();
+    };
+    show(1, carol.person);
+    show(2, bob.member().person);
+    eventually("both groups arrive", || {
+        bob.conversation("Group 1").is_some() && bob.conversation("Group 2").is_some()
+    })
+    .await;
+
+    let devices = |name: &str| -> Vec<(String, u32)> {
+        let group = bob.conversation(name).unwrap();
+        let members = bob.app.group_members(group).unwrap();
+        members
+            .into_iter()
+            .map(|member| (member.name, member.devices))
+            .collect()
+    };
+    assert_eq!(
+        devices("Group 1"),
+        [("Alice".into(), 1), ("Carol".into(), 2)]
+    );
+    let apart = [
+        ("Alice".into(), 1),
+        ("Carol".into(), 1),
+        ("Carol".into(), 1),
+    ];
+    assert_eq!(devices("Group 2"), apart);
+
+    // The same group with other owners of the keys needs another number.
+    let trip = bob.conversation("Group 1").unwrap();
+    let number = bob.app.safety_number(trip).unwrap();
+    show(1, [9; 16]);
+    eventually("the number changes", || {
+        bob.app.safety_number(trip).unwrap() != number
+    })
+    .await;
+}
+
+#[test]
+fn names_that_look_the_same_count_as_the_same() {
+    let look = crate::database::look;
+    for imitation in [
+        "ALICE",
+        "AIice",
+        "Al\u{200d}ice",
+        "\u{410}lice",
+        "Alic\u{435}",
+    ] {
+        assert_eq!(look(imitation), look("Alice"), "{imitation}");
+    }
+    assert_ne!(look("Alina"), look("Alice"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_of_strangers_are_asked_less_and_less() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hostile = tor::address_of(&[5; 32]);
+    server.network.add(&hostile, listener.local_addr().unwrap());
+    let visits = Arc::new(Mutex::new(0));
+    let counted = visits.clone();
+    tokio::spawn(async move {
+        let (acceptor, _) = latchat_wire::tls::create_acceptor().unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            *counted.lock().unwrap() += 1;
+            // Closing right after a good start must not look like success.
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+
+    let stranger = trip.carol.contact_with(&trip.bob).id;
+    let moved =
+        format!("UPDATE contacts SET writes_to = '{hostile}' WHERE id = {stranger}");
+    run_sql(&trip.carol, &moved);
+    let group = trip.carols;
+    trip.carol.app.send_text(group, "Hello".into()).unwrap();
+    sleep(Duration::from_secs(3)).await;
+    let visits = *visits.lock().unwrap();
+    assert!((1..10).contains(&visits), "{visits} visits");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_who_moves_gets_no_quick_answer() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let bob = trip.carol.contact_with(&trip.bob).id;
+    let alice = trip.carol.contact_with(&trip.alice).id;
+    let resent_at = |contact: i64| {
+        trip.carol
+            .app
+            .core
+            .database
+            .transact(|connection| {
+                connection.execute("DELETE FROM outbox", [])?;
+                let content = text_to(None, "Waiting");
+                crate::outbox::send(connection, contact, content)?;
+                connection.execute("UPDATE outbox SET stored_at = ?", [crate::now()])?;
+                crate::outbox::move_to(connection, contact, DEFAULT_SERVER)?;
+                crate::outbox::move_to(connection, contact, DEFAULT_SERVER)?;
+                let due = crate::outbox::due(connection, 1)?;
+                connection.execute("DELETE FROM outbox", [])?;
+                Ok(due.len())
+            })
+            .unwrap()
+    };
+    assert_eq!(resent_at(alice), 1);
+    assert_eq!(resent_at(bob), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_members_can_leave() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let removed = trip.alice.contact_with(&trip.carol).id;
+    let group = trip
+        .alice
+        .app
+        .read(|connection| crate::shared_conversation(connection, trip.alices))
+        .unwrap()
+        .identifier;
+    trip.alice
+        .app
+        .remove_from_group(trip.alices, removed)
+        .unwrap();
+    eventually("everybody knows it", || trip.alice.is_settled()).await;
+    let to_bob = trip.alice.contact_with(&trip.bob).id;
+    let sent = format!("SELECT sequence FROM contacts WHERE id = {to_bob}");
+    let before = count(&trip.alice, &sent);
+    let carol = trip.carol.contact_with(&trip.alice).conversation.unwrap();
+    let leave = Content::LeaveGroup { group };
+    trip.carol.app.core.tell(carol, &leave).unwrap();
+    let to_alice = trip.carol.contact_with(&trip.alice).id;
+    let waiting = format!("SELECT count(*) FROM outbox WHERE contact = {to_alice}");
+    eventually("the message arrives", || count(&trip.carol, &waiting) == 0).await;
+    // Receipts and numbers for Bob would count too.
+    assert!(count(&trip.alice, &sent) <= before + 1);
+    assert_eq!(trip.alice.app.group_members(trip.alices).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_messages_expire_and_cannot_fill_the_phone() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let early = text_to(Some([7; 16]), &"x".repeat(MAX_TEXT_SIZE));
+    for _ in 0..20 {
+        alice.app.core.tell(to_bob, &early).unwrap();
+    }
+    eventually("the texts arrive", || alice.is_settled()).await;
+    let kept = "SELECT count(*) FROM early_messages";
+    assert_eq!(count(&bob, kept), 16);
+
+    run_sql(&bob, "UPDATE early_messages SET received_at = 1");
+    alice
+        .app
+        .create_group("Other".into(), vec![to_bob])
+        .unwrap();
+    eventually("the group arrives", || bob.conversation("Other").is_some()).await;
+    let old = "SELECT count(*) FROM early_messages WHERE received_at = 1";
+    assert_eq!(count(&bob, old), 16);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn votes_count_only_for_the_same_poll() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let options = vec!["Yes".into(), "No".into()];
+    let question = "Shall we go?".into();
+    trip.alice
+        .app
+        .send_poll(trip.alices, question, options, false)
+        .unwrap();
+    let polls = "SELECT count(*) FROM messages WHERE poll NOT NULL";
+    eventually("the poll arrives", || {
+        count(&trip.bob, polls) == 1 && count(&trip.carol, polls) == 1
+    })
+    .await;
+    let swapped = r#"{"options":["No","Yes"],"allows_several":false}"#;
+    run_sql(
+        &trip.carol,
+        &format!("UPDATE messages SET poll = '{swapped}'"),
+    );
+
+    let asked = trip.bob.app.messages(trip.bobs, 1).unwrap().remove(0);
+    trip.bob.app.vote(asked.id, vec![0]).unwrap();
+    let voters = |phone: &Phone, group| -> usize {
+        let poll = phone.app.messages(group, 1).unwrap().remove(0).poll;
+        let options = poll.unwrap().options;
+        options.iter().map(|option| option.voters.len()).sum()
+    };
+    eventually("Alice sees the vote", || {
+        voters(&trip.alice, trip.alices) == 1
+            && count(&trip.carol, "SELECT count(*) FROM responses") == 1
+    })
+    .await;
+    assert_eq!(voters(&trip.carol, trip.carols), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_disappear_after_the_group_is_left() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let bob = trip.carol.contact_with(&trip.bob).id;
+    trip.carol.app.delete_conversation(trip.carols).unwrap();
+    let to_carol = trip.bob.contact_with(&trip.carol).conversation.unwrap();
+    let arrived = format!("SELECT max(id) FROM contacts WHERE id = {bob}");
+    assert_eq!(count(&trip.carol, &arrived), bob);
+    run_sql(&trip.carol, "DELETE FROM receipts");
+    trip.bob
+        .app
+        .core
+        .tell(to_carol, &text_to(None, "Stay"))
+        .unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let waiting = format!("SELECT count(*) FROM receipts WHERE contact = {bob}");
+    assert_eq!(count(&trip.carol, &waiting), 0);
 }

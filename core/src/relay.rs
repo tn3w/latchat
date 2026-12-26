@@ -41,9 +41,13 @@ const USUAL_EFFORT: u32 = 16;
 const MAX_EFFORT: u32 = 4096;
 const MAX_EFFORT_ELSEWHERE: u32 = 256;
 const MAX_REDIAL_DOUBLINGS: u32 = 4;
+// Up to 85 minutes. Strangers in a group choose these servers and would otherwise see all
+// the time whether the phone is online.
+const MAX_DISTRUSTED_DOUBLINGS: u32 = 9;
 // How often a late receipt gets the chance to be sent within its mean delay. The delay
 // has no memory, so a phone that comes online does not send everything at once.
 const LATE_CHANCES: u32 = 120;
+const NUMBER_CHANCE: f64 = 0.1;
 const LOCAL_BUFFER: usize = 64 * 1024;
 const CALL_SLOWDOWN: u32 = 4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -155,7 +159,7 @@ enum Signal {
     Closed(Route, bool),
     Answered(Route, Job, Response),
     Retry(i64),
-    PeerOffline(String),
+    PeerFailed(String),
 }
 
 struct Circuit {
@@ -167,6 +171,13 @@ struct Circuit {
     puzzle: Option<Puzzle>,
     proof: Option<Proof>,
     used_at: Instant,
+}
+
+impl Circuit {
+    fn end(&mut self) {
+        self.requests = mpsc::channel(1).0;
+        self.is_open = false;
+    }
 }
 
 pub struct Relay {
@@ -403,7 +414,7 @@ impl Relay {
         let chance = 1.0 / f64::from(LATE_CHANCES);
         self.core.database.transact(|connection| {
             outbox::send_late_receipts(connection, chance, delay / 2)?;
-            groups::tell_numbers(connection, chance)
+            groups::tell_a_number(connection, NUMBER_CHANCE)
         })
     }
 
@@ -422,8 +433,7 @@ impl Relay {
             let is_idle = circuit.is_open && circuit.unanswered == 0;
             let is_old = circuit.used_at.elapsed() > UNUSED_CIRCUIT_LIFETIME;
             if !is_known && is_idle && is_old {
-                circuit.requests = mpsc::channel(1).0;
-                circuit.is_open = false;
+                circuit.end();
             }
         }
     }
@@ -690,10 +700,7 @@ impl Relay {
             Signal::Retry(row) => {
                 self.in_flight.remove(&row);
             }
-            Signal::PeerOffline(server) => {
-                let doublings = self.redials.entry(server).or_default();
-                *doublings = (*doublings + 1).min(MAX_REDIAL_DOUBLINGS);
-            }
+            Signal::PeerFailed(server) => self.count_failure(&server),
             Signal::Answered(route, job, response) => {
                 self.answer(route, job, response)?;
             }
@@ -701,8 +708,20 @@ impl Relay {
         Ok(())
     }
 
+    fn count_failure(&mut self, server: &str) {
+        let limit = if self.servers.is_distrusted(server) {
+            MAX_DISTRUSTED_DOUBLINGS
+        } else {
+            MAX_REDIAL_DOUBLINGS
+        };
+        let doublings = self.redials.entry(server.to_owned()).or_default();
+        *doublings = (*doublings + 1).min(limit);
+    }
+
     fn mark_open(&mut self, route: &Route, challenge: Option<[u8; 32]>) {
-        self.redials.remove(route.server());
+        if !self.servers.is_distrusted(route.server()) {
+            self.redials.remove(route.server());
+        }
         let is_shared = self.servers.is_shared(route.server());
         // Only contacts know the other servers, so those ask for no puzzles.
         let effort = if is_shared { USUAL_EFFORT } else { 0 };
@@ -794,8 +813,10 @@ impl Relay {
             }
         }
 
+        let is_distrusted = self.servers.is_distrusted(route.server());
         match (job, response.outcome) {
             (Job::Put(row), Outcome::Stored) => {
+                self.redials.remove(route.server());
                 self.core.database.transact(|connection| {
                     let server = route.server();
                     outbox::mark_stored(connection, row, server, response.instance)
@@ -803,12 +824,15 @@ impl Relay {
                 self.in_flight.remove(&row);
                 self.core.listener.data_changed();
             }
-            (Job::Put(row), Outcome::Unpaid) => {
+            (Job::Put(row), Outcome::Unpaid) if !is_distrusted => {
                 self.in_flight.remove(&row);
             }
             (Job::Put(row), _) => {
+                if is_distrusted {
+                    self.count_failure(route.server());
+                }
                 let signals = self.signals.clone();
-                let delay = self.pace.retry;
+                let delay = self.redial_delay(route.server());
                 tokio::spawn(async move {
                     sleep(delay).await;
                     let _ = signals.send(Signal::Retry(row));
@@ -822,6 +846,13 @@ impl Relay {
             }
             (Job::Take | Job::Cover, _) => {}
         }
+        // The next visit then waits longer than the one before.
+        if is_distrusted
+            && route.is_receiving()
+            && let Some(circuit) = self.circuits.get_mut(&route)
+        {
+            circuit.end();
+        }
         Ok(())
     }
 
@@ -831,7 +862,12 @@ impl Relay {
             return Ok(());
         };
         // Sending to all contacts at once would show that they belong to one user.
-        let delay = jitter(self.pace.resend);
+        // Strangers could otherwise pretend to restart again and again.
+        let delay = jitter(if self.servers.is_distrusted(server) {
+            self.pace.late_receipt
+        } else {
+            self.pace.resend
+        });
         self.core.database.transact(|connection| {
             outbox::resend_after_restart(connection, *contact, server, instance, delay)
         })
@@ -996,7 +1032,8 @@ impl Relay {
         let dialer = self.dialer.clone();
         let signals = self.signals.clone();
         let retry = self.pace.retry;
-        let offline_delay = self.redial_delay(route.server());
+        let failure_delay = self.redial_delay(route.server());
+        let is_distrusted = self.servers.is_distrusted(route.server());
         let mailboxes = self
             .servers
             .is_hosted(route.server())
@@ -1011,6 +1048,7 @@ impl Relay {
             let is_failure = dialed
                 .as_ref()
                 .is_err_and(|error| !matches!(error, Error::PeerOffline));
+            let was_open = dialed.is_ok();
             let result = match dialed {
                 Ok((stream, challenge)) => {
                     let _ = signals.send(Signal::Opened(route.clone(), challenge));
@@ -1019,9 +1057,11 @@ impl Relay {
                 Err(error) => Err(error),
             };
             debug!("{route:?} closed: {result:?}");
-            let delay = if let Err(Error::PeerOffline) = result {
-                let _ = signals.send(Signal::PeerOffline(route.server().to_owned()));
-                offline_delay
+            let has_peer_failed =
+                matches!(result, Err(Error::PeerOffline)) || is_distrusted && was_open;
+            let delay = if has_peer_failed {
+                let _ = signals.send(Signal::PeerFailed(route.server().to_owned()));
+                failure_delay
             } else {
                 retry
             };
