@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::env;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Error, Result, Seek, Write, stdin, stdout};

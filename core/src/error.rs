@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use libsignal_core::curve::CurveError;
 use libsignal_protocol::SignalProtocolError;
 use rusqlite::ErrorCode;

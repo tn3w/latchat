@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;

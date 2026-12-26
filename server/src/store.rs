@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Result, Write};
 use std::time::{Duration, Instant};

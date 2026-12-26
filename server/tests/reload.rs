@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::net::TcpListener;
 use std::process::{Child, Command};
 use std::time::Duration;

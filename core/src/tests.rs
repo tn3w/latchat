@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -333,7 +336,8 @@ async fn eventually(what: &str, condition: impl Fn() -> bool) {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let result = timeout(Duration::from_secs(60), waiting).await;
+    // Only catches hangs: all tests at once keep a small CI runner busy for over a minute.
+    let result = timeout(Duration::from_secs(300), waiting).await;
     result.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 

@@ -1,3 +1,6 @@
+// Copyright the latchat contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};

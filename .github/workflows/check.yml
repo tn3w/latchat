@@ -1,3 +1,6 @@
+# Copyright the latchat contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 name: Check
 
 on:
@@ -47,6 +50,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: License headers
+        run: |
+          ! git grep -L "SPDX-License-Identifier: AGPL-3.0-only" -- "*.rs" "*.kt" "*.kts" \
+            "*.sql" "*.pro" "*.xml" "*.yml" ":!*/verification-metadata.xml" | grep .
       - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: ktlint
         env:

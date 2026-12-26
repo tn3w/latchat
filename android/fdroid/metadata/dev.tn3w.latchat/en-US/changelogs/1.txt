@@ -1,0 +1,8 @@
+The first version:
+
+- Chats and groups with text, voice messages, pictures, videos and files up to 1 MB
+- Reactions, polls and disappearing messages
+- Voice and video calls through Tor
+- End-to-end encryption with the Signal protocol, including post-quantum protection
+- Several devices per person
+- Your own server, or none

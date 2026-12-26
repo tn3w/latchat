@@ -8,11 +8,19 @@ No phone number · no email address · no contact directory
 </p>
 
 <p align="center">
+<a href="https://github.com/tn3w/latchat/releases/latest"><img src="https://img.shields.io/github/v/release/tn3w/latchat?style=flat-square&labelColor=061b28&label=version&color=0b6b62" alt="Latest version"></a>
 <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029)-0f4c57?style=flat-square&labelColor=061b28" alt="Android 10 or newer, API 29">
 <img src="https://img.shields.io/badge/encryption-Signal%20protocol-0b6b62?style=flat-square&labelColor=061b28" alt="Encrypted with the Signal protocol">
 <img src="https://img.shields.io/badge/network-WebTunnel%20%2B%20Tor-0b6b62?style=flat-square&labelColor=061b28" alt="Connected through WebTunnel and Tor">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-0f4c57?style=flat-square&labelColor=061b28" alt="AGPL-3.0 license"></a>
+<a href="https://github.com/tn3w/latchat/actions/workflows/check.yml"><img src="https://img.shields.io/github/actions/workflow/status/tn3w/latchat/check.yml?style=flat-square&labelColor=061b28&branch=main&label=CI&color=0f4c57" alt="CI status"></a>
 <a href="https://www.bestpractices.dev/projects/18744"><img src="https://img.shields.io/cii/level/18744?style=flat-square&labelColor=061b28&label=best%20practices&color=0f4c57" alt="OpenSSF Best Practices"></a>
+</p>
+
+<p align="center">
+<a href="https://github.com/tn3w/latchat/releases/latest/download/latchat.apk"><img src="https://dl.shlf.bid/badges/v2/get-it-on-github.png" height="60" alt="Get it on GitHub"></a>
+<a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%257B%2522id%2522%253A%2522dev.tn3w.latchat%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fgithub.com%252Ftn3w%252Flatchat%2522%252C%2522author%2522%253A%2522tn3w%2522%252C%2522name%2522%253A%2522latchat%2522%252C%2522additionalSettings%2522%253A%2522%257B%255C%2522apkFilterRegEx%255C%2522%253A%255C%2522%255Elatchat%255C%255C%255C%255C.apk%2524%255C%2522%257D%2522%257D"><img src="https://dl.shlf.bid/badges/v2/badge_obtainium.png" height="60" alt="Get it on Obtainium"></a>
+<a href="https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4"><img src="https://dl.shlf.bid/badges/v2/get-it-on.png" height="60" alt="Get it on F-Droid"></a>
 </p>
 
 <p align="center">
@@ -104,7 +112,40 @@ flowchart LR
 
 ## Get latchat
 
-There is no release to download yet. To build the app you need Rust, Go, CMake, Clang,
+<a href="https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4"><img src=".github/assets/fdroid-repository.svg" width="160" align="right" alt="QR code that adds the latchat repository to F-Droid"></a>
+
+The first release is being prepared. It will come in two ways, signed with the same key,
+and the buttons above will work:
+
+- **F-Droid**, with updates: scan the code with F-Droid, [open it on your phone](https://fdroid.link/#https://www.tn3w.dev/fdroid/repo?fingerprint=B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4),
+  or add the address under Settings › Repositories:
+
+  ```
+  https://www.tn3w.dev/fdroid/repo
+  ```
+
+- **APK** from the [releases](https://github.com/tn3w/latchat/releases), which you
+  [verify](.github/SECURITY.md#verify-a-release) and update yourself
+
+<details>
+<summary><b>Fingerprint and Tor</b></summary>
+
+Compare the fingerprint before you add the repository:
+
+```
+B1CE6C90DFB89492C43564B469C305B2722B59E1D991F2C9FBF7E46A54A642F4
+```
+
+If the address is blocked, turn on Tor in F-Droid and use the onion address:
+
+```
+http://tn3wmey4zrmlzip7loemmmvu6tesuxe3vwmfd2u4rsbccla2a4qht5id.onion/fdroid/repo
+```
+</details>
+
+### Build it yourself
+
+You need Rust, Go, CMake, Clang,
 protoc, a JDK and the Android SDK with its NDK. Then connect a phone and run:
 
 ```sh

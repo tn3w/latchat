@@ -1,0 +1,137 @@
+# Copyright the latchat contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Without a tag this only tries the build, because release tags can never be moved.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs the code of many packages, so it must not see any key.
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the tag with main and the version
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          grep -F "versionName = \"${GITHUB_REF_NAME#v}\"" android/app/build.gradle.kts
+      - uses: ./.github/actions/android
+        with:
+          cache: false
+      - run: ./gradlew assembleRelease
+        working-directory: android
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    # trixie-slim
+    container: debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    environment: release
+    defaults:
+      run:
+        shell: bash
+        working-directory: android/fdroid
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: android/fdroid
+      - run: >
+          apt-get update && apt-get install -y --no-install-recommends
+          apksigner fdroidserver imagemagick librsvg2-bin
+      - name: Describe the version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          code=$(grep -oP 'versionCode = \K\d+' ../app/build.gradle.kts)
+          # Only versions listed as builds show their changelog.
+          cat >> metadata/dev.tn3w.latchat.yml << EOF
+          Builds:
+            - versionName: $version
+              versionCode: $code
+          CurrentVersion: $version
+          CurrentVersionCode: $code
+          EOF
+          images=metadata/dev.tn3w.latchat/en-US/images
+          mkdir -p repo "$images/phoneScreenshots"
+          rsvg-convert -w 512 ../../.github/assets/latchat-icon.svg -o icon.png
+          cp icon.png "$images"
+          mogrify -format jpg -quality 90 -path "$images/phoneScreenshots" \
+            ../../.github/assets/screenshots/light/*.webp
+      - name: Sign the app and the F-Droid repository
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+        run: |
+          base64 -d <<< "$KEYSTORE_BASE64" > release.jks
+          base64 -d <<< "$FDROID_KEYSTORE_BASE64" > fdroid.keystore
+          chmod 600 release.jks fdroid.keystore
+          apk=repo/latchat-${GITHUB_REF_NAME#v}.apk
+          apksigner sign --ks release.jks --ks-pass env:KEYSTORE_PASSWORD \
+            --v4-signing-enabled false --out "$apk" app-release-unsigned.apk
+          fdroid update
+          mkdir dist
+          cp "$apk" dist/latchat.apk
+          tar -czf dist/fdroid-repo.tar.gz -C repo \
+            entry.jar index-v1.jar index-v2.json icons dev.tn3w.latchat "${apk#repo/}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: android/fdroid/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # Separate, so that no job with a key can change the repository.
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: sha256sum -- * > SHA256SUMS
+        working-directory: dist
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
+        with:
+          subject-path: dist/*
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" dist/latchat.sigstore.json
+          code=$(grep -oP 'versionCode = \K\d+' android/app/build.gradle.kts)
+          changelogs=android/fdroid/metadata/dev.tn3w.latchat/en-US/changelogs
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "latchat ${GITHUB_REF_NAME#v}" --notes-file "$changelogs/$code.txt"
