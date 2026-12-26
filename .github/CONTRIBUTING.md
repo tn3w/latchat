@@ -193,7 +193,7 @@ everybody without a mailbox there.
 | Memory tagging, GWP-ASan and zeroed memory are on, where the phone supports them | Memory bugs become crashes instead of exploits |
 | Screens are marked as sensitive from Android 14 on | Accessibility services that are not declared as tools for people with disabilities cannot read them |
 | The keys of Tor stay in memory or in the encrypted database | Tor would write them to plain files |
-| The bridge is deleted from the files of Tor every few seconds | Tor writes it again every minute. Its read-only mode would not learn how slow a bridge is |
+| Tor can write its bridge neither to its state nor to its cache | These files are not encrypted. Tor therefore measures again at every start how fast circuits are. Its other files only show that it is used, as the installed app does |
 | Reactions are limited to a fixed list of emoji | Any other text could pretend to be a message |
 
 ### Bridges
@@ -212,7 +212,8 @@ technical:
   there while an invite is open do so too.
 - Filling the shared server for a week costs an attacker about 60 processor hours. Nothing
   is lost then, but new messages wait until there is room.
-- The identity keys of Signal are classical, as in Signal itself.
+- The identity keys of Signal are classical, as in Signal itself. So are the circuits of
+  Tor, but they carry only post-quantum encrypted content.
 
 ## Where to find things
 
