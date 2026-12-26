@@ -2,7 +2,7 @@
 agp = "9.5.3"
 kotlin = "2.5.0"
 composeBom = "2026.12.00"
-activity = "1.13.0"
+activity = "1.13.1"
 navigation = "2.10.2"
 jna = "5.19.1"
 media3 = "1.11.2"
