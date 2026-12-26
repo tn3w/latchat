@@ -3,6 +3,7 @@ package dev.tn3w.latchat
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -192,5 +193,8 @@ private fun Context.share(text: String) {
     val send = Intent(Intent.ACTION_SEND)
         .setType("text/plain")
         .putExtra(Intent.EXTRA_TEXT, text)
-    startActivity(Intent.createChooser(send, null))
+    val own = arrayOf(ComponentName(this, MainActivity::class.java))
+    val chooser = Intent.createChooser(send, null)
+        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, own)
+    startActivity(chooser)
 }

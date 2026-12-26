@@ -26,6 +26,7 @@ import uniffi.latchat.Latchat
 import uniffi.latchat.Listener
 import uniffi.latchat.Media
 import uniffi.latchat.Settings
+import uniffi.latchat.forgetTorTraces
 
 private const val LOCK_DELAY = "lock delay"
 
@@ -60,6 +61,7 @@ class LatchatApplication :
     @Volatile
     var onMedia: (Media) -> Unit = {}
 
+    private val directory by lazy { File(noBackupFilesDir, "latchat").path }
     private val notifications by lazy { Notifications(this) }
     private val preferences by lazy { getSharedPreferences("lock", MODE_PRIVATE) }
     private var leftAt = 0L
@@ -72,8 +74,9 @@ class LatchatApplication :
 
     override fun onCreate() {
         super.onCreate()
-        // A killed app can leave unencrypted recordings and videos behind.
+        // A killed app can leave unencrypted files behind.
         clearCache()
+        forgetTorTraces(directory)
     }
 
     private fun clearCache() = cacheDir.listFiles()?.forEach { it.deleteRecursively() }
@@ -89,7 +92,6 @@ class LatchatApplication :
     @Synchronized
     fun unlock(opened: ByteArray) {
         if (!::core.isInitialized) {
-            val directory = File(noBackupFilesDir, "latchat").path
             val lyrebird = File(applicationInfo.nativeLibraryDir, "liblyrebird.so").path
             core = Latchat.open(directory, lyrebird, opened, this)
             core.setDeviceName(Build.MODEL)
@@ -105,7 +107,7 @@ class LatchatApplication :
         val isExpired = away >= lockMinutes.minutes.inWholeMilliseconds
         val isCalling = call.value?.let { it.state != CallState.INCOMING } == true
         if (vault.lock != Lock.NONE && isExpired) {
-            if (isCalling) locksAfterCall = true else isLocked.value = true
+            if (isCalling) locksAfterCall = true else lock()
         }
         setForeground(true)
     }
@@ -121,7 +123,12 @@ class LatchatApplication :
         }
     }
 
+    private fun lock() {
+        isLocked.value = true
+    }
+
     fun close() {
+        forgetTorTraces(directory)
         stopService(Intent(this, ConnectionService::class.java))
         notifications.keepMessages(emptySet())
         clearCache()
@@ -157,7 +164,7 @@ class LatchatApplication :
         }
         if (status.state == CallState.ENDED && locksAfterCall) {
             locksAfterCall = false
-            isLocked.value = true
+            lock()
         }
         call.value = status.takeIf { it.state != CallState.ENDED }
         endedCall.value = status.takeIf { it.state == CallState.ENDED }

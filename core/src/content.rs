@@ -4,6 +4,8 @@ pub const MAX_FILE_SIZE: usize = 1024 * 1024;
 pub const MAX_TEXT_SIZE: usize = 64 * 1024;
 pub const MAX_NAME_LENGTH: usize = 64;
 pub const MAX_ENTRIES: usize = 200;
+pub const MIN_POLL_OPTIONS: usize = 2;
+pub const MAX_POLL_OPTIONS: usize = 10;
 pub const FRAGMENT_SIZE: usize = 3600;
 // The first messages of a session also carry a large post-quantum handshake.
 pub const HANDSHAKE_FRAGMENT_SIZE: usize = 1900;
@@ -52,7 +54,14 @@ pub enum Content {
         conversation: Option<Identifier>,
         text: String,
         file: Option<File>,
+        poll: Option<Poll>,
         timer: u32,
+    },
+    Response {
+        conversation: Option<Identifier>,
+        author: Vec<u8>,
+        message: Identifier,
+        answer: Answer,
     },
     Read {
         conversation: Option<Identifier>,
@@ -70,6 +79,10 @@ pub enum Content {
         name: String,
         timer: u32,
         members: Vec<Member>,
+    },
+    GroupNumber {
+        group: Identifier,
+        number: String,
     },
     LeaveGroup {
         group: Identifier,
@@ -139,6 +152,22 @@ impl SharedConversation {
 pub struct File {
     pub mime: String,
     pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Poll {
+    pub options: Vec<String>,
+    pub allows_several: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum Answer {
+    Reaction(Option<String>),
+    Votes {
+        // The author could show everybody the options in another order.
+        poll: [u8; 32],
+        options: Vec<u32>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

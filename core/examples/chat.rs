@@ -8,6 +8,8 @@ use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
     | device | link <invite> | devices | confirm <id> | remove-device <id>
+    | react <message> <emoji> | poll <id> <question>,<option>,<option>...
+    | vote <message> <option> | number <id>
     | servers | host | use-server <onion> | drop-server <onion>
     | send-file <id> <path> | save <id> <directory> | call <id>
     | answer | hang-up | bridge <line> | quit";
@@ -96,11 +98,28 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
         ["read", id] => {
             for message in app.messages(id.parse()?, 100)? {
                 let sender = message.sender.unwrap_or("me".into());
-                println!("{sender}: {} ({:?})", message.text, message.state);
+                let (id, text, state) = (message.id, message.text, message.state);
+                println!("#{id} {sender}: {text} ({state:?})");
+                for reaction in message.reactions {
+                    println!("    {reaction:?}");
+                }
+                for option in message.poll.into_iter().flat_map(|poll| poll.options) {
+                    println!("    {option:?}");
+                }
             }
             app.mark_read(id.parse()?)?;
         }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
+        ["react", message, emoji] => {
+            app.react(message.parse()?, Some((*emoji).into()))?
+        }
+        ["poll", id, words] => {
+            let mut words = words.split(',').map(str::to_owned);
+            let question = words.next().unwrap_or_default();
+            app.send_poll(id.parse()?, question, words.collect(), false)?;
+        }
+        ["vote", message, option] => app.vote(message.parse()?, vec![option.parse()?])?,
+        ["number", id] => println!("{}", app.safety_number(id.parse()?)?),
         ["group", name, ids] => {
             let ids: Result<Vec<i64>, _> = ids.split(' ').map(str::parse).collect();
             println!("[{}] {name}", app.create_group((*name).into(), ids?)?);

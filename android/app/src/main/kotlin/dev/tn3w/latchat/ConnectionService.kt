@@ -99,8 +99,12 @@ fun Context.describe(status: ConnectionStatus) = when (status) {
     is ConnectionStatus.Online -> getString(R.string.connected)
 }
 
+private val STARTING_ACTIONS =
+    setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)
+
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action !in STARTING_ACTIONS) return
         val pending = goAsync()
         context.latchat.scope.launch {
             val application = context.latchat

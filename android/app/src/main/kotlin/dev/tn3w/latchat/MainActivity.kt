@@ -47,6 +47,8 @@ import kotlinx.coroutines.withContext
 import uniffi.latchat.Latchat
 import uniffi.latchat.LatchatException
 
+private const val MAX_INVITE_LENGTH = 1000
+
 class MainActivity : ComponentActivity() {
     private val opened = MutableStateFlow<Intent?>(null)
 
@@ -193,7 +195,9 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
         val isOwn = intent?.getStringExtra(EXTRA_TOKEN) == context.latchat.intentToken
         val conversation =
             intent?.takeIf { isOwn }?.getLongExtra(EXTRA_CONVERSATION, 0) ?: 0
-        val invite = intent?.dataString
+        val invite = intent?.takeIf { it.action == Intent.ACTION_SEND }
+            ?.getStringExtra(Intent.EXTRA_TEXT)
+            ?.take(MAX_INVITE_LENGTH)
         opened.value = null
         if (conversation != 0L) navigation.navigate("chat/$conversation")
         if (invite != null) {
@@ -226,6 +230,9 @@ private fun Screens(navigation: NavHostController) {
         composable("group") { NewGroupScreen(back, invite) }
         composable("chat/{id}", id) { entry ->
             ChatScreen(entry.arguments!!.getLong("id"), back, navigation::navigate)
+        }
+        composable("poll/{id}", id) { entry ->
+            NewPollScreen(entry.arguments!!.getLong("id"), back)
         }
         composable("details/{id}", id) { entry ->
             DetailsScreen(entry.arguments!!.getLong("id"), back, home, invite)

@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">latchat</string>
     <string name="add">Add</string>
     <string name="add_device">Add a device</string>
     <string name="add_hidden_service">Host a hidden service</string>
@@ -10,6 +9,7 @@
     <string name="app_lock">App lock</string>
     <string name="app_lock_explanation">The key of the encrypted database is only released after you unlock. After a restart of the phone, messages arrive once you have unlocked latchat. While latchat runs in the background it keeps the key in memory to receive messages. Lockdown mode, or locking now, removes it.</string>
     <string name="app_lock_hint">Protect the database with a password or your fingerprint</string>
+    <string name="app_name">latchat</string>
     <string name="attach">Attach a file</string>
     <string name="back">Back</string>
     <string name="bridges_hint">How this phone reaches Tor</string>
@@ -43,7 +43,7 @@
     <string name="delete_contact">Delete contact</string>
     <string name="delete_question">Delete this and all its messages?</string>
     <string name="delivery">Delivery confirmations</string>
-    <string name="delivery_hint">Let contacts see that a message has arrived. The apps still exchange a technical receipt.</string>
+    <string name="delivery_hint">Let contacts see that a message has arrived. The apps still exchange a technical receipt, hours later at a random time.</string>
     <string name="details">Details</string>
     <string name="device_added">A new device joined this chat. Compare the safety number again.</string>
     <string name="device_removed">A device left this chat</string>
@@ -58,6 +58,8 @@
     <string name="failed">That did not work: %1$s</string>
     <string name="file_too_large">This does not fit into 1 MB or cannot be read</string>
     <string name="group_name">Group name</string>
+    <string name="group_number">Safety number of the group</string>
+    <string name="group_number_explanation">Compare this number with every member, for example when you meet. Everybody who sees the same number sees the same members with the same keys. It changes whenever members or devices change.</string>
     <string name="hang_up">Hang up</string>
     <string name="hidden_service">Hidden service on this phone</string>
     <string name="hidden_service_explanation">With only hidden services, no server is involved: contacts deliver straight to this phone. Both phones have to be online at the same time.</string>
@@ -87,8 +89,8 @@
     <string name="locked">latchat is locked</string>
     <string name="member_added">%1$s joined the group</string>
     <string name="member_connecting">connecting…</string>
-    <string name="member_number_explanation">Compare this number with the one that this person sees for you. Names in groups are chosen by the members themselves.</string>
     <string name="members">Members</string>
+    <string name="members_suspicious">Somebody in this group may not be who they seem to be. Tap to see the members.</string>
     <string name="menu">Menu</string>
     <string name="message">Message</string>
     <string name="message_channel">Messages</string>
@@ -97,11 +99,13 @@
     <string name="mute">Mute</string>
     <string name="name">Your name</string>
     <string name="name_explanation">Only people you invite see your name. There is no account and no registration.</string>
+    <string name="name_of_contact">Has the name of one of your contacts but a different key. This can be somebody else, or a new device.</string>
     <string name="new_bridges">Change bridges</string>
     <string name="new_chat">New chat</string>
     <string name="new_group">New group</string>
     <string name="new_message">New message</string>
     <string name="new_password">New password</string>
+    <string name="new_poll">New poll</string>
     <string name="no_answer">Not connected</string>
     <string name="no_contacts">There is nobody left to add. Invite somebody first.</string>
     <string name="no_devices">No other devices yet. Add one to use latchat there too.</string>
@@ -115,6 +119,9 @@
     <string name="notify_text">Name and message</string>
     <string name="number_changed">The number has just changed. Compare it again.</string>
     <string name="numbers_match">The numbers match</string>
+    <string name="on_devices">%1$s · %2$d devices</string>
+    <string name="open_invite">Open an invite</string>
+    <string name="other_members">Has seen a different list of members for days. Compare the safety number of the group.</string>
     <string name="own_bridges">Own WebTunnel bridges (optional)</string>
     <string name="own_bridges_explanation">Leave this empty to get bridges automatically.</string>
     <string name="password">Password</string>
@@ -124,9 +131,12 @@
     <string name="pause">Pause</string>
     <string name="phone_lock_missing">Set up a fingerprint or screen lock on this phone first</string>
     <string name="play">Play</string>
+    <string name="poll_option">Answer</string>
     <string name="public_key">My public key</string>
     <string name="public_key_explanation">This key is not secret. Publish it, or let contacts scan it to verify that they really talk to you.</string>
     <string name="public_key_hint">Let contacts verify you</string>
+    <string name="question">Question</string>
+    <string name="react">React</string>
     <string name="read_receipts">Read receipts</string>
     <string name="read_receipts_hint">Let contacts see that you have read a message</string>
     <string name="record">Record a voice message</string>
@@ -155,6 +165,8 @@
     <string name="servers_hint">Where contacts deliver messages for you</string>
     <string name="settings">Settings</string>
     <string name="setup_bridges">Requesting a WebTunnel bridge…</string>
+    <string name="several_answers">Several answers</string>
+    <string name="several_answers_hint">Members may choose more than one</string>
     <string name="share">Share</string>
     <string name="show">Show</string>
     <string name="silent_channel">Silent notifications</string>
@@ -177,9 +189,10 @@
     <string name="unnamed_device">Unnamed device</string>
     <string name="unread">%1$d unread</string>
     <string name="verified">Verified</string>
-    <string name="verified_hint">You compared the safety number or scanned the key</string>
+    <string name="verified_hint">You compared the number or scanned the key</string>
     <string name="video_call">Video call</string>
     <string name="voice_call">Voice call</string>
     <string name="voice_message">Voice message</string>
     <string name="wrong_password">Wrong password</string>
+    <string name="you">You</string>
 </resources>

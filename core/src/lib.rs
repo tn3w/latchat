@@ -9,6 +9,7 @@ mod invite;
 mod moat;
 mod outbox;
 mod relay;
+mod responses;
 mod secret;
 mod signal;
 #[cfg(test)]
@@ -17,7 +18,7 @@ mod tor;
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,8 +42,8 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use LatchatError as Error;
 use call::{ActiveCall, Host};
 use content::{
-    Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_TEXT_SIZE,
-    SharedConversation,
+    Answer, Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_POLL_OPTIONS,
+    MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Poll, SharedConversation,
 };
 use database::{
     ContactState, Database, NewMessage, own_name, shared_conversation, store_message,
@@ -59,7 +60,6 @@ uniffi::setup_scaffolding!();
 
 const MAX_BRIDGES: usize = 6;
 const MAX_HOSTED_BLOBS: usize = 8_000;
-const KEY_PREFIX: &str = "latchat-key:";
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const CLEANING_INTERVAL: Duration = Duration::from_secs(5);
 const THOROUGH_CLEANINGS: usize = 12;
@@ -102,6 +102,14 @@ pub struct GroupMember {
     pub conversation: Option<i64>,
     pub is_connected: bool,
     pub is_verified: bool,
+    pub devices: u32,
+    pub warning: Option<MemberWarning>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
+pub enum MemberWarning {
+    NameOfContact,
+    OtherMembers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
@@ -195,6 +203,28 @@ pub struct StoredMessage {
     pub sent_at: i64,
     pub expires_at: Option<i64>,
     pub state: MessageState,
+    pub reactions: Vec<Reaction>,
+    pub poll: Option<PollResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct Reaction {
+    pub emoji: String,
+    pub names: Vec<String>,
+    pub is_own: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PollResult {
+    pub allows_several: bool,
+    pub options: Vec<PollOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PollOption {
+    pub text: String,
+    pub voters: Vec<String>,
+    pub is_chosen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
@@ -283,7 +313,8 @@ impl Latchat {
             declined_calls: Mutex::default(),
         });
         let cleaned = Arc::downgrade(&core);
-        thread::spawn(move || clean_regularly(&cleaned));
+        let cleaned_directory = directory.clone();
+        thread::spawn(move || clean_regularly(&cleaned, &cleaned_directory));
         Ok(Arc::new(Self {
             core,
             directory,
@@ -547,7 +578,44 @@ impl Latchat {
         if text.len() > MAX_TEXT_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, text, None)
+        self.send(conversation, text, None, None)
+    }
+
+    pub fn send_poll(
+        &self,
+        group: i64,
+        question: String,
+        options: Vec<String>,
+        allows_several: bool,
+    ) -> Result<()> {
+        let options: Vec<String> = options
+            .iter()
+            .map(|option| database::clean_name(option))
+            .filter(|option| !option.is_empty())
+            .collect();
+        let is_valid = (MIN_POLL_OPTIONS..=MAX_POLL_OPTIONS).contains(&options.len())
+            && question.len() <= MAX_TEXT_SIZE
+            && self
+                .read(|connection| groups::get(connection, group))?
+                .is_some();
+        if !is_valid {
+            return Err(Error::InvalidMessage);
+        }
+        let poll = Poll {
+            options,
+            allows_several,
+        };
+        self.send(group, question, None, Some(poll))
+    }
+
+    pub fn react(&self, message: i64, emoji: Option<String>) -> Result<()> {
+        self.respond(message, &Answer::Reaction(emoji))
+    }
+
+    pub fn vote(&self, message: i64, options: Vec<u32>) -> Result<()> {
+        let answer =
+            self.read(|connection| responses::vote(connection, message, options))?;
+        self.respond(message, &answer)
     }
 
     pub fn send_file(
@@ -560,7 +628,7 @@ impl Latchat {
         if bytes.len() > MAX_FILE_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, name, Some(File { mime, bytes }))
+        self.send(conversation, name, Some(File { mime, bytes }), None)
     }
 
     pub fn delete_conversation(&self, conversation: i64) -> Result<()> {
@@ -588,13 +656,6 @@ impl Latchat {
         self.read(|connection| database::group_members(connection, group))
     }
 
-    pub fn member_number(&self, group: i64, contact: i64) -> Result<String> {
-        self.read(|connection| {
-            let member = groups::identities_of(connection, group, contact)?;
-            signal::safety_number(&own_identities(connection)?, &member)
-        })
-    }
-
     pub fn safety_number(&self, conversation: i64) -> Result<String> {
         self.read(|connection| safety_number(connection, conversation))
     }
@@ -615,13 +676,11 @@ impl Latchat {
 
     pub fn public_key(&self) -> Result<String> {
         let identities = self.read(own_identities)?;
-        let encoded = BASE64_URL_SAFE_NO_PAD.encode(identities.concat());
-        Ok(format!("{KEY_PREFIX}{encoded}"))
+        Ok(BASE64_URL_SAFE_NO_PAD.encode(identities.concat()))
     }
 
     pub fn verify_key(&self, conversation: i64, public_key: String) -> Result<bool> {
-        let encoded = public_key.trim().trim_start_matches(KEY_PREFIX);
-        let Ok(scanned) = BASE64_URL_SAFE_NO_PAD.decode(encoded) else {
+        let Ok(scanned) = BASE64_URL_SAFE_NO_PAD.decode(public_key.trim()) else {
             return Ok(false);
         };
         self.change(|connection| {
@@ -723,18 +782,43 @@ impl Latchat {
         self.core.database.transact(work)
     }
 
-    fn send(&self, conversation: i64, text: String, file: Option<File>) -> Result<()> {
+    fn respond(&self, message: i64, answer: &Answer) -> Result<()> {
+        if !responses::is_valid(answer) {
+            return Err(Error::InvalidMessage);
+        }
+        self.change(|connection| {
+            let (id, target) = responses::target(connection, message)?;
+            responses::store(connection, id, &target, None, answer, now())?;
+            share(connection, id, rand::random(), |conversation| {
+                Content::Response {
+                    conversation,
+                    author: target.author.clone(),
+                    message: target.message,
+                    answer: answer.clone(),
+                }
+            })
+        })
+    }
+
+    fn send(
+        &self,
+        conversation: i64,
+        text: String,
+        file: Option<File>,
+        poll: Option<Poll>,
+    ) -> Result<()> {
         self.change(|connection| {
             let shared = shared_conversation(connection, conversation)?;
             let identifier = rand::random();
             let message = NewMessage {
                 conversation,
                 identifier,
+                author: &signal::own_identity(connection)?,
                 sender: None,
-                sender_name: "",
                 text: &text,
                 mime: file.as_ref().map(|file| file.mime.as_str()),
                 file: file.as_ref().map(|file| file.bytes.as_slice()),
+                poll: poll.as_ref(),
                 sent_at: now(),
                 timer: shared.timer,
                 hides_delivery: false,
@@ -745,6 +829,7 @@ impl Latchat {
                 conversation,
                 text: text.clone(),
                 file: file.clone(),
+                poll: poll.clone(),
                 timer: shared.timer,
             };
             share(connection, conversation, identifier, content)
@@ -757,18 +842,27 @@ impl Drop for Latchat {
         if let Some(network) = self.network.get_mut().take() {
             network.relay.abort();
         }
+        tor::forget_bridges(&self.directory);
     }
 }
 
-fn clean_regularly(core: &Weak<Core>) {
+// Only while Tor does not run, because it still needs some of these files.
+#[uniffi::export]
+pub fn forget_tor_traces(directory: String) {
+    tor::forget_traces(Path::new(&directory));
+}
+
+fn clean_regularly(core: &Weak<Core>, directory: &Path) {
     for round in 1.. {
         thread::sleep(CLEANING_INTERVAL);
         let Some(core) = core.upgrade() else {
             return;
         };
-        if let Err(error) = core.clean(round % THOROUGH_CLEANINGS == 0) {
+        let is_thorough = round % THOROUGH_CLEANINGS == 0;
+        if let Err(error) = core.clean(is_thorough) {
             debug!("cleaning failed: {error}");
         }
+        tor::forget_bridges(directory);
     }
 }
 
@@ -921,6 +1015,9 @@ fn change_timer(connection: &Connection, conversation: i64, seconds: u32) -> Res
 }
 
 fn safety_number(connection: &Connection, conversation: i64) -> Result<String> {
+    if groups::get(connection, conversation)?.is_some() {
+        return groups::safety_number(connection, conversation);
+    }
     let others = identities(connection, Some(conversation))?;
     signal::safety_number(&own_identities(connection)?, &others)
 }
@@ -943,6 +1040,11 @@ fn identities(
         .collect();
     identities.sort();
     Ok(identities)
+}
+
+#[uniffi::export]
+pub fn available_reactions() -> Vec<String> {
+    responses::REACTIONS.map(str::to_owned).to_vec()
 }
 
 #[uniffi::export]

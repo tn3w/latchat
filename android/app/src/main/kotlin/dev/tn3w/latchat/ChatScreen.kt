@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.GetContent
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Poll
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +65,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -118,19 +121,32 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
                 }
             }
         },
-        bottomBar = { if (open.isConnected) MessageField(id) },
+        bottomBar = { if (open.isConnected) MessageField(open, navigate) },
     ) { padding ->
         val newestFirst = messages.orEmpty().asReversed()
         if (messages?.isEmpty() == true) EmptyChat(open, Modifier.padding(padding))
-        LazyColumn(
-            Modifier.fillMaxSize().padding(padding).padding(horizontal = 12.dp),
-            list,
-            reverseLayout = true,
-        ) {
-            itemsIndexed(newestFirst, { _, message -> message.id }) { index, message ->
-                Entry(message, newestFirst.getOrNull(index + 1), open.isGroup)
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (open.isGroup) MemberWarnings(id) { navigate("details/$id") }
+            LazyColumn(
+                Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                list,
+                reverseLayout = true,
+            ) {
+                itemsIndexed(newestFirst, { _, shown -> shown.id }) { index, message ->
+                    Entry(message, newestFirst.getOrNull(index + 1), open.isGroup)
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun MemberWarnings(group: Long, onOpen: () -> Unit) {
+    val members by observe(emptyList(), group) { it.groupMembers(group) }
+    if (members.none { it.warning != null }) return
+    val colors = MaterialTheme.colorScheme
+    Surface(onOpen, Modifier.fillMaxWidth(), color = colors.errorContainer) {
+        Text(stringResource(R.string.members_suspicious), Modifier.padding(16.dp, 12.dp))
     }
 }
 
@@ -152,7 +168,7 @@ private fun Entry(message: StoredMessage, previous: StoredMessage?, isGroup: Boo
     val isContinued = !isNewDay &&
         previous.notice == null &&
         previous.isOwn() == message.isOwn() &&
-        previous.author == message.author
+        (message.isOwn() || previous.author == message.author)
 
     Column(Modifier.fillMaxWidth().padding(top = if (isContinued) 2.dp else 10.dp)) {
         if (isNewDay) CenteredLine(dayLabel(message.sentAt))
@@ -182,7 +198,8 @@ private fun CallButtons(id: Long) {
 }
 
 @Composable
-private fun MessageField(id: Long) {
+private fun MessageField(conversation: Conversation, navigate: (String) -> Unit) {
+    val id = conversation.id
     var recorder by remember { mutableStateOf<VoiceRecorder?>(null) }
     val latest by rememberUpdatedState(recorder)
     DisposableEffect(Unit) { onDispose { latest?.cancel() } }
@@ -203,7 +220,8 @@ private fun MessageField(id: Long) {
         val active = recorder
         if (active == null) {
             AttachButton(id)
-            TextField(id) { recorder = it }
+            val onPoll = { navigate("poll/$id") }
+            TextField(id, onPoll.takeIf { conversation.isGroup }) { recorder = it }
         } else {
             Recording(id, active) { recorder = null }
         }
@@ -239,7 +257,11 @@ private fun AttachButton(id: Long) {
 }
 
 @Composable
-private fun RowScope.TextField(id: Long, onRecord: (VoiceRecorder) -> Unit) {
+private fun RowScope.TextField(
+    id: Long,
+    onPoll: (() -> Unit)?,
+    onRecord: (VoiceRecorder) -> Unit,
+) {
     val context = LocalContext.current
     val action = rememberAction()
     var text by rememberSaveable { mutableStateOf("") }
@@ -256,6 +278,7 @@ private fun RowScope.TextField(id: Long, onRecord: (VoiceRecorder) -> Unit) {
         modifier = Modifier.weight(1f),
     )
     if (text.isBlank()) {
+        onPoll?.let { ActionIcon(Icons.Default.Poll, R.string.new_poll, it) }
         ActionIcon(Icons.Default.Mic, R.string.record) {
             permission.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -323,13 +346,17 @@ private fun CenteredLine(text: String) {
 private fun Bubble(message: StoredMessage, sender: String?) {
     val isOwn = message.isOwn()
     val colors = MaterialTheme.colorScheme
+    val shape = MaterialTheme.shapes.large
+    var isReacting by remember { mutableStateOf(false) }
+    val react = stringResource(R.string.react)
     Column(
         Modifier.fillMaxWidth(),
         horizontalAlignment = if (isOwn) Alignment.End else Alignment.Start,
     ) {
         Surface(
+            Modifier.clip(shape).clickable(onClickLabel = react) { isReacting = true },
             color = if (isOwn) colors.primaryContainer else colors.surfaceVariant,
-            shape = MaterialTheme.shapes.large,
+            shape = shape,
         ) {
             Column(Modifier.widthIn(max = 300.dp).padding(12.dp, 8.dp)) {
                 sender?.let {
@@ -344,6 +371,7 @@ private fun Bubble(message: StoredMessage, sender: String?) {
                 } else {
                     Attachment(message)
                 }
+                message.poll?.let { PollOptions(message.id, it) }
                 Text(
                     describe(message),
                     Modifier.align(Alignment.End),
@@ -351,7 +379,9 @@ private fun Bubble(message: StoredMessage, sender: String?) {
                 )
             }
         }
+        Reactions(message)
     }
+    if (isReacting) ReactionPicker(message) { isReacting = false }
 }
 
 @Composable

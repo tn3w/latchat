@@ -1,18 +1,20 @@
 use std::collections::HashSet;
 
 use libsignal_protocol::SignalProtocolError;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use tracing::debug;
 
 use crate::content::{
     CallOffer, Content, File, Fragment, Identifier, MAX_ENTRIES, MAX_FILE_SIZE,
-    MAX_FRAGMENTS, MAX_TEXT_SIZE, Message, SharedConversation,
+    MAX_FRAGMENTS, MAX_POLL_OPTIONS, MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Message, Poll,
+    SharedConversation,
 };
 use crate::database::{
     Contact, ContactState, NewMessage, clean_name, connect_contact, contact,
     conversation_by_identifier, is_newest, is_verified, mark_message_read, pick_mailbox,
     query_all, settings, shared_conversation, store_message, store_notice,
 };
+use crate::responses::{self, Target};
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
@@ -20,6 +22,8 @@ use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
 const IDENTITY_SIZE: usize = 33;
 const MAX_UNFINISHED_MESSAGES: i64 = 32;
 const MAX_EARLY_MESSAGES: i64 = 16;
+const MAX_EARLY_BYTES: i64 = 4 * 1024 * 1024;
+const MAX_NUMBER_LENGTH: usize = 60;
 // Shorter ones would delete messages before anybody could read them.
 const MIN_TIMER: u32 = 30;
 
@@ -69,8 +73,14 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Even
     // Duplicates are confirmed again, because the first receipt may have been lost.
     if is_duplicate || decrypted.is_ok() {
         connection.execute(
-            "INSERT OR IGNORE INTO receipts (contact, hash) VALUES (?, ?)",
-            params![id, hash],
+            // Strangers could otherwise keep their connection after the group is left.
+            "INSERT OR IGNORE INTO receipts (contact, hash, received_at)
+             SELECT ?1, ?2, ?3 WHERE ?1 NOT IN
+             (SELECT contacts.id FROM contacts
+              JOIN conversations ON conversations.id = conversation WHERE is_hidden
+              AND contacts.id NOT IN
+                  (SELECT contact FROM members WHERE contact NOT NULL))",
+            params![id, hash, now()],
         )?;
     }
     if is_duplicate {
@@ -121,42 +131,88 @@ fn apply_or_keep(
     identifier: Identifier,
     bytes: &[u8],
 ) -> Result<Vec<Event>> {
-    let message: Message = postcard::from_bytes(bytes)?;
-    require_limits(&message.content)?;
-    let opens_conversation = matches!(
-        message.content,
-        Content::Hello { .. } | Content::Group { .. } | Content::InviteContact { .. }
-    );
-    let applied = apply(connection, contact(connection, id)?, identifier, message);
+    let applied = apply_with_early(connection, id, identifier, bytes);
     // Messages over different circuits can overtake each other.
     if matches!(applied, Err(Error::UnknownConversation)) {
         connection.execute(
             "INSERT OR IGNORE INTO early_messages
              (contact, identifier, bytes, received_at) SELECT ?1, ?2, ?3, ?4
-             WHERE (SELECT count(*) FROM early_messages WHERE contact = ?1) < ?5",
-            params![id, identifier, bytes, now(), MAX_EARLY_MESSAGES],
+             WHERE (SELECT count(*) < ?5
+                 AND coalesce(sum(length(bytes)), 0) + length(?3) <= ?6
+                 FROM early_messages WHERE contact = ?1)",
+            params![
+                id,
+                identifier,
+                bytes,
+                now(),
+                MAX_EARLY_MESSAGES,
+                MAX_EARLY_BYTES
+            ],
         )?;
         return Ok(Vec::new());
     }
+    applied
+}
 
-    let mut events: Vec<Event> = applied?.into_iter().collect();
-    if opens_conversation {
+fn apply_with_early(
+    connection: &Connection,
+    id: i64,
+    identifier: Identifier,
+    bytes: &[u8],
+) -> Result<Vec<Event>> {
+    let message: Message = postcard::from_bytes(bytes)?;
+    require_limits(&message.content)?;
+    let new_group = match &message.content {
+        Content::Group { group, .. } if groups::find(connection, group)?.is_none() => {
+            Some(*group)
+        }
+        _ => None,
+    };
+    let connects = matches!(
+        message.content,
+        Content::Hello { .. } | Content::InviteContact { .. }
+    );
+
+    let applied = apply(connection, contact(connection, id)?, identifier, message)?;
+    let mut events: Vec<Event> = applied.into_iter().collect();
+    let opens_group = match new_group {
+        Some(group) => groups::find(connection, &group)?.is_some(),
+        None => false,
+    };
+    if connects || opens_group {
         events.extend(apply_early_messages(connection)?);
     }
     Ok(events)
 }
 
 fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
-    let statement = "DELETE FROM early_messages RETURNING contact, identifier, bytes";
-    let early: Vec<(i64, Identifier, Vec<u8>)> =
-        query_all(connection, statement, [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
+    let statement = "SELECT rowid FROM early_messages";
+    let waiting: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
     let mut events = Vec::new();
-    for (contact, identifier, bytes) in early {
-        events.extend(isolate(connection, || {
-            apply_or_keep(connection, contact, identifier, &bytes)
-        })?);
+    for row in waiting {
+        events.extend(apply_early_message(connection, row)?);
+    }
+    Ok(events)
+}
+
+fn apply_early_message(connection: &Connection, row: i64) -> Result<Vec<Event>> {
+    let statement =
+        "SELECT contact, identifier, bytes FROM early_messages WHERE rowid = ?";
+    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+    let found = connection.query_row(statement, [row], read).optional()?;
+    // An earlier one can have applied it already.
+    let Some((contact, identifier, bytes)): Option<(i64, Identifier, Vec<u8>)> = found
+    else {
+        return Ok(Vec::new());
+    };
+    let mut is_still_early = false;
+    let events = isolate(connection, || {
+        let applied = apply_with_early(connection, contact, identifier, &bytes);
+        is_still_early = matches!(applied, Err(Error::UnknownConversation));
+        applied
+    })?;
+    if !is_still_early {
+        connection.execute("DELETE FROM early_messages WHERE rowid = ?", [row])?;
     }
     Ok(events)
 }
@@ -164,12 +220,27 @@ fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
 fn require_limits(content: &Content) -> Result<()> {
     let is_within = match content {
         Content::Text {
-            text, file, timer, ..
+            text,
+            file,
+            poll,
+            timer,
+            ..
         } => {
             let size = file.as_ref().map_or(0, |file| file.bytes.len());
-            text.len() <= MAX_TEXT_SIZE && size <= MAX_FILE_SIZE && is_timer(*timer)
+            let is_poll_valid = poll.as_ref().is_none_or(|poll| {
+                file.is_none()
+                    && (MIN_POLL_OPTIONS..=MAX_POLL_OPTIONS).contains(&poll.options.len())
+            });
+            text.len() <= MAX_TEXT_SIZE
+                && size <= MAX_FILE_SIZE
+                && is_poll_valid
+                && is_timer(*timer)
+        }
+        Content::Response { author, answer, .. } => {
+            is_identity(author) && responses::is_valid(answer)
         }
         Content::Timer { seconds, .. } => is_timer(*seconds),
+        Content::GroupNumber { number, .. } => number.len() <= MAX_NUMBER_LENGTH,
         Content::InviteContact {
             conversation: Some(conversation),
             ..
@@ -329,6 +400,7 @@ fn apply(
             conversation,
             text,
             file,
+            poll,
             timer,
         } => {
             let received = Received {
@@ -337,9 +409,32 @@ fn apply(
                 sent_at: message.sent_at.min(now()),
                 text,
                 file,
+                poll,
                 timer,
             };
             return store(connection, &contact, received);
+        }
+        Content::Response {
+            conversation,
+            author,
+            message: identifier,
+            answer,
+        } => {
+            let conversation = locate(connection, &contact, conversation)?;
+            let target = Target {
+                author,
+                message: identifier,
+            };
+            let sender = (!contact.is_own_device()).then_some(&contact);
+            let sent_at = message.sent_at.min(now());
+            responses::store(
+                connection,
+                conversation,
+                &target,
+                sender,
+                &answer,
+                sent_at,
+            )?;
         }
         Content::Read {
             conversation,
@@ -379,6 +474,13 @@ fn apply(
             let is_known = groups::find(connection, &group)?.is_some();
             if (is_known || may_open_group(connection, &contact)?) && is_newest(&group)? {
                 groups::receive_update(connection, &contact, &conversation, &members)?;
+            }
+        }
+        Content::GroupNumber { group, number } => {
+            let subject = [b"number", group.as_slice()].concat();
+            let id = locate(connection, &contact, Some(group))?;
+            if is_newest(&subject)? {
+                groups::compare_number(connection, id, &contact, &number)?;
             }
         }
         Content::LeaveGroup { group } => {
@@ -432,12 +534,13 @@ fn apply(
             tor::parse_address(&offer.onion)?;
             let conversation = locate(connection, &contact, None)?;
             let is_verified = is_verified(connection, contact.conversation)?;
-            let is_lockdown = settings(connection)?.lockdown;
-            return Ok((is_verified || !is_lockdown).then_some(Event::Call {
+            let settings = settings(connection)?.in_effect();
+            return Ok((is_verified || !settings.lockdown).then_some(Event::Call {
                 conversation,
                 sent_at: message.sent_at,
                 offer,
-                is_trusted: is_verified && !is_lockdown,
+                // Being reached at once shows the caller that the phone is online.
+                is_trusted: is_verified && settings.confirms_delivery,
             }));
         }
         Content::CallAnswered { call } => return Ok(Some(Event::CallAnswered { call })),
@@ -519,6 +622,7 @@ struct Received {
     sent_at: i64,
     text: String,
     file: Option<File>,
+    poll: Option<Poll>,
     timer: u32,
 }
 
@@ -547,21 +651,25 @@ fn store(
         received.text
     };
     let is_group = groups::get(connection, received.conversation)?.is_some();
-    let sender_name = if is_group && !is_own {
-        groups::member_name(connection, received.conversation, sender)?
-    } else {
-        sender.name.clone()
-    };
+    if received.poll.is_some() && !is_group {
+        return Err(Error::InvalidMessage);
+    }
+    let poll = received.poll.map(|poll| Poll {
+        options: poll.options.iter().map(|text| clean_name(text)).collect(),
+        ..poll
+    });
+    let sender_name = groups::name_of(connection, received.conversation, sender)?;
     let is_new = store_message(
         connection,
         &NewMessage {
             conversation: received.conversation,
             identifier: received.identifier,
-            sender: (!is_own).then_some(sender),
-            sender_name: &sender_name,
+            author: sender.identity.as_ref().ok_or(Error::NotConnected)?,
+            sender: (!is_own).then_some(&sender_name),
             text: &text,
             mime: received.file.as_ref().map(recognized_type),
             file: received.file.as_ref().map(|file| file.bytes.as_slice()),
+            poll: poll.as_ref(),
             sent_at: received.sent_at,
             timer: received.timer,
             hides_delivery: is_own,

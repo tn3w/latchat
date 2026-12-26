@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.latchat.Conversation
 import uniffi.latchat.GroupMember
+import uniffi.latchat.MemberWarning
 
 @Composable
 fun DetailsScreen(
@@ -32,8 +33,10 @@ fun DetailsScreen(
     val open = conversation ?: return
 
     Page(open.title(), onBack) {
-        if (open.isGroup) Members(id, onInvite)
-        if (open.isConnectedContact) SafetyNumber(open)
+        if (open.isGroup) Members(open, onInvite)
+        if (open.isConnectedContact) {
+            SafetyNumber(open, R.string.safety_number, R.string.safety_explanation)
+        }
         if (open.isConnected) Rows { Timer(open) }
         DeleteButton(open, onDeleted)
     }
@@ -48,27 +51,27 @@ private fun Timer(conversation: Conversation) {
 }
 
 @Composable
-private fun SafetyNumber(contact: Conversation) {
+private fun SafetyNumber(open: Conversation, title: Int, explanation: Int) {
     val action = rememberAction()
-    val number by observe("", contact.id) { it.safetyNumber(contact.id) }
+    val number by observe("", open.id) { it.safetyNumber(open.id) }
     val application = LocalContext.current.latchat
 
-    Title(R.string.safety_number)
+    Title(title)
     SafetyDigits(number)
-    Text(stringResource(R.string.safety_explanation))
+    Text(stringResource(explanation))
     val scan = rememberScanner { key ->
         action { core ->
-            val isRight = core.verifyKey(contact.id, key)
+            val isRight = core.verifyKey(open.id, key)
             val result = if (isRight) R.string.key_right else R.string.key_wrong
             application.toast(result)
         }
     }
-    ScanButton(R.string.scan_key, scan)
+    if (!open.isGroup) ScanButton(R.string.scan_key, scan)
     Rows {
-        Toggle(R.string.verified, R.string.verified_hint, contact.isVerified) { isOn ->
+        Toggle(R.string.verified, R.string.verified_hint, open.isVerified) { isOn ->
             action { core ->
-                if (!isOn) return@action core.removeVerification(contact.id)
-                if (core.verifyNumber(contact.id, number)) return@action
+                if (!isOn) return@action core.removeVerification(open.id)
+                if (core.verifyNumber(open.id, number)) return@action
                 application.toast(R.string.number_changed)
             }
         }
@@ -86,7 +89,8 @@ fun SafetyDigits(number: String) {
 }
 
 @Composable
-private fun Members(group: Long, onInvite: () -> Unit) {
+private fun Members(open: Conversation, onInvite: () -> Unit) {
+    val group = open.id
     val action = rememberAction()
     val loaded by observe<List<GroupMember>?>(null, group) { it.groupMembers(group) }
     var isAdding by remember { mutableStateOf(false) }
@@ -95,10 +99,11 @@ private fun Members(group: Long, onInvite: () -> Unit) {
     if (members.isEmpty()) Text(stringResource(R.string.no_members))
     if (members.isNotEmpty()) {
         Section(R.string.members) {
-            for (member in members) MemberRow(group, member) { contact ->
+            for (member in members) MemberRow(member) { contact ->
                 action { it.removeFromGroup(group, contact) }
             }
         }
+        SafetyNumber(open, R.string.group_number, R.string.group_number_explanation)
     }
 
     if (!isAdding) {
@@ -113,19 +118,28 @@ private fun Members(group: Long, onInvite: () -> Unit) {
 }
 
 @Composable
-private fun MemberRow(group: Long, member: GroupMember, onRemove: (Long) -> Unit) {
-    var isOpen by remember { mutableStateOf(false) }
+private fun MemberRow(member: GroupMember, onRemove: (Long) -> Unit) {
     val state = when {
         !member.isConnected -> R.string.member_connecting
         member.isVerified -> R.string.verified
         else -> R.string.not_verified
     }
     ListItem(
-        onClick = { isOpen = !isOpen },
         supportingContent = {
             Column {
-                Text(stringResource(state))
-                if (isOpen) member.contact?.let { MemberNumber(group, it) }
+                val devices = member.devices.toInt()
+                val shown = stringResource(state)
+                Text(
+                    if (devices < 2) {
+                        shown
+                    } else {
+                        stringResource(R.string.on_devices, shown, devices)
+                    },
+                )
+                member.warning?.let {
+                    val color = MaterialTheme.colorScheme.error
+                    Text(stringResource(describe(it)), color = color)
+                }
             }
         },
         trailingContent = {
@@ -138,11 +152,9 @@ private fun MemberRow(group: Long, member: GroupMember, onRemove: (Long) -> Unit
     }
 }
 
-@Composable
-private fun MemberNumber(group: Long, contact: Long) {
-    val number by observe("", group, contact) { it.memberNumber(group, contact) }
-    SafetyDigits(number)
-    Text(stringResource(R.string.member_number_explanation))
+private fun describe(warning: MemberWarning) = when (warning) {
+    MemberWarning.NAME_OF_CONTACT -> R.string.name_of_contact
+    MemberWarning.OTHER_MEMBERS -> R.string.other_members
 }
 
 @Composable

@@ -3,20 +3,25 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use latchat_wire::{Address, ReadKey};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
+use unicode_security::skeleton;
 use zeroize::Zeroizing;
 
-use crate::content::{Identifier, MAX_NAME_LENGTH, SharedConversation};
+use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation};
+use crate::responses::{self, Target};
 use crate::secret::{Secret, Side};
 use crate::{
-    Conversation, ConversationState, Error, GroupMember, Mailbox, MessageState, Notice,
-    Result, Settings, StoredMessage, now, signal, tor,
+    Conversation, ConversationState, Error, GroupMember, Mailbox, MemberWarning,
+    MessageState, Notice, Result, Settings, StoredMessage, groups, now, signal, tor,
 };
 
 pub const DAY: i64 = 24 * 60 * 60 * 1000;
 const INVITE_LIFETIME: i64 = 7 * DAY;
 const DEVICE_INVITE_LIFETIME: i64 = 10 * 60 * 1000;
 pub const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
+// Members who are rarely online need this long to follow a change.
+const DIFFERENCE_PATIENCE: i64 = 2 * DAY;
 
 pub struct Database(Mutex<Connection>);
 
@@ -35,6 +40,11 @@ impl Database {
         // Deleted messages must not stay on the flash storage, here and in the log.
         connection.pragma_update(None, "secure_delete", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
+
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        connection.create_scalar_function("look", 1, flags, |context| {
+            Ok(look(&context.get::<String>(0)?))
+        })?;
 
         let database = Self(Mutex::new(connection));
         database.transact(|transaction| {
@@ -119,11 +129,18 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
         "DELETE FROM conversations WHERE is_hidden AND id NOT IN
              (SELECT conversation FROM contacts WHERE conversation NOT NULL
               AND (id IN (SELECT contact FROM members WHERE contact NOT NULL)
-                   OR state = 'connected' AND id IN (SELECT contact FROM outbox)))",
+                   OR state = 'connected' AND id IN
+                       (SELECT contact FROM outbox UNION SELECT contact FROM receipts)))",
         [],
     )?;
     connection.execute("DELETE FROM fragments WHERE received_at < ?", [oldest])?;
     connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
+    connection.execute(
+        "DELETE FROM responses WHERE received_at < ? AND NOT EXISTS
+         (SELECT 1 FROM messages WHERE messages.conversation = responses.conversation
+          AND messages.author = responses.author AND identifier = message)",
+        [now - DAY],
+    )?;
     connection.execute(
         // A contact who misses a new secret could never be reached again.
         "DELETE FROM outbox WHERE created_at < ? AND contact IN
@@ -199,6 +216,7 @@ pub struct Servers {
     pub shared: Vec<String>,
     pub hosted: Vec<String>,
     pub visited: Vec<String>,
+    pub distrusted: Vec<String>,
 }
 
 impl Servers {
@@ -208,6 +226,13 @@ impl Servers {
 
     pub fn is_hosted(&self, server: &str) -> bool {
         self.hosted.iter().any(|hosted| hosted == server)
+    }
+
+    // Only strangers from groups use these.
+    pub fn is_distrusted(&self, server: &str) -> bool {
+        self.distrusted
+            .iter()
+            .any(|distrusted| distrusted == server)
     }
 
     pub fn is_known(&self, server: &str) -> bool {
@@ -227,6 +252,15 @@ pub fn servers(connection: &Connection) -> Result<Servers> {
         visited: select(
             "SELECT reads_at FROM contacts
              UNION SELECT moved_from FROM contacts WHERE moved_from IS NOT NULL
+             EXCEPT SELECT address FROM mailboxes WHERE is_active OR seed IS NOT NULL",
+        )?,
+        distrusted: select(
+            "WITH used AS (
+                 SELECT writes_to, coalesce(is_hidden, 0) AS is_hidden FROM contacts
+                 LEFT JOIN conversations ON conversations.id = conversation
+             )
+             SELECT writes_to FROM used WHERE is_hidden
+             EXCEPT SELECT writes_to FROM used WHERE NOT is_hidden
              EXCEPT SELECT address FROM mailboxes WHERE is_active OR seed IS NOT NULL",
         )?,
     })
@@ -300,7 +334,22 @@ pub fn clean_name(name: &str) -> String {
                 | '\u{2060}'..='\u{2069}' | '\u{feff}')
     };
     let visible: String = name.chars().filter(is_visible).collect();
-    visible.trim().chars().take(MAX_NAME_LENGTH).collect()
+    let short: String = visible.trim().chars().take(MAX_NAME_LENGTH).collect();
+    // Cleaning a name again must not change it, or members would see different names.
+    short.trim_end().to_owned()
+}
+
+// Names that look the same to people have the same look.
+pub fn look(name: &str) -> String {
+    let is_ignored = |letter: &char| {
+        matches!(letter,
+            '\u{200c}'..='\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+    };
+    let visible: String = name.chars().filter(|letter| !is_ignored(letter)).collect();
+    // A large i looks like a small l.
+    skeleton(&visible.to_lowercase())
+        .map(|letter| if letter == 'i' { 'l' } else { letter })
+        .collect()
 }
 
 pub fn is_newest(
@@ -559,11 +608,12 @@ pub fn connect_contact(connection: &Connection, contact: &Contact) -> Result<()>
 pub struct NewMessage<'a> {
     pub conversation: i64,
     pub identifier: Identifier,
-    pub sender: Option<&'a Contact>,
-    pub sender_name: &'a str,
+    pub author: &'a [u8],
+    pub sender: Option<&'a str>,
     pub text: &'a str,
     pub mime: Option<&'a str>,
     pub file: Option<&'a [u8]>,
+    pub poll: Option<&'a Poll>,
     pub sent_at: i64,
     pub timer: u32,
     pub hides_delivery: bool,
@@ -573,18 +623,20 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     let is_own = message.sender.is_none();
     let lifetime = i64::from(message.timer) * 1000;
     let expires_at = (is_own && lifetime > 0).then(|| message.sent_at + lifetime);
+    let poll = message.poll.map(serde_json::to_string).transpose();
     let stored = connection.execute(
         "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
-         mime, file, sent_at, is_read, timer, expires_at, hides_delivery)
-         VALUES (?, ?, coalesce(?, x''), ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         mime, file, poll, sent_at, is_read, timer, expires_at, hides_delivery)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
-            message.sender.and_then(|sender| sender.identity.as_deref()),
-            message.sender.map(|_| message.sender_name),
+            message.author,
+            message.sender,
             message.text,
             message.mime,
             message.file,
+            poll.map_err(|_| Error::Storage)?,
             message.sent_at,
             is_own,
             message.timer,
@@ -604,8 +656,8 @@ pub fn store_notice(
     let identifier: Identifier = rand::random();
     connection.execute(
         "INSERT INTO messages
-         (conversation, identifier, text, notice, sent_at, is_read, timer)
-         VALUES (?, ?, '', ?, ?, 1, 0)",
+         (conversation, identifier, author, text, notice, sent_at, is_read, timer)
+         VALUES (?, ?, x'', '', ?, ?, 1, 0)",
         params![conversation, identifier, notice, now()],
     )?;
     Ok(())
@@ -656,12 +708,20 @@ pub fn messages(
          hides_delivery,
          (SELECT count(*) FROM waiting WHERE message = identifier),
          (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent),
-         hex(author)
+         hex(author), author, identifier, poll
          FROM messages
          WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?)
          ORDER BY id DESC LIMIT ?";
     let values = params![conversation, now(), count];
+    let responses = responses::all(connection, conversation)?;
     let mut messages = query_all(connection, statement, values, |row| {
+        let target = Target {
+            author: row.get(12)?,
+            message: row.get(13)?,
+        };
+        let responses = responses.get(&target).map_or(&[][..], Vec::as_slice);
+        let text: String = row.get(2)?;
+        let poll: Option<String> = row.get(14)?;
         let sender: Option<String> = row.get(1)?;
         let notice: Option<String> = row.get(4)?;
         let (is_seen, hides_delivery): (bool, bool) = (row.get(7)?, row.get(8)?);
@@ -681,12 +741,16 @@ pub fn messages(
             id: row.get(0)?,
             sender,
             author: row.get(11)?,
-            text: row.get(2)?,
             mime: row.get(3)?,
             notice: notice.and_then(|notice| serde_json::from_str(&notice).ok()),
             sent_at: row.get(5)?,
             expires_at: row.get(6)?,
             state,
+            reactions: responses::reactions(responses),
+            poll: poll
+                .and_then(|poll| serde_json::from_str(&poll).ok())
+                .map(|poll| responses::count(&text, poll, responses)),
+            text,
         })
     })?;
     messages.reverse();
@@ -728,20 +792,40 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
 }
 
 pub fn group_members(connection: &Connection, group: i64) -> Result<Vec<GroupMember>> {
-    let statement =
-        "SELECT members.name, min(contact), min(iif(is_hidden, NULL, conversation)),
-         max(coalesce(state = 'connected', 0)), max(coalesce(is_verified, 0))
+    let statement = "WITH known AS (
+             SELECT contacts.identity, look(conversations.name) AS look FROM contacts
+             JOIN conversations ON conversations.id = conversation
+             WHERE state = 'connected' AND NOT is_hidden
+         )
+         SELECT members.name, min(contact), min(iif(is_hidden, NULL, conversation)),
+         max(coalesce(state = 'connected', 0)),
+         min(coalesce(is_verified, 0))
+             OR (SELECT is_verified FROM conversations WHERE id = ?1),
+         max(look(members.name) IN (SELECT look FROM known) AND NOT EXISTS
+             (SELECT 1 FROM known WHERE identity = members.identity
+              AND look = look(members.name))),
+         max(coalesce(seen_at - differs_since > ?2 AND seen_number != ?3, 0)),
+         count(*)
          FROM members LEFT JOIN contacts ON contacts.id = contact
          LEFT JOIN conversations ON conversations.id = conversation
-         WHERE group_id = ? GROUP BY person
-         HAVING count(contact) = 0 OR count(conversation) > 0 ORDER BY members.name";
-    query_all(connection, statement, [group], |row| {
+         WHERE group_id = ?1 AND (contact IS NULL OR conversation NOT NULL)
+         GROUP BY person, members.name ORDER BY members.name";
+    let number = groups::safety_number(connection, group)?;
+    let values = params![group, DIFFERENCE_PATIENCE, number];
+    query_all(connection, statement, values, |row| {
+        let (imitates, differs): (bool, bool) = (row.get(5)?, row.get(6)?);
         Ok(GroupMember {
             name: row.get(0)?,
             contact: row.get(1)?,
             conversation: row.get(2)?,
             is_connected: row.get(3)?,
             is_verified: row.get(4)?,
+            devices: row.get(7)?,
+            warning: if imitates {
+                Some(MemberWarning::NameOfContact)
+            } else {
+                differs.then_some(MemberWarning::OtherMembers)
+            },
         })
     })
 }
