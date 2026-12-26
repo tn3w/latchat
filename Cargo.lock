@@ -2894,6 +2894,7 @@ version = "0.1.0"
 dependencies = [
  "latchat-wire",
  "rand 0.9.5",
+ "rustix",
  "tokio",
  "tokio-rustls",
 ]
