@@ -161,6 +161,12 @@ androidComponents.onVariants { variant ->
 }
 
 dependencies {
+    constraints {
+        implementation(libs.guava) {
+            because("Media3 asks for a version with known vulnerabilities")
+        }
+    }
+
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.material3)
     implementation(libs.compose.icons)
