@@ -2861,7 +2861,7 @@ dependencies = [
  "postcard",
  "rand 0.9.5",
  "reqwest",
- "rusqlite",
+ "rusqlite 0.43.0",
  "rustls",
  "safelog",
  "serde",
@@ -4339,6 +4339,21 @@ dependencies = [
  "smallvec",
  "sqlite-wasm-rs",
  "time",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
+dependencies = [
+ "bitflags",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+ "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -5850,7 +5865,7 @@ dependencies = [
  "paste",
  "postage",
  "rand 0.10.5",
- "rusqlite",
+ "rusqlite 0.42.0",
  "safelog",
  "saturating-time",
  "scopeguard",
