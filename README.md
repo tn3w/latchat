@@ -57,7 +57,7 @@ app ─ Signal ─ WebTunnel bridge ─ Tor ─ onion service ─ Tor ─ WebTun
 | --- | --- |
 | Disappearing messages | Both sides delete messages after the chosen time, per chat or for all new chats |
 | Read receipts, delivery | Decide what your contacts see |
-| Lockdown | No receipts, previews or message texts in notifications, no calls or groups from unverified contacts. With an app lock, the app also closes after you leave it |
+| Lockdown | No receipts, previews or message texts in notifications, no calls or groups from unverified contacts. With an app lock, the app also closes completely when it locks |
 | App lock | The database key is only released after you unlock |
 | Servers | Add your own servers, or use none at all |
 
