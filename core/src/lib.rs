@@ -313,8 +313,7 @@ impl Latchat {
             declined_calls: Mutex::default(),
         });
         let cleaned = Arc::downgrade(&core);
-        let cleaned_directory = directory.clone();
-        thread::spawn(move || clean_regularly(&cleaned, &cleaned_directory));
+        thread::spawn(move || clean_regularly(&cleaned));
         Ok(Arc::new(Self {
             core,
             directory,
@@ -842,7 +841,6 @@ impl Drop for Latchat {
         if let Some(network) = self.network.get_mut().take() {
             network.relay.abort();
         }
-        tor::forget_bridges(&self.directory);
     }
 }
 
@@ -852,7 +850,7 @@ pub fn forget_tor_traces(directory: String) {
     tor::forget_traces(Path::new(&directory));
 }
 
-fn clean_regularly(core: &Weak<Core>, directory: &Path) {
+fn clean_regularly(core: &Weak<Core>) {
     for round in 1.. {
         thread::sleep(CLEANING_INTERVAL);
         let Some(core) = core.upgrade() else {
@@ -862,7 +860,6 @@ fn clean_regularly(core: &Weak<Core>, directory: &Path) {
         if let Err(error) = core.clean(is_thorough) {
             debug!("cleaning failed: {error}");
         }
-        tor::forget_bridges(directory);
     }
 }
 

@@ -89,9 +89,6 @@ flowchart LR
   MB about 8, because a faster pace would reveal files and hold up texts.
 - **Data**: cover traffic costs about 70 MB per hour each way with the app open, and 100
   MB per day in the background.
-- **Post-quantum means hybrid**: ML-KEM together with X25519, so both must break. Identity
-  keys and Tor circuits are classical, but the circuits carry only post-quantum encrypted
-  content.
 - **Groups**: the admin introduces members to each other and could replace the keys of
   members you do not know otherwise. Compare the safety number of the group, best with
   everybody, and look at how many devices each member has. A warning about different
@@ -104,10 +101,6 @@ flowchart LR
   If only strangers from a group use it, your app asks at growing intervals of up to 85
   minutes, so your messages can also reach them that much later. Hidden delivery does not
   slow this down for your contacts, and joining a group is answered at once.
-- **Tor's files**: Tor writes the address of your bridge into unencrypted files. latchat
-  deletes it within a few seconds, when it closes and when it starts. If Android ends the
-  app in between, it stays until then. The other files of Tor show that you use Tor, but
-  not what for.
 
 ## Get latchat
 

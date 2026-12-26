@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::content::{
 use crate::groups;
 use crate::invite::Invite;
 use crate::relay::Pace;
-use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService};
+use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService, Tor};
 use crate::{
     CallState, CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener,
     Media, MediaKind, MemberWarning, MessageState, Notice, Result, Settings,
@@ -1606,28 +1606,36 @@ async fn reactions_reach_all_devices_and_wait_for_their_message() {
     assert_eq!(bob.app.read(count).unwrap(), 0);
 }
 
-#[test]
-fn bridges_do_not_stay_in_the_files_of_tor() {
+#[tokio::test(flavor = "multi_thread")]
+async fn tor_never_writes_its_bridge_to_disk() {
     let phone = Phone::new("Alice");
-    let guards = phone.directory.join("state/state/guards.json");
-    let cache = phone.directory.join("cache/dir.sqlite3");
-    std::fs::create_dir_all(guards.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-    std::fs::write(&guards, "bridge").unwrap();
-    let secret = "webtunnel 192.0.2.1:443";
-    let connection = rusqlite::Connection::open(&cache).unwrap();
-    connection
-        .execute("CREATE TABLE BridgeDescs (bridge_line TEXT)", [])
-        .unwrap();
-    connection
-        .execute("INSERT INTO BridgeDescs VALUES (?)", [secret])
-        .unwrap();
+    let address = "192.0.2.1:443";
+    let fingerprint = "A".repeat(40);
+    let bridge = format!("webtunnel {address} {fingerprint} url=https://a.example/b");
+    let _tor =
+        Tor::open(&phone.directory, "/missing", std::slice::from_ref(&bridge)).unwrap();
 
-    crate::forget_tor_traces(phone.directory.to_string_lossy().into());
-    assert!(!guards.exists());
-    let bytes = std::fs::read(&cache).unwrap();
-    let mut parts = bytes.windows(secret.len());
-    assert!(!parts.any(|part| part == secret.as_bytes()));
+    let cache = rusqlite::Connection::open(phone.directory.join("cache/dir.sqlite3"));
+    let insert = "INSERT OR REPLACE INTO BridgeDescs VALUES (?, 0, 0, x'')";
+    cache.unwrap().execute(insert, [&bridge]).unwrap();
+    let state = phone.directory.join("state/state");
+    eventually("Tor writes its state", || {
+        state.join("circuit_timeouts.json").exists()
+    })
+    .await;
+    // Tor writes its bridges right after the timeouts.
+    sleep(Duration::from_millis(500)).await;
+
+    assert!(!contains(&phone.directory, address.as_bytes()));
+}
+
+fn contains(path: &Path, secret: &[u8]) -> bool {
+    if path.is_dir() {
+        let mut entries = std::fs::read_dir(path).unwrap();
+        return entries.any(|entry| contains(&entry.unwrap().path(), secret));
+    }
+    let bytes = std::fs::read(path).unwrap_or_default();
+    bytes.windows(secret.len()).any(|part| part == secret)
 }
 
 #[test]

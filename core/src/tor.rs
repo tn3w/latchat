@@ -1,4 +1,4 @@
-use std::fs::{remove_dir_all, remove_file};
+use std::fs::{create_dir_all, remove_dir_all, remove_file};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use arti_client::{
 use async_trait::async_trait;
 use futures::future::select_ok;
 use futures::{FutureExt, Stream, StreamExt, future};
-use rusqlite::OpenFlags;
 use safelog::DisplayRedacted;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -110,12 +109,12 @@ pub fn parse_address(address: &str) -> Result<String> {
 
 impl Tor {
     pub fn open(directory: &Path, lyrebird: &str, bridges: &[String]) -> Result<Self> {
-        // Tor would also prefer earlier bridges to the chosen one.
         forget_traces(directory);
         let client = TorClient::builder()
             .config(configure(directory, lyrebird, bridges)?)
             .bootstrap_behavior(BootstrapBehavior::Manual)
             .create_unbootstrapped()?;
+        keep_bridges_off_disk(directory)?;
         let (finished, is_bootstrapped) = watch::channel(false);
         tokio::spawn(bootstrap(client.clone(), finished));
         Ok(Self {
@@ -140,25 +139,21 @@ impl Tor {
     }
 }
 
-// Tor writes its bridges into plain files, but only reads them when it starts.
-pub fn forget_bridges(directory: &Path) {
-    let _ = remove_file(directory.join("state/state/guards.json"));
-    let _ = remove_file(directory.join("state/state/guards.tmp"));
-    let _ = forget_bridge_descriptors(&directory.join("cache/dir.sqlite3"));
+// Tor would write its bridge into plain files, but works without them.
+fn keep_bridges_off_disk(directory: &Path) -> Result<()> {
+    // Tor cannot write its temporary file where a directory is.
+    create_dir_all(directory.join("state/state/guards.tmp"))?;
+    rusqlite::Connection::open(directory.join("cache/dir.sqlite3"))?.execute(
+        "CREATE TRIGGER IF NOT EXISTS keep_bridges_off_disk
+         BEFORE INSERT ON BridgeDescs BEGIN SELECT RAISE(IGNORE); END",
+        [],
+    )?;
+    Ok(())
 }
 
 pub fn forget_traces(directory: &Path) {
-    forget_bridges(directory);
     // Every service gets a new nickname, so this state is never used again.
     let _ = remove_dir_all(directory.join("state/hss"));
-}
-
-fn forget_bridge_descriptors(cache: &Path) -> rusqlite::Result<()> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
-    let connection = rusqlite::Connection::open_with_flags(cache, flags)?;
-    connection.pragma_update(None, "secure_delete", true)?;
-    connection.execute("DELETE FROM BridgeDescs", [])?;
-    Ok(())
 }
 
 fn is_peer_offline(error: &arti_client::Error) -> bool {
