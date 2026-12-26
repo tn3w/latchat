@@ -1,22 +1,22 @@
 mod store;
 
 use std::collections::HashSet;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use latchat_wire::proof::Puzzle;
 use latchat_wire::{
-    Address, MAX_ACKNOWLEDGED, MAX_KEYS, Outcome, Request, Response, read_frame, tls,
-    write_frame,
+    Address, BLOB_SIZE, MAX_ACKNOWLEDGED, MAX_KEYS, Outcome, Request, Response,
+    read_frame, tls, write_frame,
 };
-use store::{Delivered, Store};
+use store::{Delivered, Store, read_number};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::time::{interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
-const MAX_BLOBS: usize = 120_000;
+pub const MAX_BLOBS: usize = 120_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -37,6 +37,25 @@ impl Mailboxes {
             acceptor,
             instance: rand::random(),
         })
+    }
+
+    // Blobs that arrive after saving would be lost, so nobody can store any until the
+    // result is dropped.
+    pub fn save(&self, writer: &mut impl Write) -> Result<impl Sized + '_> {
+        let store = self.store();
+        writer.write_all(&(BLOB_SIZE as u64).to_le_bytes())?;
+        writer.write_all(&self.instance.to_le_bytes())?;
+        store.save(writer, Instant::now())?;
+        Ok(store)
+    }
+
+    pub fn restore(&mut self, reader: &mut impl Read) -> Result<()> {
+        if read_number(reader)? != BLOB_SIZE as u64 {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        // The same number tells clients that no blob was lost.
+        self.instance = read_number(reader)?;
+        self.store().restore(reader, Instant::now())
     }
 
     pub fn accept_only(&self, expected: HashSet<Address>) {
@@ -120,8 +139,7 @@ impl Mailboxes {
     }
 }
 
-pub async fn serve(listener: TcpListener, effort: u32) -> Result<()> {
-    let mailboxes = Arc::new(Mailboxes::new(MAX_BLOBS, effort)?);
+pub async fn serve(listener: Arc<TcpListener>, mailboxes: Arc<Mailboxes>) {
     tokio::spawn(remove_expired(mailboxes.clone()));
 
     loop {

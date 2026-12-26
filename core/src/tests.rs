@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::unfold;
+use latchat_server::Mailboxes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
@@ -129,7 +130,8 @@ impl Server {
         let address = bound.local_addr().unwrap();
         runtime.spawn(async move {
             let listener = TcpListener::from_std(bound).unwrap();
-            latchat_server::serve(listener, 1).await.unwrap();
+            let mailboxes = Mailboxes::new(latchat_server::MAX_BLOBS, 1).unwrap();
+            latchat_server::serve(listener.into(), mailboxes.into()).await;
         });
         let network = Arc::new(Network::default());
         network.add(DEFAULT_SERVER, address);

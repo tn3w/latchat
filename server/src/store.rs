@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Result, Write};
 use std::time::{Duration, Instant};
 
 use latchat_wire::{Address, BLOB_SIZE, Outcome, ReadKey, Request, address_of};
@@ -80,13 +81,45 @@ impl Store {
             return Outcome::Full;
         }
 
-        mailbox.push_back(Stored {
-            id: rand::random(),
-            expires: now + LIFETIME,
-            blob: blob.into(),
-        });
-        self.blobs += 1;
+        self.insert(address, blob.into(), now + LIFETIME);
         Outcome::Stored
+    }
+
+    fn insert(&mut self, address: Address, blob: Box<[u8]>, expires: Instant) {
+        self.mailboxes
+            .entry(address)
+            .or_default()
+            .push_back(Stored {
+                id: rand::random(),
+                expires,
+                blob,
+            });
+        self.blobs += 1;
+    }
+
+    pub fn save(&self, writer: &mut impl Write, now: Instant) -> Result<()> {
+        writer.write_all(&(self.blobs as u64).to_le_bytes())?;
+        for (address, mailbox) in &self.mailboxes {
+            for stored in mailbox {
+                let lifetime = stored.expires.saturating_duration_since(now).as_millis();
+                writer.write_all(address)?;
+                writer.write_all(&(lifetime as u64).to_le_bytes())?;
+                writer.write_all(&stored.blob)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn restore(&mut self, reader: &mut impl Read, now: Instant) -> Result<()> {
+        for _ in 0..read_number(reader)? {
+            let mut address = Address::default();
+            reader.read_exact(&mut address)?;
+            let lifetime = Duration::from_millis(read_number(reader)?).min(LIFETIME);
+            let mut blob = vec![0; BLOB_SIZE];
+            reader.read_exact(&mut blob)?;
+            self.insert(address, blob.into(), now + lifetime);
+        }
+        Ok(())
     }
 
     pub fn take(
@@ -149,6 +182,12 @@ impl Store {
             self.mailboxes.remove(address);
         }
     }
+}
+
+pub fn read_number(reader: &mut impl Read) -> Result<u64> {
+    let mut bytes = [0; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 #[cfg(test)]
@@ -262,6 +301,29 @@ mod tests {
         let now = Instant::now();
         assert_eq!(store.put([1; 32], blob(0), now), Outcome::Stored);
         assert_eq!(store.put([2; 32], blob(0), now), Outcome::Full);
+    }
+
+    #[test]
+    fn a_restored_store_has_the_same_blobs_in_the_same_order() {
+        let mut store = Store::new(CAPACITY, 1);
+        let now = Instant::now();
+        store.put(address_of(&KEY), blob(1), now);
+        store.put(address_of(&KEY), blob(2), now);
+        let mut saved = Vec::new();
+        store.save(&mut saved, now).unwrap();
+
+        let mut restored = Store::new(CAPACITY, 1);
+        restored.restore(&mut saved.as_slice(), now).unwrap();
+        assert_eq!(restored.blobs, 2);
+        let mut connection = Delivered::new();
+        for fill in [1, 2] {
+            let taken = restored.take(&[KEY], &[], &mut connection);
+            assert!(matches!(taken, Outcome::Blob { blob: found, .. }
+                if found == blob(fill)));
+        }
+
+        restored.remove_expired(now + LIFETIME);
+        assert_eq!(restored.blobs, 0);
     }
 
     #[test]

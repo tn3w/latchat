@@ -142,7 +142,9 @@ Apps then send undelivered messages again.
    ```
 
 3. Allow the server and Tor many open files, for example 20,000.
-4. Add the `.onion` address under Settings → Servers and hidden services. Your contacts
+4. To update the server, replace its file and run `kill -HUP` with its process ID. The new
+   program takes over all messages in memory. A full server needs 1 GB for that moment.
+5. Add the `.onion` address under Settings → Servers and hidden services. Your contacts
    follow on their own.
 
 ### Without any server

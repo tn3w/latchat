@@ -171,6 +171,13 @@ days or when it restarts.
 | Invites are plain text without a scheme | Another app could register for the scheme and catch them |
 | Only the first device adds and removes others, and contacts are told | A stolen second device cannot take over the account |
 
+### On the server
+
+| Decision | Why |
+|---|---|
+| On `SIGHUP` the server becomes the new program and hands itself the messages in a file that exists only in memory | An update loses nothing and writes nothing to the disk |
+| The process and its open port stay the same | Connections wait for a moment instead of being refused |
+
 ### Against spam
 
 Every blob on a shared server needs the solution of an Equi-X puzzle. It takes a phone a
