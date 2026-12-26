@@ -85,8 +85,8 @@ flowchart LR
   an app is online, transfers a large file or is in a call. The pace also shows the
   network and the server when the app is open.
 - **Speed**: free WebTunnel bridges are often slow. Connecting can take half a minute,
-  calls lose some sound and video can be choppy. 300 KB take about 40 seconds and 1 MB
-  about 2.5 minutes, because a faster pace would reveal files.
+  calls lose some sound and video can be choppy. 300 KB take about 2.5 minutes and 1
+  MB about 8, because a faster pace would reveal files and hold up texts.
 - **Data**: cover traffic costs about 70 MB per hour each way with the app open, and 100
   MB per day in the background.
 - **Post-quantum means hybrid**: ML-KEM together with X25519, so both must break. Identity

@@ -25,6 +25,7 @@ use crate::{
 const FAST: Pace = Pace {
     receive: Duration::from_millis(4),
     send: Duration::from_millis(3),
+    bulk: Duration::from_millis(5),
     background_receive: Duration::from_millis(4),
     background_send: Duration::from_millis(3),
     visit: Duration::from_millis(5),
@@ -413,6 +414,83 @@ async fn contacts_exchange_texts_and_files() {
         alice.app.safety_number(to_bob).unwrap(),
         bob.app.safety_number(to_alice).unwrap(),
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn texts_overtake_a_large_file() {
+    let server = Server::start();
+    let pace = Pace {
+        receive: Duration::from_millis(100),
+        bulk: Duration::from_millis(130),
+        ..FAST
+    };
+    let (alice, bob) = (Phone::new("Alice"), Phone::new("Bob"));
+    alice.app.start_relay(server.network.clone(), pace);
+    bob.app.start_relay(server.network.clone(), pace);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+
+    let mime = "application/octet-stream".into();
+    let file = vec![1; 300 * 1024];
+    alice
+        .app
+        .send_file(to_bob, "large.bin".into(), mime, file)
+        .unwrap();
+    eventually("a part of the file arrives", || {
+        count(&bob, "SELECT count(*) FROM fragments") >= 10
+    })
+    .await;
+
+    alice.app.send_text(to_bob, "Hello".into()).unwrap();
+    eventually("the text arrives", || {
+        bob.texts(to_alice).contains(&"Hello".into())
+    })
+    .await;
+    assert_eq!(bob.texts(to_alice), ["Hello"]);
+    let arrived = count(&bob, "SELECT count(*) FROM fragments");
+    assert!(
+        arrived < 20,
+        "the text waited behind {arrived} parts of the file"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_survive_a_lively_chat() {
+    const TURNS: usize = 8;
+    let server = Server::start();
+    let pace = Pace {
+        bulk: Duration::from_millis(40),
+        ..FAST
+    };
+    let (alice, bob) = (Phone::new("Alice"), Phone::new("Bob"));
+    alice.app.start_relay(server.network.clone(), pace);
+    bob.app.start_relay(server.network.clone(), pace);
+    let (to_bob, to_alice) = introduce(&alice, &bob).await;
+
+    let mime = "application/octet-stream".into();
+    let file = vec![1; 300 * 1024];
+    alice
+        .app
+        .send_file(to_bob, "large.bin".into(), mime, file)
+        .unwrap();
+    for turn in 0..TURNS {
+        let (question, answer) = (format!("Question {turn}"), format!("Answer {turn}"));
+        alice.app.send_text(to_bob, question.clone()).unwrap();
+        eventually("the question arrives", || {
+            bob.texts(to_alice).contains(&question)
+        })
+        .await;
+        bob.app.send_text(to_alice, answer.clone()).unwrap();
+        eventually("the answer arrives", || {
+            alice.texts(to_bob).contains(&answer)
+        })
+        .await;
+    }
+    assert!(!bob.texts(to_alice).contains(&"large.bin".into()));
+
+    eventually("the file arrives", || {
+        bob.texts(to_alice).contains(&"large.bin".into())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

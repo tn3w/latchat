@@ -62,6 +62,7 @@ const CALL_END_DELAY: Duration = Duration::from_secs(30);
 pub struct Pace {
     pub receive: Duration,
     pub send: Duration,
+    pub bulk: Duration,
     pub background_receive: Duration,
     pub background_send: Duration,
     pub visit: Duration,
@@ -77,6 +78,8 @@ impl Default for Pace {
         Self {
             receive: Duration::from_secs(1),
             send: Duration::from_millis(500),
+            // Slower than contacts read, or texts would wait behind a file on the server.
+            bulk: Duration::from_millis(1250),
             background_receive: Duration::from_secs(10),
             background_send: Duration::from_secs(20),
             visit: Duration::from_secs(10),
@@ -199,6 +202,7 @@ pub struct Relay {
     senders: HashMap<(String, i64), Route>,
     acknowledged: HashMap<Route, Vec<u64>>,
     in_flight: HashMap<i64, Route>,
+    paused_until: HashMap<i64, Instant>,
     contacts: HashMap<Address, i64>,
     second_lane_at: Instant,
     warmed_up_at: Instant,
@@ -281,6 +285,7 @@ impl Relay {
             senders: HashMap::new(),
             acknowledged: HashMap::new(),
             in_flight: HashMap::new(),
+            paused_until: HashMap::new(),
             contacts: HashMap::new(),
             second_lane_at: now + jitter(pace.warm_up),
             warmed_up_at: now + jitter(pace.warm_up * 2),
@@ -396,6 +401,7 @@ impl Relay {
 
         let (local, remote): (Vec<_>, Vec<_>) = due
             .into_iter()
+            .filter(|row| !self.is_paused(row.contact))
             .partition(|row| self.servers.is_hosted(&row.server));
         // These frames never leave the phone, so they need no clock.
         while self.put(&local)? {}
@@ -504,9 +510,9 @@ impl Relay {
                 && circuit.proof.is_some()
                 && has_room(circuit)
                 && !self.in_flight.contains_key(&row.id);
-            is_ready.then(|| (row.id, route.clone()))
+            is_ready.then(|| (row.id, row.contact, route.clone()))
         });
-        let Some((row, route)) = ready else {
+        let Some((row, contact, route)) = ready else {
             return Ok(false);
         };
 
@@ -525,8 +531,28 @@ impl Relay {
         let is_sent = self.request(&route, request, Job::Put(row));
         if is_sent {
             self.in_flight.insert(row, route);
+            // Texts keep the pace of the file, or the server could tell them apart.
+            if due.iter().any(|row| row.contact == contact && row.is_bulk) {
+                self.pause(contact);
+            }
         }
         Ok(is_sent)
+    }
+
+    fn pause(&mut self, contact: i64) {
+        let slowdown = if self.is_talking.is_on {
+            CALL_SLOWDOWN
+        } else {
+            1
+        };
+        let until = Instant::now() + jitter(self.pace.bulk * slowdown);
+        self.paused_until.insert(contact, until);
+    }
+
+    fn is_paused(&self, contact: i64) -> bool {
+        self.paused_until
+            .get(&contact)
+            .is_some_and(|until| Instant::now() < *until)
     }
 
     fn take_proof(&mut self, route: &Route) -> Option<Proof> {
