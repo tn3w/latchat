@@ -8,10 +8,10 @@ No phone number · no email address · no contact directory
 </p>
 
 <p align="center">
-<img src="https://img.shields.io/badge/Android-10%2B%20(API%2029)-2f6db5?style=flat-square&labelColor=17324d" alt="Android 10 or newer, API 29">
-<img src="https://img.shields.io/badge/encryption-Signal%20protocol-5a4a8a?style=flat-square&labelColor=17324d" alt="Encrypted with the Signal protocol">
-<img src="https://img.shields.io/badge/network-WebTunnel%20%2B%20Tor-7d4698?style=flat-square&labelColor=17324d" alt="Connected through WebTunnel and Tor">
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-3c7a5a?style=flat-square&labelColor=17324d" alt="AGPL-3.0 license"></a>
+<img src="https://img.shields.io/badge/Android-10%2B%20(API%2029)-0f4c57?style=flat-square&labelColor=061b28" alt="Android 10 or newer, API 29">
+<img src="https://img.shields.io/badge/encryption-Signal%20protocol-0b6b62?style=flat-square&labelColor=061b28" alt="Encrypted with the Signal protocol">
+<img src="https://img.shields.io/badge/network-WebTunnel%20%2B%20Tor-0b6b62?style=flat-square&labelColor=061b28" alt="Connected through WebTunnel and Tor">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-0f4c57?style=flat-square&labelColor=061b28" alt="AGPL-3.0 license"></a>
 </p>
 
 <p align="center">

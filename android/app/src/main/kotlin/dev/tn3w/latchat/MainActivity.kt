@@ -14,6 +14,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
@@ -31,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -87,13 +89,34 @@ fun Window.protect() {
 private fun Theme(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val isDark = isSystemInDarkTheme()
-    val colors = when {
+    val surfaces = when {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S ->
             if (isDark) darkColorScheme() else lightColorScheme()
         isDark -> dynamicDarkColorScheme(context)
         else -> dynamicLightColorScheme(context)
     }
-    MaterialTheme(colors, content = content)
+    MaterialTheme(surfaces.withGreen(isDark), content = content)
+}
+
+private fun ColorScheme.withGreen(isDark: Boolean): ColorScheme {
+    if (isDark) {
+        return copy(
+            primary = Color(0xFF4FE0C0),
+            onPrimary = Color(0xFF04302B),
+            primaryContainer = Color(0xFF0F4C57),
+            onPrimaryContainer = Color(0xFFD3F7EF),
+            secondaryContainer = Color(0xFF1F434B),
+            onSecondaryContainer = Color(0xFFD3E8E8),
+        )
+    }
+    return copy(
+        primary = Color(0xFF0B6B62),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFC5F3E9),
+        onPrimaryContainer = Color(0xFF06302F),
+        secondaryContainer = Color(0xFFD3E8E8),
+        onSecondaryContainer = Color(0xFF0A2A31),
+    )
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
