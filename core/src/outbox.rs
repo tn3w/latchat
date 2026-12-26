@@ -30,6 +30,7 @@ pub struct Due {
     pub id: i64,
     pub contact: i64,
     pub server: String,
+    pub is_bulk: bool,
 }
 
 pub fn send(connection: &Connection, id: i64, content: Content) -> Result<()> {
@@ -128,6 +129,10 @@ fn enqueue_content(
             bytes: chunk.to_vec(),
         };
         let plain = postcard::to_stdvec(&fragment)?;
+        if kind == Kind::Bulk {
+            enqueue_plain(connection, contact, identifier, &plain)?;
+            continue;
+        }
         let sealed = signal::encrypt(connection, contact.id, &plain)?;
         enqueue(connection, contact, Some(identifier), kind, &sealed)?;
     }
@@ -168,6 +173,23 @@ fn enqueue(
     Ok(())
 }
 
+// Signal keeps the keys of the last five turns only. Texts overtake files, so parts that
+// were encrypted long before they leave could not be read any more.
+fn enqueue_plain(
+    connection: &Connection,
+    contact: &Contact,
+    identifier: Identifier,
+    plain: &[u8],
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO outbox
+         (contact, message, secret, plain, is_receipt, is_bulk, created_at)
+         VALUES (?, ?, ?, ?, FALSE, TRUE, ?)",
+        params![contact.id, identifier, contact.secret, plain, now()],
+    )?;
+    Ok(())
+}
+
 pub fn hash(blob: &[u8]) -> Identifier {
     let digest: [u8; 32] = Sha256::digest(blob).into();
     *digest
@@ -177,7 +199,7 @@ pub fn hash(blob: &[u8]) -> Identifier {
 
 pub fn due(connection: &Connection, limit_per_contact: usize) -> Result<Vec<Due>> {
     // Files and offline contacts must not hold up the other messages.
-    let statement = "SELECT id, contact, writes_to FROM (
+    let statement = "SELECT id, contact, writes_to, is_bulk FROM (
              SELECT outbox.id, contact, writes_to, is_bulk, row_number()
                  OVER (PARTITION BY contact ORDER BY is_bulk, outbox.id) AS position
              FROM outbox JOIN contacts ON contacts.id = contact
@@ -189,18 +211,46 @@ pub fn due(connection: &Connection, limit_per_contact: usize) -> Result<Vec<Due>
             id: row.get(0)?,
             contact: row.get(1)?,
             server: row.get(2)?,
+            is_bulk: row.get(3)?,
         })
     })
 }
 
 pub fn load(connection: &Connection, id: i64) -> Result<(Address, Vec<u8>)> {
-    let (secret, side, blob): (Secret, Side, Vec<u8>) = connection.query_row(
-        "SELECT outbox.secret, is_inviter, blob
-         FROM outbox JOIN contacts ON contacts.id = contact WHERE outbox.id = ?",
+    let (contact, secret, side, content, is_encrypted): (
+        i64,
+        Secret,
+        Side,
+        Vec<u8>,
+        bool,
+    ) = connection.query_row(
+        "SELECT contact, outbox.secret, is_inviter, coalesce(blob, plain),
+                 blob IS NOT NULL
+             FROM outbox JOIN contacts ON contacts.id = contact WHERE outbox.id = ?",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
-    Ok((secret.write_address(side.other()), blob))
+    let reader = side.other();
+    let address = secret.write_address(reader);
+    if is_encrypted {
+        return Ok((address, content));
+    }
+
+    let sealed = signal::encrypt(connection, contact, &content)?;
+    let blob = secret.seal(reader, &sealed).ok_or(Error::TooLarge)?;
+    connection.execute(
+        "UPDATE outbox SET plain = NULL, blob = ?, hash = ? WHERE id = ?",
+        params![blob, hash(&blob), id],
+    )?;
+    Ok((address, blob))
 }
 
 pub fn mark_stored(

@@ -145,6 +145,7 @@ days or when it restarts.
 | Decision | Why |
 |---|---|
 | Independent random clocks for sending and receiving, with cover frames when there is nothing to send | An idle client looks like one that chats, and a file does not speed anything up |
+| Files leave more slowly than contacts read, at random intervals that ignore receipts. Texts take the next turn of the file, cover fills the rest | Texts would otherwise wait behind a file on the server. A pause until receipts arrive would show which mailboxes belong together |
 | Separate Tor circuit for each contact that is written to | The server cannot tell at once that these mailboxes have the same writer |
 | Cover follows the last circuit in 9 of 10 cases | Real messages follow each other on one circuit too |
 | At most one new circuit per beat, and a random pause before reconnecting | Circuits that appear together belong to the same user |
@@ -161,6 +162,7 @@ days or when it restarts.
 |---|---|
 | libsignal instead of an own implementation | It is reviewed and widely used. latchat only stores its keys and sessions |
 | Sessions without post-quantum protection are refused in both directions | No contact can downgrade a session |
+| Parts of files are encrypted when they leave, and wait in the encrypted database until then | Signal keeps the keys of the last five turns only, and texts overtake files |
 | One key exchange in TLS, no tickets and no resumption | Nobody can negotiate the protection away or link two connections |
 | Servers are authenticated by their onion address, calls by the certificate in the offer | There is no authority to trust |
 | One safety number for a whole group, a SHA-512 hash over all keys, their names and which of them belong to one person | The admin tells every member who the others are, so all have to see the same list |

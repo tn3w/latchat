@@ -157,8 +157,10 @@ CREATE TABLE outbox (
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,
     message BLOB,
     secret BLOB NOT NULL,
-    blob BLOB NOT NULL,
-    hash BLOB NOT NULL,
+    -- Parts of files are encrypted when they leave, until then they have no blob.
+    plain BLOB,
+    blob BLOB,
+    hash BLOB,
     is_receipt INTEGER NOT NULL,
     is_bulk INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
