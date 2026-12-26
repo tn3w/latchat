@@ -1,0 +1,26 @@
+name: Android tools
+description: Everything the Android build needs
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: "25"
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: lyrebird/go.mod
+        cache-dependency-path: lyrebird/go.sum
+    - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: |
+          .
+          . -> target/android
+    - shell: bash
+      run: |
+        sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          "ndk;30.0.16248370" "cmake;3.31.6" < <(yes) > /dev/null
+        rustup target add aarch64-linux-android x86_64-linux-android
+        cargo install cargo-ndk --version 4.1.2 --locked

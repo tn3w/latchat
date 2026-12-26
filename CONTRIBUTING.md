@@ -255,13 +255,11 @@ These run for every push and pull request:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-```
-
-Changes to the app also need a build and lint. The workflow does not run them:
-
-```sh
 cd android && ./gradlew assembleDebug lintDebug
 ```
+
+CodeQL and Semgrep also scan the code and the workflows, OpenSSF Scorecard rates the
+repository, and pull requests must not add packages with known vulnerabilities.
 
 The tests in [`core/src/tests.rs`](core/src/tests.rs) start whole phones and a server in
 one process. They replace Tor with local connections and use a much faster pace, so they
