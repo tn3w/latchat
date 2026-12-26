@@ -19,7 +19,7 @@ use tracing::debug;
 
 use crate::database::Servers;
 use crate::tor::{Connection, Dialer, OnionService};
-use crate::{ConnectionStatus, Core, Error, Result, call, database, outbox};
+use crate::{ConnectionStatus, Core, Error, Result, call, database, groups, outbox};
 
 // Messages still arrive while one of the circuits is slow or being replaced.
 const RECEIVE_CIRCUITS: usize = 2;
@@ -41,6 +41,9 @@ const USUAL_EFFORT: u32 = 16;
 const MAX_EFFORT: u32 = 4096;
 const MAX_EFFORT_ELSEWHERE: u32 = 256;
 const MAX_REDIAL_DOUBLINGS: u32 = 4;
+// How often a late receipt gets the chance to be sent within its mean delay. The delay
+// has no memory, so a phone that comes online does not send everything at once.
+const LATE_CHANCES: u32 = 120;
 const LOCAL_BUFFER: usize = 64 * 1024;
 const CALL_SLOWDOWN: u32 = 4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,6 +62,7 @@ pub struct Pace {
     pub background_send: Duration,
     pub visit: Duration,
     pub receipt: Duration,
+    pub late_receipt: Duration,
     pub resend: Duration,
     pub warm_up: Duration,
     pub retry: Duration,
@@ -73,6 +77,7 @@ impl Default for Pace {
             background_send: Duration::from_secs(20),
             visit: Duration::from_secs(10),
             receipt: Duration::from_secs(30),
+            late_receipt: Duration::from_secs(2 * 60 * 60),
             resend: Duration::from_secs(30),
             warm_up: Duration::from_secs(8),
             retry: Duration::from_secs(10),
@@ -187,6 +192,7 @@ pub struct Relay {
     second_lane_at: Instant,
     warmed_up_at: Instant,
     receipts_at: Option<Instant>,
+    late_receipts_at: Instant,
     takes: usize,
     failures: usize,
     bridge_worked: bool,
@@ -268,6 +274,7 @@ impl Relay {
             second_lane_at: now + jitter(pace.warm_up),
             warmed_up_at: now + jitter(pace.warm_up * 2),
             receipts_at: Some(now),
+            late_receipts_at: now + jitter(pace.late_receipt / LATE_CHANCES),
             takes: 0,
             failures: 0,
             bridge_worked: false,
@@ -353,8 +360,9 @@ impl Relay {
             .is_some_and(|due_at| Instant::now() >= due_at)
         {
             self.receipts_at = None;
-            self.core.database.transact(outbox::send_receipts)?;
+            self.core.database.transact(outbox::send_prompt_receipts)?;
         }
+        self.send_late()?;
 
         let due = self
             .core
@@ -384,6 +392,19 @@ impl Relay {
             self.send_cover();
         }
         Ok(())
+    }
+
+    fn send_late(&mut self) -> Result<()> {
+        if Instant::now() < self.late_receipts_at {
+            return Ok(());
+        }
+        let delay = self.pace.late_receipt;
+        self.late_receipts_at = Instant::now() + jitter(delay / LATE_CHANCES);
+        let chance = 1.0 / f64::from(LATE_CHANCES);
+        self.core.database.transact(|connection| {
+            outbox::send_late_receipts(connection, chance, delay / 2)?;
+            groups::tell_numbers(connection, chance)
+        })
     }
 
     fn visit(&mut self) -> Result<()> {

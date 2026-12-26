@@ -6,13 +6,15 @@ use tracing::debug;
 
 use crate::content::{
     CallOffer, Content, File, Fragment, Identifier, MAX_ENTRIES, MAX_FILE_SIZE,
-    MAX_FRAGMENTS, MAX_TEXT_SIZE, Message, SharedConversation,
+    MAX_FRAGMENTS, MAX_POLL_OPTIONS, MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Message, Poll,
+    SharedConversation,
 };
 use crate::database::{
     Contact, ContactState, NewMessage, clean_name, connect_contact, contact,
     conversation_by_identifier, is_newest, is_verified, mark_message_read, pick_mailbox,
     query_all, settings, shared_conversation, store_message, store_notice,
 };
+use crate::responses::{self, Target};
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
@@ -69,8 +71,9 @@ pub fn receive(connection: &Connection, id: i64, blob: &[u8]) -> Result<Vec<Even
     // Duplicates are confirmed again, because the first receipt may have been lost.
     if is_duplicate || decrypted.is_ok() {
         connection.execute(
-            "INSERT OR IGNORE INTO receipts (contact, hash) VALUES (?, ?)",
-            params![id, hash],
+            "INSERT OR IGNORE INTO receipts (contact, hash, received_at)
+             VALUES (?, ?, ?)",
+            params![id, hash, now()],
         )?;
     }
     if is_duplicate {
@@ -164,10 +167,24 @@ fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
 fn require_limits(content: &Content) -> Result<()> {
     let is_within = match content {
         Content::Text {
-            text, file, timer, ..
+            text,
+            file,
+            poll,
+            timer,
+            ..
         } => {
             let size = file.as_ref().map_or(0, |file| file.bytes.len());
-            text.len() <= MAX_TEXT_SIZE && size <= MAX_FILE_SIZE && is_timer(*timer)
+            let is_poll_valid = poll.as_ref().is_none_or(|poll| {
+                file.is_none()
+                    && (MIN_POLL_OPTIONS..=MAX_POLL_OPTIONS).contains(&poll.options.len())
+            });
+            text.len() <= MAX_TEXT_SIZE
+                && size <= MAX_FILE_SIZE
+                && is_poll_valid
+                && is_timer(*timer)
+        }
+        Content::Response { author, answer, .. } => {
+            is_identity(author) && responses::is_valid(answer)
         }
         Content::Timer { seconds, .. } => is_timer(*seconds),
         Content::InviteContact {
@@ -329,6 +346,7 @@ fn apply(
             conversation,
             text,
             file,
+            poll,
             timer,
         } => {
             let received = Received {
@@ -337,9 +355,32 @@ fn apply(
                 sent_at: message.sent_at.min(now()),
                 text,
                 file,
+                poll,
                 timer,
             };
             return store(connection, &contact, received);
+        }
+        Content::Response {
+            conversation,
+            author,
+            message: identifier,
+            answer,
+        } => {
+            let conversation = locate(connection, &contact, conversation)?;
+            let target = Target {
+                author,
+                message: identifier,
+            };
+            let sender = (!contact.is_own_device()).then_some(&contact);
+            let sent_at = message.sent_at.min(now());
+            responses::store(
+                connection,
+                conversation,
+                &target,
+                sender,
+                &answer,
+                sent_at,
+            )?;
         }
         Content::Read {
             conversation,
@@ -379,6 +420,13 @@ fn apply(
             let is_known = groups::find(connection, &group)?.is_some();
             if (is_known || may_open_group(connection, &contact)?) && is_newest(&group)? {
                 groups::receive_update(connection, &contact, &conversation, &members)?;
+            }
+        }
+        Content::GroupNumber { group, number } => {
+            let subject = [b"number", group.as_slice()].concat();
+            let id = locate(connection, &contact, Some(group))?;
+            if is_newest(&subject)? {
+                groups::compare_number(connection, id, &contact, &number)?;
             }
         }
         Content::LeaveGroup { group } => {
@@ -519,6 +567,7 @@ struct Received {
     sent_at: i64,
     text: String,
     file: Option<File>,
+    poll: Option<Poll>,
     timer: u32,
 }
 
@@ -547,21 +596,25 @@ fn store(
         received.text
     };
     let is_group = groups::get(connection, received.conversation)?.is_some();
-    let sender_name = if is_group && !is_own {
-        groups::member_name(connection, received.conversation, sender)?
-    } else {
-        sender.name.clone()
-    };
+    if received.poll.is_some() && !is_group {
+        return Err(Error::InvalidMessage);
+    }
+    let poll = received.poll.map(|poll| Poll {
+        options: poll.options.iter().map(|text| clean_name(text)).collect(),
+        ..poll
+    });
+    let sender_name = groups::name_of(connection, received.conversation, sender)?;
     let is_new = store_message(
         connection,
         &NewMessage {
             conversation: received.conversation,
             identifier: received.identifier,
-            sender: (!is_own).then_some(sender),
-            sender_name: &sender_name,
+            author: sender.identity.as_ref().ok_or(Error::NotConnected)?,
+            sender: (!is_own).then_some(&sender_name),
             text: &text,
             mime: received.file.as_ref().map(recognized_type),
             file: received.file.as_ref().map(|file| file.bytes.as_slice()),
+            poll: poll.as_ref(),
             sent_at: received.sent_at,
             timer: received.timer,
             hides_delivery: is_own,

@@ -105,7 +105,7 @@ class LatchatApplication :
         val isExpired = away >= lockMinutes.minutes.inWholeMilliseconds
         val isCalling = call.value?.let { it.state != CallState.INCOMING } == true
         if (vault.lock != Lock.NONE && isExpired) {
-            if (isCalling) locksAfterCall = true else isLocked.value = true
+            if (isCalling) locksAfterCall = true else lock()
         }
         setForeground(true)
     }
@@ -121,7 +121,13 @@ class LatchatApplication :
         }
     }
 
+    private fun lock() {
+        isLocked.value = true
+        if (::core.isInitialized) scope.launch { core.forgetBridgeFiles() }
+    }
+
     fun close() {
+        if (::core.isInitialized) core.forgetBridgeFiles()
         stopService(Intent(this, ConnectionService::class.java))
         notifications.keepMessages(emptySet())
         clearCache()
@@ -157,7 +163,7 @@ class LatchatApplication :
         }
         if (status.state == CallState.ENDED && locksAfterCall) {
             locksAfterCall = false
-            isLocked.value = true
+            lock()
         }
         call.value = status.takeIf { it.state != CallState.ENDED }
         endedCall.value = status.takeIf { it.state == CallState.ENDED }

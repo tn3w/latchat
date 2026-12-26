@@ -6,8 +6,6 @@ use crate::database::{self, NewContact};
 use crate::secret::{Secret, Side};
 use crate::{Error, Result, groups, signal, tor};
 
-const PREFIX: &str = "latchat:";
-
 #[derive(Deserialize, Serialize)]
 pub struct Invite {
     secret: [u8; 32],
@@ -18,14 +16,13 @@ pub struct Invite {
 
 impl Invite {
     pub fn encode(&self) -> Result<String> {
-        let encoded = BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(self)?);
-        Ok(format!("{PREFIX}{encoded}"))
+        // Without a scheme, because other apps could register for it and catch invites.
+        Ok(BASE64_URL_SAFE_NO_PAD.encode(postcard::to_stdvec(self)?))
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let encoded = text.trim().strip_prefix(PREFIX);
         let bytes = BASE64_URL_SAFE_NO_PAD
-            .decode(encoded.ok_or(Error::InvalidInvite)?)
+            .decode(text.trim())
             .map_err(|_| Error::InvalidInvite)?;
         let mut invite: Self =
             postcard::from_bytes(&bytes).map_err(|_| Error::InvalidInvite)?;

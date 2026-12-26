@@ -10,7 +10,7 @@ use crate::content::{
 };
 use crate::database::{
     Contact, ContactState, DAY, UNDELIVERED_LIFETIME, contact, devices, query_all,
-    settings,
+    settings, shared_conversation,
 };
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
@@ -83,7 +83,10 @@ fn enqueue_content(
     content: Content,
 ) -> Result<()> {
     let is_receipt = matches!(content, Content::Receipt { .. });
-    let shows_time = matches!(content, Content::Text { .. } | Content::Call(_));
+    let shows_time = matches!(
+        content,
+        Content::Text { .. } | Content::Response { .. } | Content::Call(_)
+    );
     let sequence = connection.query_row(
         "UPDATE contacts SET sequence = sequence + 1 WHERE id = ? RETURNING sequence",
         [contact.id],
@@ -297,22 +300,56 @@ pub fn confirm(
     Ok(())
 }
 
-pub fn send_receipts(connection: &Connection) -> Result<()> {
-    let is_shown = settings(connection)?.in_effect().confirms_delivery;
-    let statement =
-        "SELECT contact, hash FROM receipts JOIN contacts ON contacts.id = contact
-         WHERE state = 'connected' ORDER BY contact";
-    let receipts: Vec<(i64, Identifier)> = query_all(connection, statement, [], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })?;
-
-    for of_contact in receipts.chunk_by(|first, second| first.0 == second.0) {
-        for chunk in of_contact.chunks(MAX_ENTRIES) {
-            let hashes = chunk.iter().map(|(_, hash)| *hash).collect();
-            let receipt = Content::Receipt { hashes, is_shown };
-            send(connection, chunk[0].0, receipt)?;
+pub fn send_prompt_receipts(connection: &Connection) -> Result<()> {
+    for contact in unconfirmed(connection)? {
+        if !is_late(connection, &contact)? {
+            send_receipts(connection, contact.id, now())?;
         }
     }
-    connection.execute("DELETE FROM receipts", [])?;
+    Ok(())
+}
+
+// The minimum age keeps somebody who sends many messages from getting an answer soon.
+pub fn send_late_receipts(
+    connection: &Connection,
+    chance: f64,
+    minimum_age: Duration,
+) -> Result<()> {
+    let newest = now() - minimum_age.as_millis() as i64;
+    for contact in unconfirmed(connection)? {
+        if is_late(connection, &contact)? && rand::random_bool(chance) {
+            send_receipts(connection, contact.id, newest)?;
+        }
+    }
+    Ok(())
+}
+
+// A prompt receipt would tell strangers in a group, and everybody from whom the user
+// hides the delivery, that the phone is online.
+fn is_late(connection: &Connection, contact: &Contact) -> Result<bool> {
+    let Some(conversation) = contact.conversation else {
+        return Ok(false);
+    };
+    Ok(!settings(connection)?.in_effect().confirms_delivery
+        || shared_conversation(connection, conversation)?.is_hidden)
+}
+
+fn unconfirmed(connection: &Connection) -> Result<Vec<Contact>> {
+    let statement = "SELECT id FROM contacts WHERE state = 'connected'
+         AND id IN (SELECT contact FROM receipts)";
+    let ids: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
+    ids.into_iter().map(|id| contact(connection, id)).collect()
+}
+
+fn send_receipts(connection: &Connection, contact: i64, newest: i64) -> Result<()> {
+    let is_shown = settings(connection)?.in_effect().confirms_delivery;
+    let statement =
+        "DELETE FROM receipts WHERE contact = ? AND received_at <= ? RETURNING hash";
+    let hashes: Vec<Identifier> =
+        query_all(connection, statement, [contact, newest], |row| row.get(0))?;
+    for chunk in hashes.chunks(MAX_ENTRIES) {
+        let hashes = chunk.to_vec();
+        send(connection, contact, Content::Receipt { hashes, is_shown })?;
+    }
     Ok(())
 }

@@ -57,7 +57,8 @@ CREATE TABLE sessions (
 
 CREATE TABLE groups (
     id INTEGER PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
-    admin BLOB
+    admin BLOB,
+    own_name TEXT NOT NULL
 );
 
 CREATE TABLE members (
@@ -66,18 +67,30 @@ CREATE TABLE members (
     person BLOB NOT NULL,
     name TEXT NOT NULL,
     contact INTEGER REFERENCES contacts ON DELETE SET NULL,
+    told_number TEXT,
+    seen_number TEXT,
+    differs_since INTEGER,
     PRIMARY KEY (group_id, identity)
 );
+
+CREATE TRIGGER member_added AFTER INSERT ON members BEGIN
+    UPDATE conversations SET is_verified = 0 WHERE id = NEW.group_id;
+END;
+
+CREATE TRIGGER member_removed AFTER DELETE ON members BEGIN
+    UPDATE conversations SET is_verified = 0 WHERE id = OLD.group_id;
+END;
 
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     identifier BLOB NOT NULL,
     conversation INTEGER NOT NULL REFERENCES conversations ON DELETE CASCADE,
-    author BLOB NOT NULL DEFAULT x'',
+    author BLOB NOT NULL,
     sender TEXT,
     text TEXT NOT NULL,
     mime TEXT,
     file BLOB,
+    poll TEXT,
     notice TEXT,
     sent_at INTEGER NOT NULL,
     is_read INTEGER NOT NULL,
@@ -92,6 +105,25 @@ CREATE TABLE messages (
 CREATE INDEX messages_expiry ON messages (expires_at) WHERE expires_at IS NOT NULL;
 
 CREATE INDEX messages_identifier ON messages (identifier);
+
+-- Responses can overtake their message, so they do not refer to its row.
+CREATE TABLE responses (
+    conversation INTEGER NOT NULL REFERENCES conversations ON DELETE CASCADE,
+    author BLOB NOT NULL,
+    message BLOB NOT NULL,
+    person BLOB NOT NULL,
+    is_vote INTEGER NOT NULL,
+    name TEXT,
+    answer TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation, author, message, person, is_vote)
+);
+
+CREATE TRIGGER message_deleted AFTER DELETE ON messages BEGIN
+    DELETE FROM responses WHERE conversation = OLD.conversation
+        AND author = OLD.author AND message = OLD.identifier;
+END;
 
 CREATE TABLE sequences (
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,
@@ -138,5 +170,6 @@ CREATE INDEX outbox_contact ON outbox (contact, stored_at);
 CREATE TABLE receipts (
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,
     hash BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
     PRIMARY KEY (contact, hash)
 );

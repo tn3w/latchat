@@ -64,7 +64,7 @@ sequenceDiagram
 
 A message is wrapped from the inside out:
 
-1. **Content** is a text, file, receipt, group update or call offer. Its length is padded
+1. **Content** is a text, file, poll, reaction, receipt, group update or call offer. Its length is padded
    with Padmé, so only a rough size remains visible in the number of parts.
 2. **Fragments** of 3,600 bytes, or 1,900 while the session still carries its handshake.
 3. **Signal** encrypts each fragment with PQXDH and the Triple Ratchet.
@@ -140,6 +140,7 @@ days or when it restarts.
 | Cover follows the last circuit in 9 of 10 cases | Real messages follow each other on one circuit too |
 | At most one new circuit per beat, and a random pause before reconnecting | Circuits that appear together belong to the same user |
 | Leaving the app or starting and ending a call changes the pace only after a random delay | The network would otherwise see the exact moment |
+| Receipts wait for hours, and at random, if the sender is no contact or the user hides the delivery | A receipt would otherwise tell everybody in a group when the phone is online |
 | Repeated messages are not confirmed at once | A server could repeat old blobs to see which mailbox the answer goes to |
 | At most 5 frames underway on shared servers | Some bridges carry only 15 KB/s, more would queue for seconds |
 | Vanguards in full mode | Attackers could otherwise find the bridge of a phone that hosts a service |
@@ -152,6 +153,9 @@ days or when it restarts.
 | Sessions without post-quantum protection are refused in both directions | No contact can downgrade a session |
 | One key exchange in TLS, no tickets and no resumption | Nobody can negotiate the protection away or link two connections |
 | Servers are authenticated by their onion address, calls by the certificate in the offer | There is no authority to trust |
+| One safety number for a whole group, a SHA-512 hash over all keys and names | The admin tells every member who the others are, so all have to see the same list |
+| Members tell each other this number at random times | An admin who shows different lists is noticed without anybody comparing |
+| Invites are plain text without a scheme | Another app could register for the scheme and catch them |
 | Only the first device adds and removes others, and contacts are told | A stolen second device cannot take over the account |
 
 ### Against spam
@@ -176,6 +180,8 @@ everybody without a mailbox there.
 | Memory tagging, GWP-ASan and zeroed memory are on, where the phone supports them | Memory bugs become crashes instead of exploits |
 | Screens are marked as sensitive from Android 14 on | Accessibility services that are not declared as tools for people with disabilities cannot read them |
 | The keys of Tor stay in memory or in the encrypted database | Tor would write them to plain files |
+| The bridge is deleted from the files of Tor every minute | Tor cannot be told to keep it in memory only |
+| Reactions are limited to a fixed list of emoji | Any other text could pretend to be a message |
 
 ### Bridges
 
@@ -207,6 +213,7 @@ technical:
 | [`core/src/outbox.rs`](core/src/outbox.rs), [`inbox.rs`](core/src/inbox.rs) | Sending and receiving, padding, fragments, limits |
 | [`core/src/content.rs`](core/src/content.rs) | Every kind of message |
 | [`core/src/groups.rs`](core/src/groups.rs), [`devices.rs`](core/src/devices.rs) | Members, introductions, linked devices |
+| [`core/src/responses.rs`](core/src/responses.rs) | Reactions and votes |
 | [`core/src/call.rs`](core/src/call.rs) | Offers, the onion service of a call and its packets |
 | [`core/src/moat.rs`](core/src/moat.rs) | How the app gets bridges |
 | [`core/src/schema.sql`](core/src/schema.sql) | The database |

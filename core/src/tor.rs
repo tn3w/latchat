@@ -14,6 +14,7 @@ use arti_client::{
 use async_trait::async_trait;
 use futures::future::select_ok;
 use futures::{FutureExt, Stream, StreamExt, future};
+use rusqlite::OpenFlags;
 use safelog::DisplayRedacted;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -100,8 +101,8 @@ impl Tor {
     pub fn open(directory: &Path, lyrebird: &str, bridges: &[String]) -> Result<Self> {
         // Every service gets a new nickname, so this state is never used again.
         let _ = remove_dir_all(directory.join("state/hss"));
-        // Tor remembers earlier bridges and would prefer them to the chosen one.
-        let _ = remove_file(directory.join("state/state/guards.json"));
+        // Tor would also prefer earlier bridges to the chosen one.
+        forget_bridges(directory);
         let client = TorClient::builder()
             .config(configure(directory, lyrebird, bridges)?)
             .bootstrap_behavior(BootstrapBehavior::Manual)
@@ -128,6 +129,20 @@ impl Tor {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+// Tor writes its bridges into plain files, but only reads them when it starts.
+pub fn forget_bridges(directory: &Path) {
+    let _ = remove_file(directory.join("state/state/guards.json"));
+    let _ = forget_bridge_descriptors(&directory.join("cache/dir.sqlite3"));
+}
+
+fn forget_bridge_descriptors(cache: &Path) -> rusqlite::Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let connection = rusqlite::Connection::open_with_flags(cache, flags)?;
+    connection.pragma_update(None, "secure_delete", true)?;
+    connection.execute("DELETE FROM BridgeDescs", [])?;
+    Ok(())
 }
 
 fn is_peer_offline(error: &arti_client::Error) -> bool {

@@ -27,8 +27,9 @@ No phone number · no email address · no contact directory
 
 ## Why latchat?
 
-- 🪪 **No account**: pick a name and invite somebody with a link or QR code
-- 💬 **Chats and groups**: text, voice messages, pictures, videos and files up to 1 MB
+- 🪪 **No account**: pick a name and invite somebody with a QR code or a short text
+- 💬 **Chats and groups**: text, voice messages, pictures, videos and files up to 1 MB,
+  with emoji reactions and polls
 - 📞 **Calls**: voice and video, directly from phone to phone through Tor
 - 🌐 **Made for watched networks**: your provider sees an ordinary HTTPS connection to a
   website
@@ -56,6 +57,9 @@ flowchart LR
   protection. Sessions without that protection are refused.
 - **Invites** work once. Compare the safety number to rule out that somebody replaced an
   invite on its way or opened it first.
+- **Groups** have one safety number that covers all members and their keys. The apps also
+  compare their lists of members, and warn about a member who has the name of a contact
+  but a different key.
 - **Traffic** looks the same whether you write or not. The app sends cover traffic for
   that.
 - **Calls** run over a temporary onion service on the phone of the caller. The server only
@@ -87,16 +91,17 @@ flowchart LR
 - **Post-quantum means hybrid**: ML-KEM together with X25519, so both must break. Identity
   keys and Tor circuits are classical, but the circuits carry only post-quantum encrypted
   content.
-- **Groups**: members choose their own names. The admin introduces members to each other
-  and could replace their keys, so compare safety numbers with members who matter. Members
-  see each other's delivery receipts and can thereby test who is online, even after one
-  deleted the other as a contact.
-- **Hidden delivery state**: your app still confirms messages, because the sender would
-  otherwise repeat them. The setting only hides it.
-- **Other apps** can register for `latchat:` links. Scan or paste invites if you do not
-  trust your other apps.
-- **Tor's own state**, such as its bridges and guards, is stored unencrypted beside the
-  database.
+- **Groups**: the admin introduces members to each other and could replace the keys of
+  members you do not know otherwise. Compare the safety number of the group, best with
+  everybody. A warning about different lists takes at least two days and needs another
+  member who is a contact of yours.
+- **Receipts**: your app still confirms messages if you hide the delivery, and to members
+  of a group who are not your contacts, because their apps would otherwise repeat them. It
+  does so hours later at a random time, which shows only that you were online then.
+- **Tor's files**: Tor writes the address of your bridge into unencrypted files. latchat
+  deletes it every minute and when it locks or closes. If Android ends the app, it can
+  stay until the next start. The other files of Tor show that you use Tor, but not what
+  for.
 
 ## Get latchat
 
