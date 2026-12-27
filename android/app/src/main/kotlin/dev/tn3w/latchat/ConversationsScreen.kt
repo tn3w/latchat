@@ -133,8 +133,7 @@ fun SearchScreen(onBack: () -> Unit, navigate: (String) -> Unit) {
 @Composable
 private fun FoundRow(message: FoundMessage, onClick: () -> Unit) {
     val sender = message.sender ?: stringResource(R.string.you)
-    val isVoice = message.text == VOICE_MESSAGE_FILE
-    val text = if (isVoice) stringResource(R.string.voice_message) else message.text
+    val text = shownText(message.text)
     ListItem(
         onClick = onClick,
         supportingContent = {
@@ -150,23 +149,19 @@ private fun FoundRow(message: FoundMessage, onClick: () -> Unit) {
 @Composable
 private fun Menu(navigate: (String) -> Unit) {
     var isOpen by remember { mutableStateOf(false) }
+    val entries = listOf(R.string.new_group to "group", R.string.settings to "settings")
 
     ActionIcon(Icons.Default.MoreVert, R.string.menu) { isOpen = true }
     DropdownMenu(isOpen, { isOpen = false }) {
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.new_group)) },
-            onClick = {
-                isOpen = false
-                navigate("group")
-            },
-        )
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.settings)) },
-            onClick = {
-                isOpen = false
-                navigate("settings")
-            },
-        )
+        for ((label, route) in entries) {
+            DropdownMenuItem(
+                text = { Text(stringResource(label)) },
+                onClick = {
+                    isOpen = false
+                    navigate(route)
+                },
+            )
+        }
     }
 }
 
@@ -227,9 +222,10 @@ fun Conversation.summary() = when (state) {
 
     ConversationState.JOINING -> stringResource(R.string.joining)
 
-    ConversationState.CONNECTED -> when (lastText) {
-        null -> stringResource(R.string.no_messages)
-        VOICE_MESSAGE_FILE -> stringResource(R.string.voice_message)
-        else -> lastText!!
-    }
+    ConversationState.CONNECTED ->
+        lastText?.let { shownText(it) } ?: stringResource(R.string.no_messages)
 }
+
+@Composable
+fun shownText(text: String) =
+    if (text == VOICE_MESSAGE_FILE) stringResource(R.string.voice_message) else text

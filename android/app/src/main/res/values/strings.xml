@@ -149,9 +149,9 @@
     <string name="recording">Recording…</string>
     <string name="remove">Remove</string>
     <string name="repeat_password">Repeat password</string>
+    <string name="reply">Reply</string>
     <string name="safety_explanation">Compare this number with your contact in person or by voice. If both phones show the same number, nobody is between you.</string>
     <string name="safety_number">Safety number</string>
-    <string name="reply">Reply</string>
     <string name="save">Save</string>
     <string name="scan">Scan an invite</string>
     <string name="scan_device">Scan the code of the other device</string>

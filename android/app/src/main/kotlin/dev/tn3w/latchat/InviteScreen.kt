@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -117,9 +118,14 @@ fun SubmitField(
 @Composable
 fun ScanButton(label: Int, onClick: () -> Unit) {
     OutlinedButton(onClick) {
-        Icon(Icons.Default.QrCodeScanner, null, Modifier.padding(end = 8.dp))
-        Text(stringResource(label))
+        IconLabel(Icons.Default.QrCodeScanner, label)
     }
+}
+
+@Composable
+private fun IconLabel(icon: ImageVector, label: Int) {
+    Icon(icon, null, Modifier.padding(end = 8.dp))
+    Text(stringResource(label))
 }
 
 class ScannerActivity : CaptureActivity() {
@@ -170,13 +176,11 @@ fun SharedCode(text: String, isSecret: Boolean, isCopyable: Boolean = true) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (isCopyable) {
                 OutlinedButton({ context.copy(text, isSecret) }) {
-                    Icon(Icons.Default.ContentCopy, null, Modifier.padding(end = 8.dp))
-                    Text(stringResource(R.string.copy))
+                    IconLabel(Icons.Default.ContentCopy, R.string.copy)
                 }
             }
             Button({ context.share(text) }) {
-                Icon(Icons.Default.Share, null, Modifier.padding(end = 8.dp))
-                Text(stringResource(R.string.share))
+                IconLabel(Icons.Default.Share, R.string.share)
             }
         }
     }

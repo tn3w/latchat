@@ -134,11 +134,9 @@ fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) ->
     Scaffold(
         topBar = {
             BackBar(open.title(), onBack) {
-                Row {
-                    if (open.isConnectedContact) CallButtons(id)
-                    ActionIcon(Icons.Default.Info, R.string.details) {
-                        navigate("details/$id")
-                    }
+                if (open.isConnectedContact) CallButtons(id)
+                ActionIcon(Icons.Default.Info, R.string.details) {
+                    navigate("details/$id")
                 }
             }
         },
@@ -298,7 +296,6 @@ private fun ReplyBar(message: StoredMessage, onCancel: () -> Unit) {
 
 @Composable
 private fun QuotedMessage(sender: String?, text: String, modifier: Modifier) {
-    val isVoice = text == VOICE_MESSAGE_FILE
     Surface(
         modifier,
         shape = MaterialTheme.shapes.small,
@@ -313,7 +310,7 @@ private fun QuotedMessage(sender: String?, text: String, modifier: Modifier) {
                 )
             }
             Text(
-                if (isVoice) stringResource(R.string.voice_message) else text,
+                shownText(text),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodySmall,
@@ -387,9 +384,7 @@ private fun RowScope.TextField(
         val message = text.trim()
         text = ""
         action { core ->
-            if (replied ==
-                null
-            ) {
+            if (replied == null) {
                 core.sendText(id, message)
             } else {
                 core.reply(replied.id, message)
