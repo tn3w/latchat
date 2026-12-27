@@ -140,6 +140,10 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
     connection.execute("DELETE FROM fragments WHERE received_at < ?", [oldest])?;
     connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
     connection.execute(
+        "DELETE FROM deletions WHERE received_at < ?",
+        [now - UNDELIVERED_LIFETIME],
+    )?;
+    connection.execute(
         "DELETE FROM responses WHERE received_at < ? AND NOT EXISTS
          (SELECT 1 FROM messages WHERE messages.conversation = responses.conversation
           AND messages.author = responses.author AND identifier = message)",

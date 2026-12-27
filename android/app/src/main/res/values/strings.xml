@@ -43,7 +43,9 @@
     <string name="default_timer">Timer for new chats</string>
     <string name="delete">Delete</string>
     <string name="delete_contact">Delete contact</string>
+    <string name="delete_own">Delete this message for everybody? It also disappears from the phones of the others, unless their app was changed to keep it.</string>
     <string name="delete_question">Delete this and all its messages?</string>
+    <string name="delete_received">Delete this message on your devices? The others keep it.</string>
     <string name="delivery">Delivery confirmations</string>
     <string name="delivery_hint">Let contacts see that a message has arrived. The apps still exchange a technical receipt, hours later at a random time.</string>
     <string name="details">Details</string>

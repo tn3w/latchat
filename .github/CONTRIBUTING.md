@@ -75,7 +75,7 @@ sequenceDiagram
 
 A message is wrapped from the inside out:
 
-1. **Content** is a text, file, poll, reaction, receipt, group update or call offer. Its length is padded
+1. **Content** is a text, file, poll, reply, reaction, deletion, receipt, group update or call offer. Its length is padded
    with Padmé, so only a rough size remains visible in the number of parts.
 2. **Fragments** of 3,600 bytes, or 1,900 while the session still carries its handshake.
 3. **Signal** encrypts each fragment with PQXDH and the Triple Ratchet.

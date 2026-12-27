@@ -15,7 +15,8 @@ use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::content::{
-    Answer, CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member, Standing,
+    Answer, CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member,
+    Standing, Target,
 };
 use crate::database::{Contact, ContactState, NewContact};
 use crate::groups;
@@ -267,6 +268,20 @@ impl Phone {
     fn use_only_hidden_service(&self) {
         self.app.add_hidden_service().unwrap();
         self.app.remove_mailbox(DEFAULT_SERVER.into()).unwrap();
+    }
+
+    fn group_identifier(&self, group: i64) -> Option<Identifier> {
+        let shared = |connection: &_| crate::shared_conversation(connection, group);
+        Some(self.app.read(shared).unwrap().identifier)
+    }
+
+    fn identifier_of(&self, text: &str) -> Identifier {
+        let statement = "SELECT identifier FROM messages WHERE text = ?";
+        self.app
+            .read(|connection| {
+                Ok(connection.query_row(statement, [text], |row| row.get(0))?)
+            })
+            .unwrap()
     }
 
     fn states(&self, conversation: i64) -> Vec<MessageState> {
@@ -1743,6 +1758,96 @@ async fn replies_quote_what_the_receiver_knows() {
 
     run_sql(&alice, "DELETE FROM messages WHERE text = 'Coffee?'");
     assert_eq!(last(&alice, to_bob).quote, quote(None, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_writer_deletes_a_message_for_everybody() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let last = |phone: &Phone, group| phone.app.messages(group, 1).unwrap().remove(0);
+    trip.bob.app.send_text(trip.bobs, "Oops".into()).unwrap();
+    eventually("everybody has the text", || {
+        trip.alice.texts(trip.alices) == ["Oops"]
+            && trip.carol.texts(trip.carols) == ["Oops"]
+    })
+    .await;
+
+    let forged = Content::Delete {
+        conversation: trip.alice.group_identifier(trip.alices),
+        target: Target {
+            author: trip.bob.identity(),
+            message: trip.alice.identifier_of("Oops"),
+        },
+    };
+    let to_carol = trip.alice.contact_with(&trip.carol).id;
+    trip.alice
+        .app
+        .change(|connection| crate::outbox::send(connection, to_carol, forged))
+        .unwrap();
+    let received = last(&trip.alice, trip.alices).id;
+    trip.alice.app.delete_message(received).unwrap();
+    eventually("the forged deletion arrives", || trip.alice.is_settled()).await;
+    assert!(trip.alice.texts(trip.alices).is_empty());
+    assert_eq!(trip.carol.texts(trip.carols), ["Oops"]);
+
+    let own = last(&trip.bob, trip.bobs).id;
+    trip.bob.app.delete_message(own).unwrap();
+    eventually("the text is gone everywhere", || {
+        trip.bob.texts(trip.bobs).is_empty() && trip.carol.texts(trip.carols).is_empty()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletions_reach_all_devices_and_overtake_their_message() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    let tablet = alice.link(&server.network).await;
+    eventually("Bob knows both devices", || {
+        bob.contact_devices() == 2 && tablet.conversation("Bob").is_some()
+    })
+    .await;
+    let on_tablet = tablet.conversation("Bob").unwrap();
+
+    alice
+        .app
+        .send_text(to_bob, "Written on the phone".into())
+        .unwrap();
+    eventually("the text arrives", || {
+        tablet.texts(on_tablet).len() == 1 && bob.texts(to_alice).len() == 1
+    })
+    .await;
+    let shown = tablet.app.messages(on_tablet, 1).unwrap().remove(0).id;
+    tablet.app.delete_message(shown).unwrap();
+    eventually("the text is gone everywhere", || {
+        [(&alice, to_bob), (&bob, to_alice), (&tablet, on_tablet)]
+            .iter()
+            .all(|(phone, id)| phone.texts(*id).is_empty())
+    })
+    .await;
+
+    let early = Content::Delete {
+        conversation: None,
+        target: Target {
+            author: alice.identity(),
+            message: [4; 16],
+        },
+    };
+    let send = |identifier, content: &Content| {
+        let work = |connection: &rusqlite::Connection| {
+            let devices = Some(to_bob);
+            crate::outbox::send_to_devices(connection, devices, identifier, content)
+        };
+        alice.app.change(work).unwrap();
+    };
+    send([5; 16], &early);
+    eventually("the deletion arrives", || alice.is_settled()).await;
+    send([4; 16], &text_to(None, "Deleted before"));
+    send([6; 16], &text_to(None, "Kept"));
+    eventually("only the other text appears", || {
+        alice.is_settled() && bob.texts(to_alice) == ["Kept"]
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

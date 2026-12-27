@@ -37,7 +37,7 @@ No phone number · no email address · no contact directory
 
 - 🪪 **No account**: pick a name and invite somebody with a QR code or a short text
 - 💬 **Chats and groups**: text, voice messages, pictures, videos and files up to 1 MB,
-  with replies, emoji reactions and polls
+  with replies, emoji reactions and polls. Take back what you wrote by deleting it
 - 📞 **Calls**: voice and video, directly from phone to phone through Tor
 - 🌐 **Made for watched networks**: your provider sees an ordinary HTTPS connection to a
   website

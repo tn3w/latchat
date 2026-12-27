@@ -86,6 +86,12 @@ fun ReactionPicker(
             }
         },
         answer = {
+            val isOwn = message.sender == null
+            val question = if (isOwn) R.string.delete_own else R.string.delete_received
+            QuestionButton(R.string.delete, question, R.string.delete) {
+                onDismiss()
+                action { it.deleteMessage(message.id) }
+            }
             onReply?.let {
                 LabelButton(R.string.reply) {
                     onDismiss()

@@ -20,7 +20,7 @@ use crate::database::{
 use crate::responses;
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
-use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
+use crate::{Error, Notice, Result, deletions, devices, groups, now, outbox, tor};
 
 const IDENTITY_SIZE: usize = 33;
 const MAX_UNFINISHED_MESSAGES: i64 = 32;
@@ -246,6 +246,7 @@ fn require_limits(content: &Content) -> Result<()> {
         Content::Response { author, answer, .. } => {
             is_identity(author) && responses::is_valid(answer)
         }
+        Content::Delete { target, .. } => is_identity(&target.author),
         Content::Timer { seconds, .. } => is_timer(*seconds),
         Content::GroupNumber { number, .. } => number.len() <= MAX_NUMBER_LENGTH,
         Content::InviteContact {
@@ -447,6 +448,13 @@ fn apply(
                 &answer,
                 sent_at,
             )?;
+        }
+        Content::Delete {
+            conversation,
+            target,
+        } => {
+            let conversation = locate(connection, &contact, conversation)?;
+            deletions::receive(connection, &contact, conversation, &target)?;
         }
         Content::Read {
             conversation,
@@ -672,13 +680,20 @@ fn store(
         options: poll.options.iter().map(|text| clean_name(text)).collect(),
         ..poll
     });
+    let target = Target {
+        author: sender.identity.clone().ok_or(Error::NotConnected)?,
+        message: received.identifier,
+    };
+    if deletions::is_deleted(connection, received.conversation, &target)? {
+        return Ok(None);
+    }
     let sender_name = groups::name_of(connection, received.conversation, sender)?;
     let is_new = store_message(
         connection,
         &NewMessage {
             conversation: received.conversation,
             identifier: received.identifier,
-            author: sender.identity.as_ref().ok_or(Error::NotConnected)?,
+            author: &target.author,
             sender: (!is_own).then_some(&sender_name),
             text: &text,
             mime: received.file.as_ref().map(recognized_type),

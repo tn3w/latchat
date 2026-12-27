@@ -74,6 +74,10 @@ pub enum Content {
         message: Identifier,
         answer: Answer,
     },
+    Delete {
+        conversation: Option<Identifier>,
+        target: Target,
+    },
     Read {
         conversation: Option<Identifier>,
         messages: Vec<Identifier>,

@@ -4,6 +4,7 @@
 mod call;
 mod content;
 mod database;
+mod deletions;
 mod devices;
 mod error;
 mod groups;
@@ -654,6 +655,10 @@ impl Latchat {
         self.send(conversation, name, Some(File { mime, bytes }), None, None)
     }
 
+    pub fn delete_message(&self, message: i64) -> Result<()> {
+        self.change(|connection| deletions::delete(connection, message))
+    }
+
     pub fn delete_conversation(&self, conversation: i64) -> Result<()> {
         self.change(|connection| {
             if groups::get(connection, conversation)?.is_some() {
@@ -1013,13 +1018,24 @@ fn share(
     let everywhere = Some(shared.identifier);
     outbox::send_to_devices(connection, None, identifier, &content(everywhere))?;
 
-    if groups::get(connection, conversation)?.is_none() {
-        if database::devices(connection, Some(conversation))?.is_empty() {
-            return Err(Error::NotConnected);
-        }
+    let is_group = groups::get(connection, conversation)?.is_some();
+    if !is_group && database::devices(connection, Some(conversation))?.is_empty() {
+        return Err(Error::NotConnected);
+    }
+    share_with_others(connection, conversation, identifier, content)
+}
+
+fn share_with_others(
+    connection: &Connection,
+    conversation: i64,
+    identifier: Identifier,
+    content: impl Fn(Option<Identifier>) -> Content,
+) -> Result<()> {
+    let Some(group) = groups::get(connection, conversation)? else {
         let devices = Some(conversation);
         return outbox::send_to_devices(connection, devices, identifier, &content(None));
-    }
+    };
+    let everywhere = Some(group.identifier);
     for member in groups::connected_members(connection, conversation)? {
         if !member.is_own_device() {
             outbox::send_as(connection, member.id, identifier, content(everywhere))?;

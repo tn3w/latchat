@@ -132,6 +132,14 @@ CREATE TRIGGER message_deleted AFTER DELETE ON messages BEGIN
         AND author = OLD.author AND message = OLD.identifier;
 END;
 
+CREATE TABLE deletions (
+    conversation INTEGER NOT NULL REFERENCES conversations ON DELETE CASCADE,
+    author BLOB NOT NULL,
+    message BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation, author, message)
+);
+
 CREATE TABLE sequences (
     contact INTEGER NOT NULL REFERENCES contacts ON DELETE CASCADE,
     subject BLOB NOT NULL,
