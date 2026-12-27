@@ -13,7 +13,7 @@ use crate::database::{
 use crate::outbox::{send, send_to_devices};
 use crate::secret::{Secret, Side};
 use crate::signal::{endorse, is_endorsed, own_identity};
-use crate::{Error, Notice, Result, change_timer, groups};
+use crate::{Error, Notice, Result, change_timer, groups, now};
 
 const MAX_DEVICES: usize = 10;
 const PRIMARY: &str = "primary";
@@ -83,6 +83,7 @@ pub fn connected(connection: &Connection, id: i64) -> Result<()> {
     let Some(conversation) = contact.conversation else {
         return Ok(());
     };
+    tell_earlier_removals(connection, id)?;
 
     if devices(connection, Some(conversation))?.len() > 1 {
         announce_change(connection, conversation, &Notice::DeviceAdded)?;
@@ -99,6 +100,16 @@ pub fn connected(connection: &Connection, id: i64) -> Result<()> {
     let is_new = devices(connection, Some(conversation))?.len() == 1;
     if is_new && contact.side == Side::Inviter && timer > 0 {
         change_timer(connection, conversation, timer)?;
+    }
+    Ok(())
+}
+
+fn tell_earlier_removals(connection: &Connection, contact: i64) -> Result<()> {
+    let statement = "SELECT removed_devices.identity FROM removed_devices, contacts
+         WHERE contacts.id = ? AND created_at <= removed_at";
+    let removed = query_all(connection, statement, [contact], |row| row.get(0))?;
+    for identity in removed {
+        send(connection, contact, Content::RemoveDevice { identity })?;
     }
     Ok(())
 }
@@ -245,6 +256,12 @@ pub fn invite_contact(
     let conversation = conversation
         .map(|shared| find_or_create(connection, shared))
         .transpose()?;
+    // Its device would write there without being listed as a member.
+    if let Some(id) = conversation
+        && groups::get(connection, id)?.is_some()
+    {
+        return Err(Error::InvalidMessage);
+    }
     let known = all_devices(connection, conversation)?;
     let states = states_of(&known, &introduced.identity);
     let invites = own_identity(connection)? > introduced.identity;
@@ -305,6 +322,10 @@ pub fn remove(connection: &Connection, id: i64) -> Result<()> {
         send(connection, contact, content.clone())?;
     }
 
+    connection.execute(
+        "INSERT OR REPLACE INTO removed_devices (identity, removed_at) VALUES (?, ?)",
+        params![identity, now()],
+    )?;
     connection.execute(
         "UPDATE contacts SET state = 'leaving'
          WHERE conversation IS NULL AND identity = ?",

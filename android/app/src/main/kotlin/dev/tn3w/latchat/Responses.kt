@@ -86,7 +86,7 @@ fun ReactionPicker(
             }
         },
         answer = {
-            val isForAll = message.isDeletableForAll
+            val isForAll = message.isFromThisDevice
             val question = if (isForAll) R.string.delete_own else R.string.delete_received
             QuestionButton(R.string.delete, question, R.string.delete) {
                 onDismiss()

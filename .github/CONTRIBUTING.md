@@ -75,8 +75,9 @@ sequenceDiagram
 
 A message is wrapped from the inside out:
 
-1. **Content** is a text, file, poll, reply, reaction, deletion, receipt, group update or call offer. Its length is padded
-   with Padmé, so only a rough size remains visible in the number of parts.
+1. **Content** is a text, file, poll, reply, reaction, deletion, receipt, group update or
+   call offer. Its length is padded with Padmé, so only a rough size remains visible in
+   the number of parts.
 2. **Fragments** of 3,600 bytes, or 1,900 while the session still carries its handshake.
 3. **Signal** encrypts each fragment with PQXDH and the Triple Ratchet.
 4. **The seal** is XChaCha20-Poly1305 with a key that only the two devices know. It hides
@@ -116,12 +117,14 @@ sequenceDiagram
 
 - The caller hosts, so the server never carries a call. It only delivers the sealed offer.
 - The app prepares the onion service while it is open, so a call can ring sooner.
-- If Bob has verified Alice, his app connects while it still rings. For everybody else it
-  waits for the answer, because connecting reveals that Bob is online.
+- If Bob has verified Alice and does not hide the delivery of messages, his app connects
+  while it still rings. Otherwise it waits for the answer, because connecting reveals that
+  Bob is online.
 - A voice packet fills one Tor cell every 60 ms, a video packet four cells every 40 ms,
   also in silence. If too many packets are underway, the line waits instead of adding
   delay.
-- After a declined call, the same caller stays silent for a minute.
+- After a declined call, the same caller stays silent for a minute, after a missed one for
+  15 seconds.
 
 ## What the server sees
 
@@ -197,7 +200,7 @@ everybody without a mailbox there.
 | Decision | Why |
 |---|---|
 | The key of the database is encrypted with a key in the Android keystore. A password goes through Argon2id first | Every guess needs the phone |
-| Received pictures are decoded in Rust, videos and sound only by software decoders, and all of them only after a tap | Media parsers are the usual target of attacks without a click |
+| Received pictures are decoded in Rust, videos and sound only by software decoders, and all of them only after a tap. Calls use another decoder on phones without a software one | Media parsers are the usual target of attacks without a click |
 | The type of a file is recognised by its first bytes | A sender could otherwise pick the parser |
 | Memory tagging, GWP-ASan and zeroed memory are on, where the phone supports them | Memory bugs become crashes instead of exploits |
 | Screens are marked as sensitive from Android 14 on | Accessibility services that are not declared as tools for people with disabilities cannot read them |

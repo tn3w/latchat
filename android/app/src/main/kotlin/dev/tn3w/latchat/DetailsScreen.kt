@@ -101,8 +101,7 @@ private fun Members(open: Conversation, onInvite: () -> Unit) {
 
     if (members.isEmpty()) {
         Illustration(R.drawable.empty_people, stringResource(R.string.no_members))
-    }
-    if (members.isNotEmpty()) {
+    } else {
         Section(R.string.members) {
             for (member in members) {
                 MemberRow(member) { contact ->

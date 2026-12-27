@@ -13,13 +13,6 @@ max_line_length = 90
 ktlint_code_style = intellij_idea
 ktlint_function_naming_ignore_when_annotated_with = Composable
 ktlint_standard_argument-list-wrapping = disabled
-ij_kotlin_packages_to_use_import_on_demand = java.util.*,androidx.**,kotlinx.**
 
-[*.{yml,yaml,json,xml,md}]
+[*.yml]
 indent_size = 2
-
-[*.md]
-trim_trailing_whitespace = false
-
-[Makefile]
-indent_style = tab

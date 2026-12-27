@@ -119,7 +119,7 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
              AND created_at < ?1)
          OR (state = 'invited' AND conversation IS NULL AND NOT is_synced
              AND created_at < ?2)
-         OR (state != 'connected' AND created_at < ?3)
+         OR (state NOT IN ('connected', 'leaving') AND created_at < ?3)
          OR (state = 'leaving' AND NOT EXISTS
              (SELECT 1 FROM outbox WHERE contact = contacts.id))",
         [
@@ -147,6 +147,10 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
     connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
     connection.execute(
         "DELETE FROM deletions WHERE received_at < ?",
+        [now - UNDELIVERED_LIFETIME],
+    )?;
+    connection.execute(
+        "DELETE FROM removed_devices WHERE removed_at < ?",
         [now - UNDELIVERED_LIFETIME],
     )?;
     connection.execute(
@@ -220,9 +224,7 @@ pub fn mailboxes(connection: &Connection) -> Result<Vec<Mailbox>> {
 
 pub fn hosted_seeds(connection: &Connection) -> Result<Vec<(String, [u8; 32])>> {
     let statement = "SELECT address, seed FROM mailboxes WHERE seed IS NOT NULL";
-    query_all(connection, statement, [], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })
+    query_all(connection, statement, [], |row| row.try_into())
 }
 
 #[derive(Default)]
@@ -459,7 +461,7 @@ fn read_contact(row: &Row) -> rusqlite::Result<Contact> {
     })
 }
 
-fn select_contacts(
+pub fn select_contacts(
     connection: &Connection,
     condition: &str,
     values: impl Params,
@@ -770,6 +772,14 @@ pub fn messages(
         } else {
             MessageState::Delivered
         };
+        let quote = if row.get(15)? {
+            Some(Quote {
+                sender: row.get(16)?,
+                text: row.get(17)?,
+            })
+        } else {
+            None
+        };
         Ok(StoredMessage {
             id: row.get(0)?,
             sender,
@@ -780,16 +790,8 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
             reactions: responses::reactions(responses),
-            is_deletable_for_all: row.get(18)?,
-            quote: row
-                .get::<_, bool>(15)?
-                .then(|| {
-                    Ok::<_, rusqlite::Error>(Quote {
-                        sender: row.get(16)?,
-                        text: row.get(17)?,
-                    })
-                })
-                .transpose()?,
+            is_from_this_device: row.get(18)?,
+            quote,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())
                 .map(|poll| responses::count(poll, responses)),

@@ -58,13 +58,10 @@ class Notifications(private val context: Context) {
         val detail = settings.notifications
         val channel = if (settings.lockdown) SILENT_CHANNEL else MESSAGE_CHANNEL
         val isNamed = detail != NotificationDetail.NOTHING
-        val public = builder(channel)
-            .setContentTitle(context.getString(R.string.new_message))
-            .build()
+        val anonymous = context.getString(R.string.new_message)
+        val public = builder(channel).setContentTitle(anonymous).build()
         val notification = builder(channel)
-            .setContentTitle(
-                if (isNamed) sender else context.getString(R.string.new_message),
-            )
+            .setContentTitle(if (isNamed) sender else anonymous)
             .setContentText(text.takeIf { detail == NotificationDetail.NAME_AND_TEXT })
             .setContentIntent(open(conversation))
             .setVisibility(Notification.VISIBILITY_PRIVATE)

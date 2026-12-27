@@ -146,6 +146,12 @@ CREATE TRIGGER message_deleted AFTER DELETE ON messages BEGIN
         AND author = OLD.author AND message = OLD.identifier;
 END;
 
+-- Contacts whose connection was not complete at the removal are told later.
+CREATE TABLE removed_devices (
+    identity BLOB PRIMARY KEY,
+    removed_at INTEGER NOT NULL
+);
+
 CREATE TABLE deletions (
     conversation INTEGER NOT NULL REFERENCES conversations ON DELETE CASCADE,
     author BLOB NOT NULL,

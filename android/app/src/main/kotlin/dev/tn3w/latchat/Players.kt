@@ -95,10 +95,10 @@ private suspend fun Latchat.read(id: Long): ByteArray? = withContext(Dispatchers
 }
 
 @Composable
-private fun rememberBitmap(id: Long, decode: (ByteArray) -> Bitmap?): State<Bitmap?> {
+private fun rememberBitmap(id: Long): State<Bitmap?> {
     val core = LocalContext.current.latchat.core
     return produceState(null, id) {
-        value = core.read(id)?.let { withContext(Dispatchers.IO) { decode(it) } }
+        value = core.read(id)?.let { withContext(Dispatchers.IO) { decodeBitmap(it) } }
     }
 }
 
@@ -155,7 +155,7 @@ private fun Fullscreen(onClose: () -> Unit, content: @Composable () -> Unit) {
 @Composable
 fun Picture(message: StoredMessage) {
     var isOpen by remember { mutableStateOf(false) }
-    val decoded by rememberBitmap(message.id, ::decodeBitmap)
+    val decoded by rememberBitmap(message.id)
     val picture = decoded?.asImageBitmap() ?: return
 
     Image(

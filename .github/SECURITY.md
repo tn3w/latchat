@@ -16,8 +16,8 @@ Include the version or commit you looked at, steps to reproduce and what an atta
 gains. Expect a first reply within seven days.
 
 Please wait up to 90 days before you publish details, or until a release has the fix, if
-that is sooner. Vulnerabilities that somebody already exploits can be published after 7 days.
-The advisory is published together with the fix and names you, if you want that.
+that is sooner. Vulnerabilities that somebody already exploits can be published after 7
+days. The advisory is published together with the fix and names you, if you want that.
 
 ## What you can expect
 
@@ -72,7 +72,8 @@ The second command proves that GitHub built the file from this repository.
   has no key, publishes.
 - The F-Droid repository has a key of its own, which the server does not have. Its
   fingerprint is in the [README](../README.md#our-own-f-droid-repository).
-- `Cargo.lock`, `go.sum` and `verification-metadata.xml` pin the hash of every dependency.
+- `Cargo.lock`, `go.sum` and `verification-metadata.xml` pin the hash of every
+  library. The build tools come from the runner of GitHub, Debian and the Android SDK.
 
 ## Known limits
 

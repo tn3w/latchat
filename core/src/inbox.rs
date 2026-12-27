@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use libsignal_protocol::SignalProtocolError;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tracing::debug;
 
 use crate::content::{
@@ -168,24 +168,14 @@ fn apply_with_early(
 ) -> Result<Vec<Event>> {
     let message: Message = postcard::from_bytes(bytes)?;
     require_limits(&message.content)?;
-    let new_group = match &message.content {
-        Content::Group { group, .. } if groups::find(connection, group)?.is_none() => {
-            Some(*group)
-        }
-        _ => None,
-    };
-    let connects = matches!(
+    let opens_conversations = matches!(
         message.content,
-        Content::Hello { .. } | Content::InviteContact { .. }
+        Content::Hello { .. } | Content::InviteContact { .. } | Content::Group { .. }
     );
 
     let applied = apply(connection, contact(connection, id)?, identifier, message)?;
     let mut events: Vec<Event> = applied.into_iter().collect();
-    let opens_group = match new_group {
-        Some(group) => groups::find(connection, &group)?.is_some(),
-        None => false,
-    };
-    if connects || opens_group {
+    if opens_conversations {
         events.extend(apply_early_messages(connection)?);
     }
     Ok(events)
@@ -204,11 +194,11 @@ fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
 fn apply_early_message(connection: &Connection, row: i64) -> Result<Vec<Event>> {
     let statement =
         "SELECT contact, identifier, bytes FROM early_messages WHERE rowid = ?";
-    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
-    let found = connection.query_row(statement, [row], read).optional()?;
+    let found: Option<(i64, Identifier, Vec<u8>)> = connection
+        .query_row(statement, [row], |row| row.try_into())
+        .optional()?;
     // An earlier one can have applied it already.
-    let Some((contact, identifier, bytes)): Option<(i64, Identifier, Vec<u8>)> = found
-    else {
+    let Some((contact, identifier, bytes)) = found else {
         return Ok(Vec::new());
     };
     let mut is_still_early = false;
@@ -615,7 +605,8 @@ fn locate(
     let group =
         groups::find(connection, &identifier)?.ok_or(Error::UnknownConversation)?;
     if !groups::has_member(connection, group.id, sender)? {
-        return Err(Error::InvalidMessage);
+        // The admin may have added the sender, but the update is still on its way.
+        return Err(Error::UnknownConversation);
     }
     Ok(group.id)
 }
@@ -676,6 +667,7 @@ fn store(
     sender: &Contact,
     received: Received,
 ) -> Result<Option<Event>> {
+    let conversation = received.conversation;
     let is_own = sender.is_own_device();
     let is_file = received.file.is_some();
     let text = if is_file {
@@ -683,7 +675,7 @@ fn store(
     } else {
         received.text
     };
-    let is_group = groups::get(connection, received.conversation)?.is_some();
+    let is_group = groups::get(connection, conversation)?.is_some();
     if received.poll.is_some() && !is_group {
         return Err(Error::InvalidMessage);
     }
@@ -692,15 +684,14 @@ fn store(
         ..poll
     });
     let author = sender.identity.as_ref().ok_or(Error::NotConnected)?;
-    let (id, identifier) = (received.conversation, received.identifier);
-    if deletions::is_deleted(connection, id, author, identifier)? {
+    if deletions::is_deleted(connection, conversation, author, received.identifier)? {
         return Ok(None);
     }
-    let sender_name = groups::name_of(connection, received.conversation, sender)?;
+    let sender_name = groups::name_of(connection, conversation, sender)?;
     let is_new = store_message(
         connection,
         &NewMessage {
-            conversation: received.conversation,
+            conversation,
             identifier: received.identifier,
             author,
             sender: (!is_own).then_some(&sender_name),
@@ -718,7 +709,7 @@ fn store(
         return Ok(Some(Event::Changed));
     }
     Ok(is_new.then_some(Event::Message {
-        conversation: received.conversation,
+        conversation,
         sender: sender_name,
         text,
     }))
