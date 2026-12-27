@@ -1,0 +1,8 @@
+Uninstall 0.1.0 first, which deletes its chats. The versions cannot exchange messages, so your contacts need 0.2.0 too.
+
+- Reply to, forward, edit and delete messages
+- Search all messages
+- Mute single chats and groups
+- Faster going back
+- Chats left open in the background notify again
+- Many security fixes, for example for stolen devices

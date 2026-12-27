@@ -3,8 +3,10 @@
 What changes for the people who use latchat. Versions follow
 [Semantic Versioning](https://semver.org), and fixed vulnerabilities are named here.
 
-## Unreleased
+## 0.2.0 - 2026-12-27
 
+- This version can neither open the data of 0.1.0 nor exchange messages with it: uninstall
+  0.1.0 first, which deletes its chats
 - Security:
   - Removing a stolen device also reaches contacts you met in a group first, and those
     who were not connected yet
@@ -29,8 +31,6 @@ What changes for the people who use latchat. Versions follow
 - A new group opens at once
 - Delete single messages, your own ones for everybody
 - Reply to a message
-- This version can neither open the data of 0.1.0 nor exchange messages with it: uninstall
-  0.1.0 first, which deletes its chats
 - An invite that nobody has opened yet can be shown again from the list of chats
 - The app is called LatChat, with a woven logo and pictures on empty screens
 
