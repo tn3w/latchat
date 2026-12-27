@@ -119,7 +119,7 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
              AND created_at < ?1)
          OR (state = 'invited' AND conversation IS NULL AND NOT is_synced
              AND created_at < ?2)
-         OR (state != 'connected' AND created_at < ?3)
+         OR (state NOT IN ('connected', 'leaving') AND created_at < ?3)
          OR (state = 'leaving' AND NOT EXISTS
              (SELECT 1 FROM outbox WHERE contact = contacts.id))",
         [
@@ -147,6 +147,10 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
     connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
     connection.execute(
         "DELETE FROM deletions WHERE received_at < ?",
+        [now - UNDELIVERED_LIFETIME],
+    )?;
+    connection.execute(
+        "DELETE FROM removed_devices WHERE removed_at < ?",
         [now - UNDELIVERED_LIFETIME],
     )?;
     connection.execute(
@@ -786,7 +790,7 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
             reactions: responses::reactions(responses),
-            is_deletable_for_all: row.get(18)?,
+            is_from_this_device: row.get(18)?,
             quote,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())

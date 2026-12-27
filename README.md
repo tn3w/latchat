@@ -110,7 +110,10 @@ flowchart LR
 - **Servers of others**: whoever runs a server sees when your app delivers something there.
   If only strangers from a group use it, your app asks at growing intervals of up to 85
   minutes, so your messages can also reach them that much later. Hidden delivery does not
-  slow this down for your contacts, and joining a group is answered at once.
+  slow this down for your contacts.
+- **New members and devices**: your app answers them at once, even if you hide the delivery
+  or have deleted the contact who leads the group. This shows that you are online, but you
+  always see a notice about it in the chat.
 
 ## Get latchat
 

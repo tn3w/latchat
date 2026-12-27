@@ -211,7 +211,7 @@ pub struct StoredMessage {
     pub poll: Option<PollResult>,
     pub quote: Option<Quote>,
     // Only the device that wrote a message can delete it for the others.
-    pub is_deletable_for_all: bool,
+    pub is_from_this_device: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]

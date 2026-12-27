@@ -200,7 +200,7 @@ everybody without a mailbox there.
 | Decision | Why |
 |---|---|
 | The key of the database is encrypted with a key in the Android keystore. A password goes through Argon2id first | Every guess needs the phone |
-| Received pictures are decoded in Rust, videos and sound only by software decoders, and all of them only after a tap | Media parsers are the usual target of attacks without a click |
+| Received pictures are decoded in Rust, videos and sound only by software decoders, and all of them only after a tap. Calls use another decoder on phones without a software one | Media parsers are the usual target of attacks without a click |
 | The type of a file is recognised by its first bytes | A sender could otherwise pick the parser |
 | Memory tagging, GWP-ASan and zeroed memory are on, where the phone supports them | Memory bugs become crashes instead of exploits |
 | Screens are marked as sensitive from Android 14 on | Accessibility services that are not declared as tools for people with disabilities cannot read them |

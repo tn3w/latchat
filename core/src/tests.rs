@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::content::{
     Answer, CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member,
-    Standing, Target,
+    SharedConversation, Standing, Target,
 };
 use crate::database::{Contact, ContactState, NewContact};
 use crate::groups;
@@ -928,6 +928,50 @@ async fn a_removed_device_loses_everything() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn contacts_who_connect_late_hear_of_removed_devices() {
+    let server = Server::start();
+    let (alice, bob, _, _) = friends(&server.network).await;
+    let tablet = alice.link(&server.network).await;
+    eventually("bob knows the tablet", || bob.contact_devices() == 2).await;
+
+    let bobs_channel = alice.contact_with(&bob).id;
+    let set_state = |state: &str| {
+        let statement =
+            format!("UPDATE contacts SET state = '{state}' WHERE id = {bobs_channel}");
+        run_sql(&alice, &statement);
+    };
+    set_state("invited");
+    let device = alice.contact_with(&tablet).id;
+    alice.app.remove_device(device).unwrap();
+    assert_eq!(bob.contact_devices(), 2);
+
+    set_state("connected");
+    alice
+        .app
+        .change(|connection| crate::devices::connected(connection, bobs_channel))
+        .unwrap();
+    eventually("bob forgets the tablet", || bob.contact_devices() == 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_linked_long_ago_is_still_told_to_erase_itself() {
+    let server = Server::start();
+    let alice = Phone::online("Alice", &server.network);
+    let tablet = alice.link(&server.network).await;
+    let device = alice.contact_with(&tablet).id;
+
+    let waiting = alice.app.core.database.transact(|connection| {
+        connection.execute("UPDATE contacts SET created_at = 1", [])?;
+        crate::devices::remove(connection, device)?;
+        database::forget_expired(connection)?;
+        let statement = "SELECT count(*) FROM outbox WHERE contact = ?";
+        let count: i64 = connection.query_row(statement, [device], |row| row.get(0))?;
+        Ok(count)
+    });
+    assert!(waiting.unwrap() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn groups_include_every_device_of_a_member() {
     let server = Server::start();
     let network = &server.network;
@@ -1185,6 +1229,37 @@ async fn texts_wait_until_their_group_is_announced() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn texts_wait_until_their_sender_is_announced() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let carol = Phone::online("Carol", &server.network);
+    let (carol_to_bob, _) = introduce(&carol, &bob).await;
+
+    let group = [1; 16];
+    let announce = |members: Vec<Member>| {
+        let announcement = Content::Group {
+            group,
+            name: "Trip".into(),
+            timer: 0,
+            members,
+        };
+        alice.app.core.tell(to_bob, &announcement).unwrap();
+    };
+    let members = vec![alice.member(), bob.member()];
+    announce(members.clone());
+    eventually("the group is known", || bob.conversation("Trip").is_some()).await;
+    let trip = bob.conversation("Trip").unwrap();
+
+    let early = text_to(Some(group), "Early");
+    carol.app.core.tell(carol_to_bob, &early).unwrap();
+    eventually("the text arrives", || carol.is_settled()).await;
+    assert!(bob.texts(trip).is_empty());
+
+    announce([members, vec![carol.member()]].concat());
+    eventually("the text is shown", || bob.texts(trip) == ["Early"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn strangers_in_a_group_reach_only_the_group() {
     let server = Server::start();
     let Trip {
@@ -1349,10 +1424,22 @@ async fn introductions_of_a_second_device_are_checked() {
     eventually("the tablet is introduced", || tablet.is_settled()).await;
     let before = known();
 
+    let group = alice.app.create_group("Trip".into(), vec![to_bob]).unwrap();
+    let shared = alice
+        .app
+        .read(|connection| database::shared_conversation(connection, group))
+        .unwrap();
+    let into_group = Content::InviteContact {
+        conversation: Some(shared),
+        contact: introduction("Bob", vec![5; 33], Standing::default()),
+    };
+    tablet.send_to(&alice, into_group);
     introduce(vec![5; 33], "example.com");
     introduce(vec![5; 1000], DEFAULT_SERVER);
     eventually("the messages arrive", || tablet.is_settled()).await;
     assert_eq!(known(), before);
+    let strangers = format!("SELECT count(*) FROM contacts WHERE conversation = {group}");
+    assert_eq!(count(&alice, &strangers), 0);
 
     for number in 0..12 {
         introduce([vec![5; 32], vec![number]].concat(), DEFAULT_SERVER);
@@ -2058,6 +2145,56 @@ async fn servers_of_strangers_are_asked_less_and_less() {
     sleep(Duration::from_secs(3)).await;
     let visits = *visits.lock().unwrap();
     assert!((1..10).contains(&visits), "{visits} visits");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_servers_of_strangers_do_not_hold_up_the_others() {
+    let server = Server::start();
+    let (alice, _bob, to_bob, _) = friends(&server.network).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hostile = tor::address_of(&[5; 32]);
+    server.network.add(&hostile, listener.local_addr().unwrap());
+    let full = Mailboxes::new(1, 1).unwrap();
+    tokio::spawn(latchat_server::serve(listener.into(), full.into()));
+
+    for _ in 0..5 {
+        let stranger = alice.app.core.database.transact(|connection| {
+            let conversation = SharedConversation {
+                is_hidden: true,
+                ..SharedConversation::new("Stranger")
+            };
+            let stranger = NewContact {
+                conversation: Some(database::create_conversation(
+                    connection,
+                    &conversation,
+                )?),
+                name: "Stranger",
+                side: Side::Inviter,
+                secret: Secret::random(),
+                server: &hostile,
+                identity: None,
+                is_synced: false,
+                is_primary: false,
+            };
+            database::create_contact(connection, &stranger)
+        });
+        let fill = format!(
+            "INSERT INTO outbox
+             (contact, secret, blob, hash, is_receipt, is_bulk, created_at)
+             SELECT {}, secret, zeroblob(100), randomblob(16), FALSE, FALSE, created_at
+             FROM contacts WHERE id = {0}",
+            stranger.unwrap()
+        );
+        for _ in 0..32 {
+            run_sql(&alice, &fill);
+        }
+    }
+    sleep(Duration::from_secs(3)).await;
+
+    alice.app.send_text(to_bob, "Hello".into()).unwrap();
+    let is_delivered = || alice.is_delivered(to_bob);
+    let delivery = eventually("the text arrives", is_delivered);
+    timeout(Duration::from_secs(10), delivery).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

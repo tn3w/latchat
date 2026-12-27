@@ -527,8 +527,9 @@ private fun Attachment(message: StoredMessage) {
         }
     }
     val settings by application.settings.collectAsState()
-    // Opened only on tap, so that senders cannot reach the media parsers unasked.
-    var isOpened by rememberSaveable { mutableStateOf(message.isOwn()) }
+    // Opened only on tap, so that others cannot reach the media parsers unasked, not even
+    // with a stolen linked device.
+    var isOpened by rememberSaveable { mutableStateOf(message.isFromThisDevice) }
     val kind = message.mime?.substringBefore('/')
     val isPlayable = settings?.lockdown == false && kind in PREVIEWED_KINDS
     val hasPreview = isPlayable && isOpened

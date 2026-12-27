@@ -168,24 +168,14 @@ fn apply_with_early(
 ) -> Result<Vec<Event>> {
     let message: Message = postcard::from_bytes(bytes)?;
     require_limits(&message.content)?;
-    let new_group = match &message.content {
-        Content::Group { group, .. } if groups::find(connection, group)?.is_none() => {
-            Some(*group)
-        }
-        _ => None,
-    };
-    let connects = matches!(
+    let opens_conversations = matches!(
         message.content,
-        Content::Hello { .. } | Content::InviteContact { .. }
+        Content::Hello { .. } | Content::InviteContact { .. } | Content::Group { .. }
     );
 
     let applied = apply(connection, contact(connection, id)?, identifier, message)?;
     let mut events: Vec<Event> = applied.into_iter().collect();
-    let opens_group = match new_group {
-        Some(group) => groups::find(connection, &group)?.is_some(),
-        None => false,
-    };
-    if connects || opens_group {
+    if opens_conversations {
         events.extend(apply_early_messages(connection)?);
     }
     Ok(events)
@@ -615,7 +605,8 @@ fn locate(
     let group =
         groups::find(connection, &identifier)?.ok_or(Error::UnknownConversation)?;
     if !groups::has_member(connection, group.id, sender)? {
-        return Err(Error::InvalidMessage);
+        // The admin may have added the sender, but the update is still on its way.
+        return Err(Error::UnknownConversation);
     }
     Ok(group.id)
 }

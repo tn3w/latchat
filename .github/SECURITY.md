@@ -72,7 +72,8 @@ The second command proves that GitHub built the file from this repository.
   has no key, publishes.
 - The F-Droid repository has a key of its own, which the server does not have. Its
   fingerprint is in the [README](../README.md#our-own-f-droid-repository).
-- `Cargo.lock`, `go.sum` and `verification-metadata.xml` pin the hash of every dependency.
+- `Cargo.lock`, `go.sum` and `verification-metadata.xml` pin the hash of every
+  library. The build tools come from the runner of GitHub, Debian and the Android SDK.
 
 ## Known limits
 

@@ -30,7 +30,6 @@ const PREPARED_CIRCUITS: usize = 16;
 const SPARE_CIRCUITS: usize = 2;
 const PREPARE_CHANCE: f64 = 0.02;
 const SAME_CIRCUIT_CHANCE: f64 = 0.9;
-const MAX_IN_FLIGHT: usize = 128;
 const MAX_UNANSWERED: usize = 32;
 // Less than the whole line, so one silent server cannot stop the traffic to others.
 const MAX_UNANSWERED_PER_CIRCUIT: usize = 3;
@@ -508,9 +507,6 @@ impl Relay {
     }
 
     fn put(&mut self, due: &[outbox::Due]) -> Result<bool> {
-        if self.in_flight.len() >= MAX_IN_FLIGHT {
-            return Ok(false);
-        }
         let ready = due.iter().find_map(|row| {
             let route = self.senders.get(&(row.server.clone(), row.contact))?;
             let circuit = self.circuits.get(route)?;
