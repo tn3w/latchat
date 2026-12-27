@@ -88,6 +88,8 @@ flowchart LR
 ## Limits
 
 - **No audit**: nobody independent has reviewed this code.
+- **Early version**: until 1.0, an update may require you to start again without your old
+  chats and contacts. The changelog says so.
 - **Watching both ends**: somebody who observes both sides for long can still notice when
   an app is online, transfers a large file or is in a call. The pace also shows the
   network and the server when the app is open.
@@ -111,7 +113,7 @@ flowchart LR
 
 ## Get latchat
 
-The first release is being prepared, and the buttons above will work with it:
+Pick one of the buttons above:
 
 - **F-Droid**: add [our own repository](#our-own-f-droid-repository) and get updates.
 - **Obtainium**: get updates straight from GitHub.

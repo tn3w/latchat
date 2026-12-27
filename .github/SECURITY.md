@@ -4,7 +4,7 @@ latchat is new and has had no independent audit.
 
 ## Supported versions
 
-There is no release yet. Only the latest commit on `main` is supported.
+Only the latest [release](https://github.com/tn3w/latchat/releases/latest) is supported.
 
 ## Reporting a vulnerability
 
@@ -12,11 +12,11 @@ Report privately through
 [GitHub Security Advisories](https://github.com/tn3w/latchat/security/advisories/new).
 Please do not open a public issue.
 
-Include the commit you looked at, steps to reproduce and what an attacker gains. Expect a
-first reply within seven days.
+Include the version or commit you looked at, steps to reproduce and what an attacker
+gains. Expect a first reply within seven days.
 
-Please wait up to 90 days before you publish details, or until a fix is on `main`, if that
-is sooner. Vulnerabilities that somebody already exploits can be published after 7 days.
+Please wait up to 90 days before you publish details, or until a release has the fix, if
+that is sooner. Vulnerabilities that somebody already exploits can be published after 7 days.
 The advisory is published together with the fix and names you, if you want that.
 
 ## What you can expect
