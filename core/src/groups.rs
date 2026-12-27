@@ -125,6 +125,14 @@ fn insert_member(
 }
 
 pub fn add_device(connection: &Connection, device: &Contact) -> Result<()> {
+    // A group can arrive before its member is connected. An introduction then leads
+    // nowhere if the member already knows this phone.
+    connection.execute(
+        "UPDATE members SET contact = ? WHERE identity = ? AND NOT EXISTS
+         (SELECT 1 FROM contacts WHERE id = members.contact AND state = 'connected')",
+        params![device.id, device.identity],
+    )?;
+
     let memberships: Vec<(i64, Identifier)> = if device.is_own_device() {
         let statement = "SELECT id, identifier FROM groups JOIN conversations USING (id)
              WHERE admin IS NULL";

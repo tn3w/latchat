@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -46,8 +47,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,7 +78,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.net.toUri
+import kotlinx.coroutines.delay
 import java.net.IDN
+import kotlin.time.Duration.Companion.seconds
 
 // Without backslashes and invisible characters, which can hide where a link leads.
 private val LINK = Regex(
@@ -351,6 +356,13 @@ private fun LinkQuestion(link: String, onDismiss: () -> Unit) {
     } catch (_: IllegalArgumentException) {
         address.host.orEmpty()
     }
+    var secondsLeft by remember { mutableIntStateOf(3) }
+    LaunchedEffect(Unit) {
+        while (secondsLeft > 0) {
+            delay(1.seconds)
+            secondsLeft--
+        }
+    }
 
     Question(
         onDismiss = onDismiss,
@@ -366,12 +378,18 @@ private fun LinkQuestion(link: String, onDismiss: () -> Unit) {
             }
         },
         answer = {
-            TextButton({
-                onDismiss()
-                context.open(address)
-            }) {
-                val color = MaterialTheme.colorScheme.error
-                Text(stringResource(R.string.open_without_tor), color = color)
+            TextButton(
+                {
+                    onDismiss()
+                    context.open(address)
+                },
+                enabled = secondsLeft == 0,
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                val label = stringResource(R.string.open_without_tor)
+                Text(if (secondsLeft > 0) "$label ($secondsLeft)" else label)
             }
             Button({
                 onDismiss()

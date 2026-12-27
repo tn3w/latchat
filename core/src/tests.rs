@@ -1441,7 +1441,7 @@ async fn a_second_device_cannot_add_devices_to_the_account() {
 #[tokio::test(flavor = "multi_thread")]
 async fn introductions_of_a_second_device_are_checked() {
     let server = Server::start();
-    let (alice, _bob, to_bob, _) = friends(&server.network).await;
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
     let tablet = alice.link(&server.network).await;
     let conversation = alice
         .app
@@ -1460,7 +1460,10 @@ async fn introductions_of_a_second_device_are_checked() {
     };
     let entries = format!("SELECT count(*) FROM contacts WHERE conversation = {to_bob}");
     let known = || count(&alice, &entries);
-    eventually("the tablet is introduced", || tablet.is_settled()).await;
+    eventually("the tablet is introduced", || {
+        tablet.contact_devices() == 1 && bob.contact_devices() == 2 && tablet.is_settled()
+    })
+    .await;
     let before = known();
 
     let group = alice.app.create_group("Trip".into(), vec![to_bob]).unwrap();
@@ -1485,6 +1488,36 @@ async fn introductions_of_a_second_device_are_checked() {
     }
     eventually("the messages arrive", || tablet.is_settled()).await;
     assert_eq!(known(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn members_who_connect_after_the_group_arrived_can_write_there() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let carols_channel = trip.bob.contact_with(&trip.carol).id;
+    let set_state = |state: &str| {
+        let statement =
+            format!("UPDATE contacts SET state = '{state}' WHERE id = {carols_channel}");
+        run_sql(&trip.bob, &statement);
+    };
+    set_state("joining");
+    run_sql(
+        &trip.bob,
+        "UPDATE members SET contact = NULL WHERE name = 'Carol'",
+    );
+    assert!(!trip.bob.is_on_trip());
+
+    set_state("connected");
+    trip.bob
+        .app
+        .change(|connection| crate::devices::connected(connection, carols_channel))
+        .unwrap();
+    assert!(trip.bob.is_on_trip());
+    trip.carol
+        .app
+        .send_text(trip.carols, "Hello".into())
+        .unwrap();
+    eventually("Bob reads it", || trip.bob.texts(trip.bobs) == ["Hello"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
