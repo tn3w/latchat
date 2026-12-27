@@ -46,7 +46,7 @@ use LatchatError as Error;
 use call::{ActiveCall, Host};
 use content::{
     Answer, Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_POLL_OPTIONS,
-    MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Poll, SharedConversation,
+    MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Poll, SharedConversation, Target,
 };
 use database::{
     ContactState, Database, NewMessage, own_name, shared_conversation, store_message,
@@ -208,6 +208,14 @@ pub struct StoredMessage {
     pub state: MessageState,
     pub reactions: Vec<Reaction>,
     pub poll: Option<PollResult>,
+    pub quote: Option<Quote>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct Quote {
+    pub sender: Option<String>,
+    // Missing if the message was never received or has disappeared.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -584,7 +592,16 @@ impl Latchat {
         if text.len() > MAX_TEXT_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, text, None, None)
+        self.send(conversation, text, None, None, None)
+    }
+
+    pub fn reply(&self, message: i64, text: String) -> Result<()> {
+        if text.len() > MAX_TEXT_SIZE {
+            return Err(Error::TooLarge);
+        }
+        let (conversation, target) =
+            self.read(|connection| responses::target(connection, message))?;
+        self.send(conversation, text, None, None, Some(target))
     }
 
     pub fn send_poll(
@@ -611,7 +628,7 @@ impl Latchat {
             options,
             allows_several,
         };
-        self.send(group, question, None, Some(poll))
+        self.send(group, question, None, Some(poll), None)
     }
 
     pub fn react(&self, message: i64, emoji: Option<String>) -> Result<()> {
@@ -634,7 +651,7 @@ impl Latchat {
         if bytes.len() > MAX_FILE_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, name, Some(File { mime, bytes }), None)
+        self.send(conversation, name, Some(File { mime, bytes }), None, None)
     }
 
     pub fn delete_conversation(&self, conversation: i64) -> Result<()> {
@@ -812,6 +829,7 @@ impl Latchat {
         text: String,
         file: Option<File>,
         poll: Option<Poll>,
+        reply_to: Option<Target>,
     ) -> Result<()> {
         self.change(|connection| {
             let shared = shared_conversation(connection, conversation)?;
@@ -825,6 +843,7 @@ impl Latchat {
                 mime: file.as_ref().map(|file| file.mime.as_str()),
                 file: file.as_ref().map(|file| file.bytes.as_slice()),
                 poll: poll.as_ref(),
+                reply_to: reply_to.as_ref(),
                 sent_at: now(),
                 timer: shared.timer,
                 hides_delivery: false,
@@ -836,6 +855,7 @@ impl Latchat {
                 text: text.clone(),
                 file: file.clone(),
                 poll: poll.clone(),
+                reply_to: reply_to.clone(),
                 timer: shared.timer,
             };
             share(connection, conversation, identifier, content)

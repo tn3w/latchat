@@ -25,7 +25,7 @@ use crate::secret::{Secret, Side};
 use crate::tor::{self, Connection, DEFAULT_SERVER, Dialer, OnionService, Tor};
 use crate::{
     CallState, CallStatus, ConnectionStatus, ConversationState, Error, Latchat, Listener,
-    Media, MediaKind, MemberWarning, MessageState, Notice, Result, Settings,
+    Media, MediaKind, MemberWarning, MessageState, Notice, Quote, Result, Settings,
 };
 
 const FAST: Pace = Pace {
@@ -1091,6 +1091,7 @@ fn text_to(conversation: Option<Identifier>, text: &str) -> Content {
         text: text.into(),
         file: None,
         poll: None,
+        reply_to: None,
         timer: 0,
     }
 }
@@ -1716,6 +1717,35 @@ async fn members_react_and_vote() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replies_quote_what_the_receiver_knows() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    let last = |phone: &Phone, id| phone.app.messages(id, 1).unwrap().remove(0);
+
+    alice.app.send_text(to_bob, "Coffee?".into()).unwrap();
+    eventually("the question arrives", || {
+        bob.texts(to_alice) == ["Coffee?"]
+    })
+    .await;
+    bob.app
+        .reply(last(&bob, to_alice).id, "Gladly".into())
+        .unwrap();
+    eventually("the reply arrives", || alice.texts(to_bob).len() == 2).await;
+    let quote = |sender: Option<&str>, text: Option<&str>| {
+        Some(Quote {
+            sender: sender.map(str::to_owned),
+            text: text.map(str::to_owned),
+        })
+    };
+    assert_eq!(last(&alice, to_bob).quote, quote(None, Some("Coffee?")));
+    let bobs = last(&bob, to_alice).quote;
+    assert_eq!(bobs, quote(Some("Alice"), Some("Coffee?")));
+
+    run_sql(&alice, "DELETE FROM messages WHERE text = 'Coffee?'");
+    assert_eq!(last(&alice, to_bob).quote, quote(None, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reactions_reach_all_devices_and_wait_for_their_message() {
     let server = Server::start();
     let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
@@ -1748,6 +1778,7 @@ async fn reactions_reach_all_devices_and_wait_for_their_message() {
                 mime: None,
                 file: None,
                 poll: None,
+                reply_to: None,
                 sent_at: crate::now(),
                 timer: 0,
                 hides_delivery: false,

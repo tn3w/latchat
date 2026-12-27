@@ -96,6 +96,8 @@ CREATE TABLE messages (
     mime TEXT,
     file BLOB,
     poll TEXT,
+    reply_author BLOB,
+    reply_message BLOB,
     notice TEXT,
     sent_at INTEGER NOT NULL,
     is_read INTEGER NOT NULL,

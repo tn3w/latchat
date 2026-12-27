@@ -57,7 +57,11 @@ fun Reactions(message: StoredMessage) {
 }
 
 @Composable
-fun ReactionPicker(message: StoredMessage, onDismiss: () -> Unit) {
+fun ReactionPicker(
+    message: StoredMessage,
+    onReply: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
     val action = rememberAction()
     val own = message.reactions.find { it.isOwn }?.emoji
     val available = remember { availableReactions() }
@@ -81,7 +85,14 @@ fun ReactionPicker(message: StoredMessage, onDismiss: () -> Unit) {
                 }
             }
         },
-        answer = {},
+        answer = {
+            onReply?.let {
+                LabelButton(R.string.reply) {
+                    onDismiss()
+                    it()
+                }
+            }
+        },
     )
 }
 

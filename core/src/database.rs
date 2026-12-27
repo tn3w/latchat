@@ -11,12 +11,13 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use unicode_security::skeleton;
 use zeroize::Zeroizing;
 
-use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation};
-use crate::responses::{self, Target};
+use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation, Target};
+use crate::responses;
 use crate::secret::{Secret, Side};
 use crate::{
     Conversation, ConversationState, Error, GroupMember, Mailbox, MemberWarning,
-    MessageState, Notice, Result, Settings, StoredMessage, groups, now, signal, tor,
+    MessageState, Notice, Quote, Result, Settings, StoredMessage, groups, now, signal,
+    tor,
 };
 
 pub const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -617,6 +618,7 @@ pub struct NewMessage<'a> {
     pub mime: Option<&'a str>,
     pub file: Option<&'a [u8]>,
     pub poll: Option<&'a Poll>,
+    pub reply_to: Option<&'a Target>,
     pub sent_at: i64,
     pub timer: u32,
     pub hides_delivery: bool,
@@ -629,8 +631,9 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     let poll = message.poll.map(serde_json::to_string).transpose();
     let stored = connection.execute(
         "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
-         mime, file, poll, sent_at, is_read, timer, expires_at, hides_delivery)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         mime, file, poll, reply_author, reply_message, sent_at, is_read, timer,
+         expires_at, hides_delivery)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
@@ -640,6 +643,8 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             message.mime,
             message.file,
             poll.map_err(|_| Error::Storage)?,
+            message.reply_to.map(|target| &target.author),
+            message.reply_to.map(|target| target.message),
             message.sent_at,
             is_own,
             message.timer,
@@ -707,14 +712,21 @@ pub fn messages(
              WHERE conversation IS NOT NULL AND message IS NOT NULL
              GROUP BY message, contact
          )
-         SELECT id, sender, text, mime, notice, sent_at, expires_at, is_seen,
-         hides_delivery,
-         (SELECT count(*) FROM waiting WHERE message = identifier),
-         (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent),
-         hex(author), author, identifier, poll
-         FROM messages
-         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?)
-         ORDER BY id DESC LIMIT ?";
+         SELECT shown.id, shown.sender, shown.text, shown.mime, shown.notice,
+         shown.sent_at, shown.expires_at, shown.is_seen, shown.hides_delivery,
+         (SELECT count(*) FROM waiting WHERE message = shown.identifier),
+         (SELECT count(*) FROM waiting
+          WHERE message = shown.identifier AND is_unsent),
+         hex(shown.author), shown.author, shown.identifier, shown.poll,
+         shown.reply_author IS NOT NULL, quoted.sender, substr(quoted.text, 1, 200)
+         FROM messages AS shown
+         LEFT JOIN messages AS quoted ON quoted.conversation = shown.conversation
+             AND quoted.author = shown.reply_author
+             AND quoted.identifier = shown.reply_message
+             AND (quoted.expires_at IS NULL OR quoted.expires_at > ?2)
+         WHERE shown.conversation = ?1
+             AND (shown.expires_at IS NULL OR shown.expires_at > ?2)
+         ORDER BY shown.id DESC LIMIT ?3";
     let values = params![conversation, now(), count];
     let responses = responses::all(connection, conversation)?;
     let mut messages = query_all(connection, statement, values, |row| {
@@ -750,6 +762,15 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
             reactions: responses::reactions(responses),
+            quote: row
+                .get::<_, bool>(15)?
+                .then(|| {
+                    Ok::<_, rusqlite::Error>(Quote {
+                        sender: row.get(16)?,
+                        text: row.get(17)?,
+                    })
+                })
+                .transpose()?,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())
                 .map(|poll| responses::count(&text, poll, responses)),

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
 
-use crate::content::{Answer, Identifier, MAX_POLL_OPTIONS, Poll};
+use crate::content::{Answer, MAX_POLL_OPTIONS, Poll, Target};
 use crate::database::{Contact, query_all};
 use crate::{Error, PollOption, PollResult, Reaction, Result, groups, now};
 
@@ -18,12 +18,6 @@ pub const REACTIONS: [&str; 40] = [
 ];
 
 const MAX_EARLY_RESPONSES: i64 = 64;
-
-#[derive(Eq, Hash, PartialEq)]
-pub struct Target {
-    pub author: Vec<u8>,
-    pub message: Identifier,
-}
 
 pub struct Response {
     name: Option<String>,

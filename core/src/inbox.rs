@@ -10,14 +10,14 @@ use tracing::debug;
 use crate::content::{
     CallOffer, Content, File, Fragment, Identifier, MAX_ENTRIES, MAX_FILE_SIZE,
     MAX_FRAGMENTS, MAX_POLL_OPTIONS, MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Message, Poll,
-    SharedConversation,
+    SharedConversation, Target,
 };
 use crate::database::{
     Contact, ContactState, NewMessage, clean_name, connect_contact, contact,
     conversation_by_identifier, is_newest, is_verified, mark_message_read, pick_mailbox,
     query_all, settings, shared_conversation, store_message, store_notice,
 };
-use crate::responses::{self, Target};
+use crate::responses;
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
 use crate::{Error, Notice, Result, devices, groups, now, outbox, tor};
@@ -226,6 +226,7 @@ fn require_limits(content: &Content) -> Result<()> {
             text,
             file,
             poll,
+            reply_to,
             timer,
             ..
         } => {
@@ -237,6 +238,9 @@ fn require_limits(content: &Content) -> Result<()> {
             text.len() <= MAX_TEXT_SIZE
                 && size <= MAX_FILE_SIZE
                 && is_poll_valid
+                && reply_to
+                    .as_ref()
+                    .is_none_or(|target| is_identity(&target.author))
                 && is_timer(*timer)
         }
         Content::Response { author, answer, .. } => {
@@ -407,6 +411,7 @@ fn apply(
             text,
             file,
             poll,
+            reply_to,
             timer,
         } => {
             let received = Received {
@@ -416,6 +421,7 @@ fn apply(
                 text,
                 file,
                 poll,
+                reply_to,
                 timer,
             };
             return store(connection, &contact, received);
@@ -630,6 +636,7 @@ struct Received {
     text: String,
     file: Option<File>,
     poll: Option<Poll>,
+    reply_to: Option<Target>,
     timer: u32,
 }
 
@@ -677,6 +684,7 @@ fn store(
             mime: received.file.as_ref().map(recognized_type),
             file: received.file.as_ref().map(|file| file.bytes.as_slice()),
             poll: poll.as_ref(),
+            reply_to: received.reply_to.as_ref(),
             sent_at: received.sent_at,
             timer: received.timer,
             hides_delivery: is_own,

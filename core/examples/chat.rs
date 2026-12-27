@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
     | device | link <invite> | devices | confirm <id> | remove-device <id>
-    | react <message> <emoji> | poll <id> <question>,<option>,<option>...
+    | reply <message> <text> | react <message> <emoji> | poll <id> <question>,<option>,<option>...
     | vote <message> <option> | number <id>
     | servers | host | use-server <onion> | drop-server <onion>
     | send-file <id> <path> | save <id> <directory> | call <id>
@@ -113,6 +113,7 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
             app.mark_read(id.parse()?)?;
         }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
+        ["reply", message, text] => app.reply(message.parse()?, (*text).into())?,
         ["react", message, emoji] => {
             app.react(message.parse()?, Some((*emoji).into()))?
         }

@@ -17,6 +17,12 @@ pub const MAX_FRAGMENTS: usize =
 
 pub type Identifier = [u8; 16];
 
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct Target {
+    pub author: Vec<u8>,
+    pub message: Identifier,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Fragment {
     pub message: Identifier,
@@ -58,6 +64,8 @@ pub enum Content {
         text: String,
         file: Option<File>,
         poll: Option<Poll>,
+        // Without the quoted text, because a sender could change it.
+        reply_to: Option<Target>,
         timer: u32,
     },
     Response {

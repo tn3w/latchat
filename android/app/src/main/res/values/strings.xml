@@ -96,6 +96,7 @@
     <string name="menu">Menu</string>
     <string name="message">Message</string>
     <string name="message_channel">Messages</string>
+    <string name="message_gone">This message is not here any more</string>
     <string name="microphone_off">Microphone is off</string>
     <string name="minutes">%1$d min</string>
     <string name="mute">Mute</string>
@@ -147,6 +148,7 @@
     <string name="repeat_password">Repeat password</string>
     <string name="safety_explanation">Compare this number with your contact in person or by voice. If both phones show the same number, nobody is between you.</string>
     <string name="safety_number">Safety number</string>
+    <string name="reply">Reply</string>
     <string name="save">Save</string>
     <string name="scan">Scan an invite</string>
     <string name="scan_device">Scan the code of the other device</string>
