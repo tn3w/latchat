@@ -30,6 +30,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +39,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -109,9 +112,13 @@ fun ConversationsScreen(navigate: (String) -> Unit) {
 fun SearchScreen(onBack: () -> Unit, navigate: (String) -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
     val found by observe(emptyList(), text) { it.search(text) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { if (text.isEmpty()) focus.requestFocus() }
 
     Page(stringResource(R.string.search), onBack) {
-        LineField(R.string.search_messages, text) { text = it }
+        LineField(R.string.search_messages, text, Modifier.focusRequester(focus)) {
+            text = it
+        }
         if (text.isNotBlank() && found.isEmpty()) {
             Illustration(R.drawable.empty_chat, stringResource(R.string.nothing_found))
         }
