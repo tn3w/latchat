@@ -295,7 +295,7 @@ struct Core {
     mailboxes: Mutex<HashMap<String, Arc<Mailboxes>>>,
     call: Mutex<Option<ActiveCall>>,
     call_host: Mutex<Option<Host>>,
-    declined_calls: Mutex<HashMap<i64, Instant>>,
+    call_pauses: Mutex<HashMap<i64, Instant>>,
 }
 
 struct Network {
@@ -333,7 +333,7 @@ impl Latchat {
             mailboxes: Mutex::default(),
             call: Mutex::default(),
             call_host: Mutex::default(),
-            declined_calls: Mutex::default(),
+            call_pauses: Mutex::default(),
         });
         let cleaned = Arc::downgrade(&core);
         thread::spawn(move || clean_regularly(&cleaned));
@@ -652,9 +652,7 @@ impl Latchat {
     }
 
     pub fn vote(&self, message: i64, options: Vec<u32>) -> Result<()> {
-        let answer =
-            self.read(|connection| responses::vote(connection, message, options))?;
-        self.respond(message, &answer)
+        self.respond(message, &Answer::Votes(options))
     }
 
     pub fn send_file(
@@ -667,6 +665,8 @@ impl Latchat {
         if bytes.len() > MAX_FILE_SIZE {
             return Err(Error::TooLarge);
         }
+        // Receivers clean the name too, and both need the same fingerprint.
+        let name = database::clean_name(&name);
         self.send(conversation, name, Some(File { mime, bytes }), None, None)
     }
 
@@ -835,8 +835,7 @@ impl Latchat {
             share(connection, id, rand::random(), |conversation| {
                 Content::Response {
                     conversation,
-                    author: target.author.clone(),
-                    message: target.message,
+                    target: target.clone(),
                     answer: answer.clone(),
                 }
             })

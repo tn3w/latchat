@@ -641,9 +641,9 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     let poll = message.poll.map(serde_json::to_string).transpose();
     let stored = connection.execute(
         "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
-         mime, file, poll, reply_author, reply_message, sent_at, is_read, timer,
-         expires_at, hides_delivery)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         mime, file, poll, reply_author, reply_message, reply_fingerprint, fingerprint,
+         sent_at, is_read, timer, expires_at, hides_delivery)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
@@ -655,6 +655,8 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             poll.map_err(|_| Error::Storage)?,
             message.reply_to.map(|target| &target.author),
             message.reply_to.map(|target| target.message),
+            message.reply_to.map(|target| target.fingerprint),
+            responses::fingerprint(message.text, message.poll, message.file)?,
             message.sent_at,
             is_own,
             message.timer,
@@ -733,6 +735,7 @@ pub fn messages(
          LEFT JOIN messages AS quoted ON quoted.conversation = shown.conversation
              AND quoted.author = shown.reply_author
              AND quoted.identifier = shown.reply_message
+             AND quoted.fingerprint = shown.reply_fingerprint
              AND (quoted.expires_at IS NULL OR quoted.expires_at > ?2)
          WHERE shown.conversation = ?1
              AND (shown.expires_at IS NULL OR shown.expires_at > ?2)
@@ -740,10 +743,7 @@ pub fn messages(
     let values = params![conversation, now(), count];
     let responses = responses::all(connection, conversation)?;
     let mut messages = query_all(connection, statement, values, |row| {
-        let target = Target {
-            author: row.get(12)?,
-            message: row.get(13)?,
-        };
+        let target = (row.get(12)?, row.get(13)?);
         let responses = responses.get(&target).map_or(&[][..], Vec::as_slice);
         let text: String = row.get(2)?;
         let poll: Option<String> = row.get(14)?;
@@ -783,7 +783,7 @@ pub fn messages(
                 .transpose()?,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())
-                .map(|poll| responses::count(&text, poll, responses)),
+                .map(|poll| responses::count(poll, responses)),
             text,
         })
     })?;

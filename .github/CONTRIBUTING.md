@@ -169,7 +169,7 @@ days or when it restarts.
 | Servers are authenticated by their onion address, calls by the certificate in the offer | There is no authority to trust |
 | One safety number for a whole group, a SHA-512 hash over all keys, their names and which of them belong to one person | The admin tells every member who the others are, so all have to see the same list |
 | Members tell each other this number about once a day | An admin who shows different lists is noticed without anybody comparing |
-| Votes contain a hash of the poll | Its author could show everybody the options in another order |
+| Replies, reactions and votes contain a hash of their message | Its author could show everybody another message under the same identifier |
 | Invites are plain text without a scheme | Another app could register for the scheme and catch them |
 | Only the first device adds and removes others, and contacts are told | A stolen second device cannot take over the account |
 
@@ -240,6 +240,7 @@ technical:
 | [`core/src/content.rs`](../core/src/content.rs) | Every kind of message |
 | [`core/src/groups.rs`](../core/src/groups.rs), [`devices.rs`](../core/src/devices.rs) | Members, introductions, linked devices |
 | [`core/src/responses.rs`](../core/src/responses.rs) | Reactions and votes |
+| [`core/src/deletions.rs`](../core/src/deletions.rs) | Deleting single messages |
 | [`core/src/call.rs`](../core/src/call.rs) | Offers, the onion service of a call and its packets |
 | [`core/src/moat.rs`](../core/src/moat.rs) | How the app gets bridges |
 | [`core/src/schema.sql`](../core/src/schema.sql) | The database |

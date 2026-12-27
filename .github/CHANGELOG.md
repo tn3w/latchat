@@ -5,6 +5,14 @@ What changes for the people who use latchat. Versions follow
 
 ## Unreleased
 
+- Security:
+  - Removing a stolen device also reaches contacts you met in a group first
+  - Members of a group who are not your contacts can no longer find out at once whether
+    you are online
+  - Replies and reactions only appear below the message they were written for
+  - Callers cannot cover the app by calling and hanging up again and again
+  - Photos and videos of unknown type lose their location too
+  - A manipulated audio file no longer closes the app
 - Going back is fast and keeps the place in chats, also with the gesture
 - Search all messages on the phone
 - Delete single messages, your own ones for everybody

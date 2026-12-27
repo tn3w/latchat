@@ -24,8 +24,9 @@ use crate::{
 };
 
 const MAX_OFFER_AGE: u64 = 2 * 60 * 1000;
-// Without a pause, a caller could keep the call screen in front of the app.
+// Without pauses, a caller could keep the call screen in front of the app.
 const DECLINED_PAUSE: Duration = Duration::from_secs(60);
+const MISSED_PAUSE: Duration = Duration::from_secs(15);
 const RING_TIMEOUT: Duration = Duration::from_secs(90);
 const REDIAL_DELAY: Duration = Duration::from_secs(1);
 const VOICE_INTERVAL: Duration = Duration::from_millis(60);
@@ -71,10 +72,10 @@ impl Core {
             .expect("no code panics while it holds the host")
     }
 
-    fn declined_calls(&self) -> MutexGuard<'_, HashMap<i64, Instant>> {
-        self.declined_calls
+    fn call_pauses(&self) -> MutexGuard<'_, HashMap<i64, Instant>> {
+        self.call_pauses
             .lock()
-            .expect("no code panics while it holds the declined calls")
+            .expect("no code panics while it holds the pauses")
     }
 
     pub fn is_talking(&self) -> bool {
@@ -140,17 +141,10 @@ impl Core {
     }
 
     pub fn end_call(&self) {
-        let current = self
-            .call()
-            .as_ref()
-            .map(|call| (call.id, call.status.conversation, call.incoming.is_some()));
-        let Some((id, conversation, is_declined)) = current else {
-            return;
-        };
-        if is_declined {
-            self.declined_calls().insert(conversation, Instant::now());
+        let current = self.call().as_ref().map(|call| call.id);
+        if let Some(id) = current {
+            self.finish_call(id, true);
         }
-        self.finish_call(id, true);
     }
 
     pub fn send_media(&self, media: Media) -> bool {
@@ -166,11 +160,11 @@ impl Core {
         offer: CallOffer,
         is_trusted: bool,
     ) {
-        let is_declined = self
-            .declined_calls()
+        let is_paused = self
+            .call_pauses()
             .get(&conversation)
-            .is_some_and(|declined_at| declined_at.elapsed() < DECLINED_PAUSE);
-        if is_declined || now().abs_diff(sent_at) > MAX_OFFER_AGE {
+            .is_some_and(|end| Instant::now() < *end);
+        if is_paused || now().abs_diff(sent_at) > MAX_OFFER_AGE {
             return;
         }
 
@@ -303,6 +297,15 @@ impl Core {
         };
         if let Some(task) = call.task {
             task.abort();
+        }
+        if call.incoming.is_some() {
+            let pause = if tells_contact {
+                DECLINED_PAUSE
+            } else {
+                MISSED_PAUSE
+            };
+            let end = Instant::now() + pause;
+            self.call_pauses().insert(call.status.conversation, end);
         }
         if tells_contact {
             let _ = self.tell(call.status.conversation, &Content::EndCall { call: id });

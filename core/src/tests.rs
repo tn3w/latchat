@@ -1797,10 +1797,8 @@ async fn only_the_writer_deletes_a_message_for_everybody() {
 
     let forged = Content::Delete {
         conversation: trip.alice.group_identifier(trip.alices),
-        target: Target {
-            author: trip.bob.identity(),
-            message: trip.alice.identifier_of("Oops"),
-        },
+        author: trip.bob.identity(),
+        message: trip.alice.identifier_of("Oops"),
     };
     let to_carol = trip.alice.contact_with(&trip.carol).id;
     trip.alice
@@ -1851,10 +1849,8 @@ async fn deletions_reach_all_devices_and_overtake_their_message() {
 
     let early = Content::Delete {
         conversation: None,
-        target: Target {
-            author: alice.identity(),
-            message: [4; 16],
-        },
+        author: alice.identity(),
+        message: [4; 16],
     };
     let send = |identifier, content: &Content| {
         let work = |connection: &rusqlite::Connection| {
@@ -1886,8 +1882,11 @@ async fn reactions_reach_all_devices_and_wait_for_their_message() {
 
     let early = Content::Response {
         conversation: None,
-        author: alice.identity(),
-        message: [4; 16],
+        target: Target {
+            author: alice.identity(),
+            message: [4; 16],
+            fingerprint: crate::responses::fingerprint("Hello", None, None).unwrap(),
+        },
         answer: Answer::Reaction(Some("🔥".into())),
     };
     bob.app.core.tell(to_alice, &early).unwrap();
@@ -2161,7 +2160,7 @@ async fn early_messages_expire_and_cannot_fill_the_phone() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn votes_count_only_for_the_same_poll() {
+async fn answers_count_only_for_the_same_message() {
     let server = Server::start();
     let trip = trip(&server.network).await;
     let options = vec!["Yes".into(), "No".into()];
@@ -2175,25 +2174,38 @@ async fn votes_count_only_for_the_same_poll() {
         count(&trip.bob, polls) == 1 && count(&trip.carol, polls) == 1
     })
     .await;
-    let swapped = r#"{"options":["No","Yes"],"allows_several":false}"#;
     run_sql(
         &trip.carol,
-        &format!("UPDATE messages SET poll = '{swapped}'"),
+        "UPDATE messages SET fingerprint = zeroblob(32)",
     );
 
     let asked = trip.bob.app.messages(trip.bobs, 1).unwrap().remove(0);
     trip.bob.app.vote(asked.id, vec![0]).unwrap();
+    trip.bob.app.reply(asked.id, "Yes".into()).unwrap();
     let voters = |phone: &Phone, group| -> usize {
-        let poll = phone.app.messages(group, 1).unwrap().remove(0).poll;
+        let messages = phone.app.messages(group, 100).unwrap();
+        let poll = messages.into_iter().find_map(|message| message.poll);
         let options = poll.unwrap().options;
         options.iter().map(|option| option.voters.len()).sum()
     };
+    let replies = "SELECT count(*) FROM messages WHERE reply_author NOT NULL";
     eventually("Alice sees the vote", || {
         voters(&trip.alice, trip.alices) == 1
+            && count(&trip.alice, replies) == 1
+            && count(&trip.carol, replies) == 1
             && count(&trip.carol, "SELECT count(*) FROM responses") == 1
     })
     .await;
     assert_eq!(voters(&trip.carol, trip.carols), 0);
+    let quoted = |phone: &Phone, group| {
+        let reply = phone.app.messages(group, 1).unwrap().remove(0);
+        reply.quote.unwrap().text
+    };
+    assert_eq!(
+        quoted(&trip.alice, trip.alices),
+        Some("Shall we go?".into())
+    );
+    assert_eq!(quoted(&trip.carol, trip.carols), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2214,4 +2226,121 @@ async fn strangers_disappear_after_the_group_is_left() {
     sleep(Duration::from_millis(300)).await;
     let waiting = format!("SELECT count(*) FROM receipts WHERE contact = {bob}");
     assert_eq!(count(&trip.carol, &waiting), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_also_leaves_chats_with_members_of_a_group() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    introduce(&trip.bob, &trip.carol).await;
+    let tablet = trip.bob.link(&server.network).await;
+    let identity = hex(&tablet.identity());
+    let channels = format!(
+        "SELECT count(*) FROM contacts JOIN conversations ON conversations.id = conversation
+         WHERE hex(identity) = '{identity}' AND state = 'connected' AND NOT is_hidden"
+    );
+    let memberships =
+        format!("SELECT count(*) FROM members WHERE hex(identity) = '{identity}'");
+    eventually("the others know the tablet", || {
+        count(&trip.carol, &channels) > 0
+            && count(&trip.carol, &memberships) == 1
+            && count(&trip.alice, &memberships) == 1
+            && tablet.conversation("Carol").is_some()
+    })
+    .await;
+
+    let removed = trip.bob.app.devices().unwrap().remove(0).id;
+    trip.bob.app.remove_device(removed).unwrap();
+    eventually("nobody knows the tablet any more", || {
+        [&trip.alice, &trip.carol]
+            .iter()
+            .all(|phone| count(phone, &channels) == 0 && count(phone, &memberships) == 0)
+    })
+    .await;
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_in_a_group_cannot_introduce_devices() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let device = Phone::new("Device");
+    let endorsement = device
+        .app
+        .read(|connection| crate::signal::endorse(connection, &trip.bob.identity()))
+        .unwrap();
+    let standing = Standing {
+        is_primary: false,
+        endorsement: Some(endorsement),
+    };
+    let joining = introduction("Bob", device.identity(), standing);
+    let known = "SELECT count(*) FROM contacts";
+    let before = [count(&trip.alice, known), count(&trip.carol, known)];
+
+    for other in [&trip.alice, &trip.carol] {
+        let id = trip.bob.contact_with(other).id;
+        let content = Content::JoinDevice(joining.clone());
+        trip.bob
+            .app
+            .change(|connection| crate::outbox::send(connection, id, content))
+            .unwrap();
+    }
+    eventually("a contact accepts the device", || {
+        count(&trip.alice, known) == before[0] + 1 && trip.bob.is_settled()
+    })
+    .await;
+    assert_eq!(count(&trip.carol, known), before[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_forwards_an_introduction_only_once() {
+    let server = Server::start();
+    let trip = trip(&server.network).await;
+    let again = Content::Introduction {
+        group: trip.bob.group_identifier(trip.bobs).unwrap(),
+        to: trip.carol.identity(),
+        secret: [1; 32],
+        server: DEFAULT_SERVER.into(),
+    };
+    let sequence = |to: &Phone| {
+        let id = trip.alice.contact_with(to).id;
+        count(
+            &trip.alice,
+            &format!("SELECT sequence FROM contacts WHERE id = {id}"),
+        )
+    };
+    let to_alice = trip.bob.contact_with(&trip.alice).id;
+    let introduce = |content| {
+        trip.bob
+            .app
+            .change(|connection| crate::outbox::send(connection, to_alice, content))
+            .unwrap();
+    };
+    introduce(again.clone());
+    eventually("everything is received", || {
+        trip.bob.is_settled() && trip.alice.is_settled() && trip.carol.is_settled()
+    })
+    .await;
+    let before = sequence(&trip.carol);
+    introduce(again);
+    eventually("the repetition is received", || trip.bob.is_settled()).await;
+    assert!(sequence(&trip.carol) <= before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_who_hangs_up_cannot_ring_again_at_once() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+
+    alice.app.start_call(to_bob, false).await.unwrap();
+    eventually("Bob's phone rings", || bob.call_state().is_some()).await;
+    alice.app.end_call();
+    eventually("Bob's phone stops ringing", || bob.call_state().is_none()).await;
+
+    alice.app.start_call(to_bob, false).await.unwrap();
+    eventually("the offer arrives", || alice.is_settled()).await;
+    assert_eq!(bob.call_state(), None);
 }

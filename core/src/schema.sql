@@ -78,12 +78,22 @@ CREATE TABLE members (
     PRIMARY KEY (group_id, identity)
 );
 
+-- The admin forwards each one only once, or it would show when the phone is online.
+CREATE TABLE introductions (
+    group_id INTEGER NOT NULL REFERENCES groups ON DELETE CASCADE,
+    sender BLOB NOT NULL,
+    recipient BLOB NOT NULL,
+    PRIMARY KEY (group_id, sender, recipient)
+);
+
 CREATE TRIGGER member_added AFTER INSERT ON members BEGIN
     UPDATE conversations SET is_verified = 0 WHERE id = NEW.group_id;
 END;
 
 CREATE TRIGGER member_removed AFTER DELETE ON members BEGIN
     UPDATE conversations SET is_verified = 0 WHERE id = OLD.group_id;
+    DELETE FROM introductions WHERE group_id = OLD.group_id
+        AND OLD.identity IN (sender, recipient);
 END;
 
 CREATE TABLE messages (
@@ -98,6 +108,8 @@ CREATE TABLE messages (
     poll TEXT,
     reply_author BLOB,
     reply_message BLOB,
+    reply_fingerprint BLOB,
+    fingerprint BLOB,
     notice TEXT,
     sent_at INTEGER NOT NULL,
     is_read INTEGER NOT NULL,
@@ -118,6 +130,7 @@ CREATE TABLE responses (
     conversation INTEGER NOT NULL REFERENCES conversations ON DELETE CASCADE,
     author BLOB NOT NULL,
     message BLOB NOT NULL,
+    fingerprint BLOB NOT NULL,
     person BLOB NOT NULL,
     is_vote INTEGER NOT NULL,
     name TEXT,

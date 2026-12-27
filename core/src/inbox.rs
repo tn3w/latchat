@@ -243,10 +243,10 @@ fn require_limits(content: &Content) -> Result<()> {
                     .is_none_or(|target| is_identity(&target.author))
                 && is_timer(*timer)
         }
-        Content::Response { author, answer, .. } => {
-            is_identity(author) && responses::is_valid(answer)
+        Content::Response { target, answer, .. } => {
+            is_identity(&target.author) && responses::is_valid(answer)
         }
-        Content::Delete { target, .. } => is_identity(&target.author),
+        Content::Delete { author, .. } => is_identity(author),
         Content::Timer { seconds, .. } => is_timer(*seconds),
         Content::GroupNumber { number, .. } => number.len() <= MAX_NUMBER_LENGTH,
         Content::InviteContact {
@@ -429,15 +429,10 @@ fn apply(
         }
         Content::Response {
             conversation,
-            author,
-            message: identifier,
+            target,
             answer,
         } => {
             let conversation = locate(connection, &contact, conversation)?;
-            let target = Target {
-                author,
-                message: identifier,
-            };
             let sender = (!contact.is_own_device()).then_some(&contact);
             let sent_at = message.sent_at.min(now());
             responses::store(
@@ -451,10 +446,11 @@ fn apply(
         }
         Content::Delete {
             conversation,
-            target,
+            author,
+            message: identifier,
         } => {
             let conversation = locate(connection, &contact, conversation)?;
-            deletions::receive(connection, &contact, conversation, &target)?;
+            deletions::receive(connection, &contact, conversation, &author, identifier)?;
         }
         Content::Read {
             conversation,
@@ -680,11 +676,9 @@ fn store(
         options: poll.options.iter().map(|text| clean_name(text)).collect(),
         ..poll
     });
-    let target = Target {
-        author: sender.identity.clone().ok_or(Error::NotConnected)?,
-        message: received.identifier,
-    };
-    if deletions::is_deleted(connection, received.conversation, &target)? {
+    let author = sender.identity.as_ref().ok_or(Error::NotConnected)?;
+    let (id, identifier) = (received.conversation, received.identifier);
+    if deletions::is_deleted(connection, id, author, identifier)? {
         return Ok(None);
     }
     let sender_name = groups::name_of(connection, received.conversation, sender)?;
@@ -693,7 +687,7 @@ fn store(
         &NewMessage {
             conversation: received.conversation,
             identifier: received.identifier,
-            author: &target.author,
+            author,
             sender: (!is_own).then_some(&sender_name),
             text: &text,
             mime: received.file.as_ref().map(recognized_type),

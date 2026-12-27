@@ -174,6 +174,12 @@ pub fn join_device(
     device: &Introduction,
 ) -> Result<()> {
     let conversation = sender.conversation;
+    // The answer of the new connection would show strangers that the phone is online.
+    if let Some(id) = conversation
+        && shared_conversation(connection, id)?.is_hidden
+    {
+        return Err(Error::InvalidMessage);
+    }
     let introducer = sender.identity.as_ref().ok_or(Error::NotConnected)?;
     let endorsement = device.standing.endorsement.as_ref();
     let endorsement = endorsement.ok_or(Error::InvalidMessage)?;
@@ -291,8 +297,9 @@ pub fn remove(connection: &Connection, id: i64) -> Result<()> {
         identity: identity.clone(),
     };
     send_to_devices(connection, None, rand::random(), &content)?;
-    let statement = "SELECT min(id) FROM contacts
-         WHERE state = 'connected' AND conversation IS NOT NULL GROUP BY identity";
+    // A contact removes the device only from the chat in which the message arrives.
+    let statement = "SELECT id FROM contacts
+         WHERE state = 'connected' AND conversation IS NOT NULL";
     let others: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
     for contact in others {
         send(connection, contact, content.clone())?;
@@ -318,12 +325,15 @@ pub fn receive_removal(
     if sender.is_own_device() && identity == own {
         return Ok(true);
     }
-    connection.execute(
-        "DELETE FROM members WHERE identity = ?1 AND EXISTS
+    let statement = "DELETE FROM members WHERE identity = ?1 AND EXISTS
          (SELECT 1 FROM members AS other WHERE other.group_id = members.group_id
-          AND other.person = members.person AND other.identity = ?2)",
-        params![identity, sender.identity],
-    )?;
+          AND other.person = members.person AND other.identity = ?2)
+         RETURNING group_id";
+    let values = params![identity, sender.identity];
+    let left: Vec<i64> = query_all(connection, statement, values, |row| row.get(0))?;
+    for group in left {
+        groups::announce_if_led(connection, group)?;
+    }
     let removed = connection.execute(
         "DELETE FROM contacts WHERE conversation IS ? AND identity = ? AND id != ?",
         params![sender.conversation, identity, sender.id],

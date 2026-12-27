@@ -98,8 +98,13 @@ fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) ->
     val action = rememberAction()
     // All messages at once could fill the memory if a contact sends very many.
     var count by rememberSaveable { mutableIntStateOf(startAt + PAGE_SIZE) }
-    val messages by observe<List<StoredMessage>?>(null, id, count) {
+    val loaded by observe<List<StoredMessage>?>(null, id, count) {
         it.messages(id, count.toUInt())
+    }
+    // Some can have expired while another screen was open.
+    val now = System.currentTimeMillis()
+    val messages = loaded?.filter { message ->
+        message.expiresAt?.let { it > now } ?: true
     }
     val conversation by observeConversation(id)
 
@@ -118,7 +123,7 @@ fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) ->
         shownNewest = newest
         if (isFirst) list.scrollToItem(startAt) else list.animateScrollToItem(0)
     }
-    val isAtOldest = !list.canScrollForward && messages?.size == count
+    val isAtOldest = !list.canScrollForward && loaded?.size == count
     LaunchedEffect(isAtOldest) { if (isAtOldest) count += PAGE_SIZE }
 
     var repliedId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -285,7 +290,8 @@ private fun MessageField(
 @Composable
 private fun ReplyBar(message: StoredMessage, onCancel: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        QuotedMessage(message.sender, message.text, Modifier.weight(1f))
+        val sender = message.sender ?: stringResource(R.string.you)
+        QuotedMessage(sender, message.text, Modifier.weight(1f))
         ActionIcon(Icons.Default.Close, R.string.cancel, onCancel)
     }
 }
@@ -299,11 +305,13 @@ private fun QuotedMessage(sender: String?, text: String, modifier: Modifier) {
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column(Modifier.padding(8.dp)) {
-            Text(
-                sender ?: stringResource(R.string.you),
-                color = MaterialTheme.colorScheme.primary,
-                style = MaterialTheme.typography.labelMedium,
-            )
+            sender?.let {
+                Text(
+                    it,
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
             Text(
                 if (isVoice) stringResource(R.string.voice_message) else text,
                 maxLines = 2,
@@ -470,8 +478,12 @@ private fun Bubble(message: StoredMessage, sender: String?, onReply: (() -> Unit
                     )
                 }
                 message.quote?.let {
-                    val text = it.text ?: stringResource(R.string.message_gone)
-                    QuotedMessage(it.sender, text, Modifier.padding(vertical = 4.dp))
+                    val name = it.sender ?: stringResource(R.string.you)
+                    QuotedMessage(
+                        name.takeIf { _ -> it.text != null },
+                        it.text ?: stringResource(R.string.message_gone),
+                        Modifier.padding(vertical = 4.dp),
+                    )
                 }
                 if (message.mime == null) {
                     SelectionContainer { Text(message.text) }

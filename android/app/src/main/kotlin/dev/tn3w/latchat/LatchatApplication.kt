@@ -169,8 +169,10 @@ class LatchatApplication :
             locksAfterCall = false
             lock()
         }
+        // Callers could otherwise cover the app by hanging up again and again.
+        val wasRinging = call.value?.state == CallState.INCOMING
         call.value = status.takeIf { it.state != CallState.ENDED }
-        endedCall.value = status.takeIf { it.state == CallState.ENDED }
+        endedCall.value = status.takeIf { it.state == CallState.ENDED && !wasRinging }
         notifications.showCall(status, core.settings())
         scope.launch {
             delay(2.seconds)

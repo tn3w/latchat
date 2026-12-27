@@ -7,9 +7,11 @@ package dev.tn3w.latchat
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+import android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO
 import android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
 import android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
 import android.media.MediaRecorder
@@ -67,7 +69,7 @@ suspend fun Context.readAttachment(uri: Uri): AttachmentFile? = try {
 
 // Encoding again removes the location and other metadata.
 private suspend fun Context.reencode(uri: Uri): AttachmentFile? {
-    val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+    val mime = typeOf(uri)
     if (mime.startsWith("image/")) {
         return AttachmentFile("picture.jpg", "image/jpeg", reencodePicture(uri))
     }
@@ -84,6 +86,27 @@ private suspend fun Context.reencode(uri: Uri): AttachmentFile? {
     val audio = reencodeMedia(uri, isVideo = false) ?: return null
     val name = File(fileName(uri)).nameWithoutExtension
     return AttachmentFile("$name.m4a", "audio/mp4", audio)
+}
+
+// Apps do not always know what they share, but its location must be removed anyway.
+private fun Context.typeOf(uri: Uri): String {
+    val claimed = contentResolver.getType(uri) ?: "application/octet-stream"
+    if (claimed.substringBefore('/') in setOf("image", "video", "audio")) return claimed
+
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, options)
+    }
+    return options.outMimeType ?: if (hasVideo(uri)) "video/mp4" else claimed
+}
+
+private fun Context.hasVideo(uri: Uri): Boolean = try {
+    MediaMetadataRetriever().use {
+        it.setDataSource(this, uri)
+        it.extractMetadata(METADATA_KEY_HAS_VIDEO) != null
+    }
+} catch (_: RuntimeException) {
+    false
 }
 
 private fun InputStream.readUntil(limit: Int): ByteArray {

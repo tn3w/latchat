@@ -490,6 +490,14 @@ pub fn forward_introduction(
     if !are_members {
         return Ok(());
     }
+    let is_new = connection.execute(
+        "INSERT OR IGNORE INTO introductions (group_id, sender, recipient)
+         VALUES (?, ?, ?)",
+        params![group.id, from, to],
+    )? == 1;
+    if !is_new {
+        return Ok(());
+    }
     let introduced = Content::Introduced {
         group: identifier,
         from,
@@ -561,8 +569,12 @@ pub fn receive_leave(
         return Ok(());
     }
     remove_person(connection, group.id, sender.id)?;
-    if group.admin.is_none() {
-        announce(connection, group.id)?;
+    announce_if_led(connection, group.id)
+}
+
+pub fn announce_if_led(connection: &Connection, id: i64) -> Result<()> {
+    if get(connection, id)?.is_some_and(|group| group.admin.is_none()) {
+        announce(connection, id)?;
     }
     Ok(())
 }
