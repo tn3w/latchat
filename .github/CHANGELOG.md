@@ -7,7 +7,7 @@ What changes for the people who use latchat. Versions follow
 
 - Going back is fast and keeps the place in chats, also with the gesture
 - An invite that nobody has opened yet can be shown again from the list of chats
-- A woven logo, and pictures on empty screens
+- The app is called LatChat, with a woven logo and pictures on empty screens
 
 ## 0.1.0 - 2026-12-27
 

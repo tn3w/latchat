@@ -51,8 +51,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -222,15 +220,13 @@ fun Illustration(picture: Int, text: String) {
 
 @Composable
 fun Logo(style: TextStyle = LocalTextStyle.current) {
-    val name = stringResource(R.string.app_name)
     val height = with(LocalDensity.current) { style.fontSize.toDp() * 1.3f }
     Row(
-        Modifier.clearAndSetSemantics { contentDescription = name },
-        Arrangement.spacedBy(height / 5),
-        Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(height / 5),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(painterResource(R.drawable.logo), null, Modifier.size(height))
-        Text(stringResource(R.string.logo_text), style = style)
+        Text(stringResource(R.string.app_name), style = style)
     }
 }
 
