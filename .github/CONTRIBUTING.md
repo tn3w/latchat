@@ -223,6 +223,9 @@ technical:
   is lost then, but new messages wait until there is room.
 - The identity keys of Signal are classical, as in Signal itself. So are the circuits of
   Tor, but they carry only post-quantum encrypted content.
+- A second device can introduce devices of contacts, and these are not signed. Whoever
+  stole one could add a device of their own to a chat, which stays there after the stolen
+  one is removed. The app shows that a device was added, and the chat is no longer verified.
 
 ## Where to find things
 

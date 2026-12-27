@@ -245,9 +245,12 @@ fn require_limits(content: &Content) -> Result<()> {
         Content::Timer { seconds, .. } => is_timer(*seconds),
         Content::GroupNumber { number, .. } => number.len() <= MAX_NUMBER_LENGTH,
         Content::InviteContact {
-            conversation: Some(conversation),
-            ..
-        } => is_timer(conversation.timer),
+            conversation,
+            contact,
+        } => {
+            let timer = conversation.as_ref().map_or(0, |shared| shared.timer);
+            is_identity(&contact.identity) && is_timer(timer)
+        }
         Content::Receipt { hashes, .. } => hashes.len() <= MAX_ENTRIES,
         Content::Read { messages, .. } => messages.len() <= MAX_ENTRIES,
         Content::Group { members, timer, .. } => {
@@ -521,6 +524,7 @@ fn apply(
             conversation,
             contact: introduced,
         } => {
+            tor::parse_address(&introduced.server)?;
             devices::invite_contact(
                 connection,
                 &contact,

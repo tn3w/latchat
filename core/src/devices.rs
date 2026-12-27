@@ -26,12 +26,16 @@ pub fn follow_primary(connection: &Connection, identity: &[u8]) -> Result<()> {
     store_setting(connection, PRIMARY, identity)
 }
 
-fn has_primary(connection: &Connection, conversation: Option<i64>) -> Result<bool> {
+fn find_primary(
+    connection: &Connection,
+    conversation: Option<i64>,
+) -> Result<Option<Vec<u8>>> {
     if conversation.is_none() && is_primary(connection)? {
-        return Ok(true);
+        return Ok(Some(own_identity(connection)?));
     }
     let devices = all_devices(connection, conversation)?;
-    Ok(devices.iter().any(|device| device.is_primary))
+    let primary = devices.into_iter().find(|device| device.is_primary);
+    Ok(primary.and_then(|device| device.identity))
 }
 
 pub fn own_standing(connection: &Connection, contact: &Contact) -> Result<Standing> {
@@ -50,7 +54,10 @@ pub fn accept_standing(
     contact: &mut Contact,
     standing: Standing,
 ) -> Result<()> {
-    if standing.is_primary && !has_primary(connection, contact.conversation)? {
+    let primary = find_primary(connection, contact.conversation)?;
+    // Two devices can have several channels. If only one that never connects counted, the
+    // first device could not remove a stolen one.
+    if standing.is_primary && (primary.is_none() || primary == contact.identity) {
         contact.is_primary = true;
     }
     let Some(endorsement) = standing.endorsement.filter(|_| contact.is_own_device())
@@ -172,7 +179,7 @@ pub fn join_device(
     let endorsement = endorsement.ok_or(Error::InvalidMessage)?;
     // The device itself signed this, so nobody can claim the device of a stranger.
     let is_agreed = is_endorsed(introducer, &device.identity, endorsement)?;
-    let has_primary = has_primary(connection, conversation)?;
+    let has_primary = find_primary(connection, conversation)?.is_some();
     let known = all_devices(connection, conversation)?;
     let states = states_of(&known, &device.identity);
     // Whoever is known already was introduced by somebody who may do that.
@@ -238,6 +245,9 @@ pub fn invite_contact(
     if !can_add(&states, ContactState::Joining, invites) {
         return Ok(());
     }
+    if known.len() >= MAX_DEVICES {
+        return Err(Error::TooLarge);
+    }
     groups::invite(
         connection,
         &NewContact {
@@ -249,7 +259,7 @@ pub fn invite_contact(
             identity: Some(&introduced.identity),
             is_synced: true,
             is_primary: introduced.standing.is_primary
-                && !has_primary(connection, conversation)?,
+                && find_primary(connection, conversation)?.is_none(),
         },
     )?;
     Ok(())

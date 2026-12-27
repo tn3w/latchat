@@ -820,6 +820,57 @@ async fn one_of_two_devices_that_wait_for_each_other_sends_the_invite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn every_channel_of_a_first_device_counts_as_the_first_device() {
+    let server = Server::start();
+    let (alice, bob, _, _) = friends(&server.network).await;
+    let first_channel = alice.contact_with(&bob);
+    assert!(first_channel.is_primary);
+
+    let mallory = Phone::new("Mallory");
+    for (identity, expected) in [(bob.identity(), true), (mallory.identity(), false)] {
+        let mut channel = Contact {
+            identity: Some(identity),
+            is_primary: false,
+            ..first_channel.clone()
+        };
+        let standing = Standing {
+            is_primary: true,
+            endorsement: None,
+        };
+        let accepted = alice.app.read(|connection| {
+            crate::devices::accept_standing(connection, &mut channel, standing)
+        });
+        accepted.unwrap();
+        assert_eq!(channel.is_primary, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_device_removes_another_that_started_the_chat() {
+    let server = Server::start();
+    let network = &server.network;
+    let (alice, bob) = (
+        Phone::online("Alice", network),
+        Phone::online("Bob", network),
+    );
+    let alices_tablet = alice.link(network).await;
+    let bobs_tablet = bob.link(network).await;
+    introduce(&alices_tablet, &bobs_tablet).await;
+    eventually("every device knows every other", || {
+        let phones = [&alice, &alices_tablet, &bob, &bobs_tablet];
+        phones.iter().all(|phone| phone.contact_devices() == 2)
+    })
+    .await;
+
+    let device = alice.app.devices().unwrap()[0].id;
+    alice.app.remove_device(device).unwrap();
+    eventually("both devices of bob forget the tablet", || {
+        bob.contact_devices() == 1 && bobs_tablet.contact_devices() == 1
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removed_device_loses_everything() {
     let server = Server::start();
     let network = &server.network;
@@ -1249,6 +1300,47 @@ async fn a_second_device_cannot_add_devices_to_the_account() {
         .read(|connection| crate::database::all_devices(connection, None));
     assert_eq!(devices.unwrap().len(), 1);
     assert_eq!(alice.app.name().unwrap(), "Alice");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn introductions_of_a_second_device_are_checked() {
+    let server = Server::start();
+    let (alice, _bob, to_bob, _) = friends(&server.network).await;
+    let tablet = alice.link(&server.network).await;
+    let to_alice = tablet.contact_with(&alice).id;
+    let conversation = alice
+        .app
+        .read(|connection| crate::database::shared_conversation(connection, to_bob))
+        .unwrap();
+
+    let introduce = |identity: Vec<u8>, server: &str| {
+        let introduced = Content::InviteContact {
+            conversation: Some(conversation.clone()),
+            contact: Introduction {
+                server: server.into(),
+                ..introduction("Bob", identity, Standing::default())
+            },
+        };
+        tablet
+            .app
+            .read(|connection| crate::outbox::send(connection, to_alice, introduced))
+            .unwrap();
+    };
+    let entries = format!("SELECT count(*) FROM contacts WHERE conversation = {to_bob}");
+    let known = || count(&alice, &entries);
+    eventually("the tablet is introduced", || tablet.is_settled()).await;
+    let before = known();
+
+    introduce(vec![5; 33], "example.com");
+    introduce(vec![5; 1000], DEFAULT_SERVER);
+    eventually("the messages arrive", || tablet.is_settled()).await;
+    assert_eq!(known(), before);
+
+    for number in 0..12 {
+        introduce([vec![5; 32], vec![number]].concat(), DEFAULT_SERVER);
+    }
+    eventually("the messages arrive", || tablet.is_settled()).await;
+    assert_eq!(known(), 10);
 }
 
 #[tokio::test(flavor = "multi_thread")]

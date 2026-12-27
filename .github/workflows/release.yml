@@ -56,7 +56,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned
-          path: android/fdroid
+          # Apart from the configuration, which tampered files could otherwise replace.
+          path: unsigned
       - run: >
           apt-get update && apt-get install -y --no-install-recommends
           apksigner fdroidserver imagemagick librsvg2-bin
@@ -90,7 +91,8 @@ jobs:
           chmod 600 release.jks fdroid.keystore
           apk=repo/latchat-${GITHUB_REF_NAME#v}.apk
           apksigner sign --ks release.jks --ks-pass env:KEYSTORE_PASSWORD \
-            --v4-signing-enabled false --out "$apk" app-release-unsigned.apk
+            --v4-signing-enabled false --out "$apk" \
+            ../../unsigned/app-release-unsigned.apk
           fdroid update
           mkdir dist
           cp "$apk" dist/latchat.apk
