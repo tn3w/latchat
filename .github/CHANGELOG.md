@@ -23,6 +23,8 @@ What changes for the people who use latchat. Versions follow
 - Texts of new members arrive even if they are faster than the news about the member
 - Going back is fast and keeps the place in chats, also with the gesture
 - Search all messages on the phone
+- Open links in messages. The app first shows where they really lead and warns that the
+  website can see your IP address
 - Mute single chats and groups
 - Pin chats to the top of the list
 - Texts you have not sent yet stay in their chat when you leave it

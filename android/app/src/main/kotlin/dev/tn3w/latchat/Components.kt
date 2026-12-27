@@ -3,6 +3,11 @@
 
 package dev.tn3w.latchat
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,9 +21,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -33,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,22 +50,38 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.net.toUri
+import java.net.IDN
+
+// Without backslashes and invisible characters, which can hide where a link leads.
+private val LINK = Regex(
+    """https?://[^\s\\\p{Cf}]*[^\s\\\p{Cf}.,;:!?'")\]]""",
+    RegexOption.IGNORE_CASE,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -295,4 +319,92 @@ fun ProtectDialog() {
     // A dialog has a window of its own, which does not inherit the protection.
     val window = (LocalView.current.parent as? DialogWindowProvider)?.window
     SideEffect { window?.protect() }
+}
+
+@Composable
+fun LinkedText(text: String) {
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    val linked = remember(text) {
+        val styles = TextLinkStyles(SpanStyle(textDecoration = TextDecoration.Underline))
+        buildAnnotatedString {
+            append(text)
+            for (link in LINK.findAll(text)) {
+                val open = LinkAnnotation.Clickable(link.value, styles) {
+                    opened = link.value
+                }
+                addLink(open, link.range.first, link.range.last + 1)
+            }
+        }
+    }
+
+    SelectionContainer { Text(linked) }
+    opened?.let { link -> LinkQuestion(link) { opened = null } }
+}
+
+@Composable
+private fun LinkQuestion(link: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val address = link.toUri().normalizeScheme()
+    // The host as the browser uses it, because letters of other scripts can look the same.
+    val host = try {
+        IDN.toASCII(address.host.orEmpty())
+    } catch (_: IllegalArgumentException) {
+        address.host.orEmpty()
+    }
+
+    Question(
+        onDismiss = onDismiss,
+        title = R.string.open_link,
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                Arrangement.spacedBy(12.dp),
+            ) {
+                Text(host, style = MaterialTheme.typography.titleMedium)
+                Text(link)
+                Warning(R.string.identity_warning, R.string.identity_warning_hint)
+            }
+        },
+        answer = {
+            TextButton({
+                onDismiss()
+                context.open(address)
+            }) {
+                val color = MaterialTheme.colorScheme.error
+                Text(stringResource(R.string.open_without_tor), color = color)
+            }
+            Button({
+                onDismiss()
+                context.copy(link, isSecret = false)
+            }) {
+                Text(stringResource(R.string.copy_link))
+            }
+        },
+    )
+}
+
+@Composable
+private fun Warning(title: Int, text: Int) {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.errorContainer, shape = MaterialTheme.shapes.medium) {
+        Row(Modifier.padding(12.dp), Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Default.Warning, null, tint = colors.error)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    stringResource(title),
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(stringResource(text))
+            }
+        }
+    }
+}
+
+private fun Context.open(address: Uri) {
+    try {
+        startActivity(Intent(Intent.ACTION_VIEW, address))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(this, R.string.no_browser, Toast.LENGTH_LONG).show()
+    }
 }

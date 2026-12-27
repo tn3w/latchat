@@ -186,7 +186,7 @@ fun SharedCode(text: String, isSecret: Boolean, isCopyable: Boolean = true) {
     }
 }
 
-private fun Context.copy(text: String, isSecret: Boolean) {
+fun Context.copy(text: String, isSecret: Boolean) {
     val clip = ClipData.newPlainText("latchat", text)
     clip.description.extras = PersistableBundle().apply {
         putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, isSecret)

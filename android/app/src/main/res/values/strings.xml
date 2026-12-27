@@ -37,6 +37,7 @@
     <string name="connection_channel">Connection</string>
     <string name="copied">Copied</string>
     <string name="copy">Copy</string>
+    <string name="copy_link">Copy link</string>
     <string name="create_group">Create group</string>
     <string name="create_invite">Create an invite</string>
     <string name="decline">Decline</string>
@@ -73,6 +74,8 @@
     <string name="hang_up">Hang up</string>
     <string name="hidden_service">Hidden service on this phone</string>
     <string name="hidden_service_explanation">With only hidden services, no server is involved: contacts deliver straight to this phone. Both phones have to be online at the same time.</string>
+    <string name="identity_warning">This can reveal who you are</string>
+    <string name="identity_warning_hint">Your browser does not use the Tor connection of LatChat. The website sees your IP address, which can lead to you, and the sender of the link may run that website. To stay hidden, copy the link and open it in Tor Browser.</string>
     <string name="immediately">Immediately</string>
     <string name="invite_explanation">Each invite works once and for 7 days. Show it in person, or send it over a channel you trust: whoever opens it first becomes your contact.</string>
     <string name="invite_somebody">Invite somebody</string>
@@ -121,6 +124,7 @@
     <string name="new_password">New password</string>
     <string name="new_poll">New poll</string>
     <string name="no_answer">Not connected</string>
+    <string name="no_browser">No app on this phone opens links</string>
     <string name="no_contacts">There is nobody left to add. Invite somebody first.</string>
     <string name="no_devices">No other devices yet. Add one to use LatChat there too.</string>
     <string name="no_members">This group has no other members yet. Add somebody.</string>
@@ -136,6 +140,8 @@
     <string name="numbers_match">The numbers match</string>
     <string name="on_devices">%1$s · %2$d devices</string>
     <string name="open_invite">Open an invite</string>
+    <string name="open_link">Open this link?</string>
+    <string name="open_without_tor">Open without Tor</string>
     <string name="other_members">Has seen a different list of members for days. Compare the safety number of the group.</string>
     <string name="own_bridges">Own WebTunnel bridges (optional)</string>
     <string name="own_bridges_explanation">Leave this empty to get bridges automatically.</string>
