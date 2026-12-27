@@ -98,6 +98,8 @@ pub struct Conversation {
     pub last_at: i64,
     pub unread: u32,
     pub is_muted: bool,
+    pub is_pinned: bool,
+    pub draft: String,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -608,6 +610,16 @@ impl Latchat {
 
     pub fn set_muted(&self, conversation: i64, is_muted: bool) -> Result<()> {
         self.change(|connection| database::set_muted(connection, conversation, is_muted))
+    }
+
+    pub fn set_pinned(&self, conversation: i64, is_pinned: bool) -> Result<()> {
+        self.change(|connection| {
+            database::set_pinned(connection, conversation, is_pinned)
+        })
+    }
+
+    pub fn set_draft(&self, conversation: i64, text: String) -> Result<()> {
+        self.change(|connection| database::set_draft(connection, conversation, &text))
     }
 
     pub fn file(&self, message: i64) -> Result<Vec<u8>> {

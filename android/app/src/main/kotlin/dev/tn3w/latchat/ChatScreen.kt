@@ -130,11 +130,13 @@ fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) ->
     val isAtOldest = !list.canScrollForward && loaded?.size == count
     LaunchedEffect(isAtOldest) { if (isAtOldest) count += PAGE_SIZE }
 
-    var draft by rememberSaveable { mutableStateOf(Draft()) }
-    val target = messages?.find { it.id == draft.target }
-    val change: (Draft) -> Unit = { draft = it }
-
     val open = conversation ?: return
+    var changedDraft by rememberSaveable { mutableStateOf<Draft?>(null) }
+    val draft = changedDraft ?: Draft(open.draft)
+    val target = messages?.find { it.id == draft.target }
+    val change: (Draft) -> Unit = { changedDraft = it }
+    SaveDraft(open, if (draft.isEdit) "" else draft.text)
+
     Scaffold(
         topBar = {
             BackBar(open.title(), onBack) {
@@ -162,7 +164,7 @@ fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) ->
                     val onForward = { navigate("forward/${message.id}") }
                     Entry(message, previous, open, onForward) { new ->
                         val keepsText = !new.isEdit && !draft.isEdit
-                        draft = if (keepsText) new.copy(text = draft.text) else new
+                        change(if (keepsText) new.copy(text = draft.text) else new)
                     }
                 }
             }
@@ -175,6 +177,19 @@ data class Draft(
     val target: Long? = null,
     val isEdit: Boolean = false,
 ) : Serializable
+
+@Composable
+private fun SaveDraft(conversation: Conversation, text: String) {
+    val action = rememberAction()
+    val saved by rememberUpdatedState(conversation.draft)
+    val latest by rememberUpdatedState(text)
+    LifecycleStartEffect(conversation.id) {
+        onStopOrDispose {
+            val unsaved = latest
+            if (unsaved != saved) action { it.setDraft(conversation.id, unsaved) }
+        }
+    }
+}
 
 @Composable
 private fun MemberWarnings(group: Long, onOpen: () -> Unit) {

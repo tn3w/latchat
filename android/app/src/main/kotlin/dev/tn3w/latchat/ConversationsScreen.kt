@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.DropdownMenu
@@ -44,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -171,10 +173,15 @@ private fun Menu(navigate: (String) -> Unit) {
 @Composable
 private fun ConversationRow(conversation: Conversation, onClick: () -> Unit) {
     val icon = if (conversation.isGroup) Icons.Default.Group else Icons.Default.Person
+    val summary = if (conversation.draft.isBlank()) {
+        conversation.summary()
+    } else {
+        stringResource(R.string.draft, conversation.draft.trim())
+    }
     ListItem(
         onClick = onClick,
         supportingContent = {
-            Text(conversation.summary(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         leadingContent = { Icon(icon, null) },
         trailingContent = {
@@ -197,13 +204,17 @@ private fun ConversationRow(conversation: Conversation, onClick: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (conversation.isPinned) SmallIcon(Icons.Default.PushPin, R.string.pinned)
             if (conversation.isMuted) {
-                val muted = stringResource(R.string.muted)
-                Icon(Icons.Default.NotificationsOff, muted, Modifier.size(16.dp))
+                SmallIcon(Icons.Default.NotificationsOff, R.string.muted)
             }
         }
     }
 }
+
+@Composable
+private fun SmallIcon(icon: ImageVector, label: Int) =
+    Icon(icon, stringResource(label), Modifier.size(16.dp))
 
 private fun shortTime(time: Long): String {
     val now = System.currentTimeMillis()
