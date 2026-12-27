@@ -674,6 +674,43 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     Ok(stored == 1)
 }
 
+pub struct Edited<'a> {
+    pub conversation: i64,
+    pub author: &'a [u8],
+    pub identifier: Identifier,
+    pub version: u32,
+    pub text: &'a str,
+}
+
+pub fn edit_message(connection: &Connection, edited: &Edited) -> Result<()> {
+    let statement = "SELECT id, reply_author, reply_message, reply_fingerprint
+         FROM messages WHERE conversation = ? AND author = ? AND identifier = ?
+         AND mime IS NULL AND poll IS NULL";
+    let values = params![edited.conversation, edited.author, edited.identifier];
+    let found = connection.query_row(statement, values, |row| {
+        let author: Option<Vec<u8>> = row.get(1)?;
+        let reply_to = match author {
+            Some(author) => Some(Target {
+                author,
+                message: row.get(2)?,
+                fingerprint: row.get(3)?,
+            }),
+            None => None,
+        };
+        Ok((row.get(0)?, reply_to))
+    });
+    // An edit can overtake its message.
+    let (id, reply_to): (i64, _) = found.optional()?.ok_or(Error::UnknownConversation)?;
+    // Answers to the old text no longer match, so they never appear below the new one.
+    let fingerprint = responses::fingerprint(edited.text, None, None, reply_to.as_ref())?;
+    connection.execute(
+        "UPDATE messages SET text = ?1, fingerprint = ?2, version = ?3
+         WHERE id = ?4 AND version < ?3",
+        params![edited.text, fingerprint, edited.version, id],
+    )?;
+    Ok(())
+}
+
 pub fn store_notice(
     connection: &Connection,
     conversation: i64,
@@ -739,7 +776,8 @@ pub fn messages(
          hex(shown.author), shown.author, shown.identifier, shown.poll,
          shown.reply_author IS NOT NULL, quoted.sender, substr(quoted.text, 1, 200),
          shown.author = ?4 OR shown.author IN (SELECT identity FROM contacts
-          WHERE conversation IS NULL AND state = 'connected')
+          WHERE conversation IS NULL AND state = 'connected'),
+         shown.author = ?4, shown.version > 0
          FROM messages AS shown
          LEFT JOIN messages AS quoted ON quoted.conversation = shown.conversation
              AND quoted.author = shown.reply_author
@@ -790,7 +828,9 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
             reactions: responses::reactions(responses),
-            is_from_this_device: row.get(18)?,
+            is_deletable_for_all: row.get(18)?,
+            is_from_this_device: row.get(19)?,
+            is_edited: row.get(20)?,
             quote,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())

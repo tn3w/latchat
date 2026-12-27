@@ -59,7 +59,7 @@ fun Reactions(message: StoredMessage) {
 @Composable
 fun ReactionPicker(
     message: StoredMessage,
-    onReply: (() -> Unit)?,
+    onDraft: ((Draft) -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val action = rememberAction()
@@ -86,17 +86,23 @@ fun ReactionPicker(
             }
         },
         answer = {
-            val isForAll = message.isFromThisDevice
+            val isForAll = message.isDeletableForAll
             val question = if (isForAll) R.string.delete_own else R.string.delete_received
             QuestionButton(R.string.delete, question, R.string.delete) {
                 onDismiss()
                 action { it.deleteMessage(message.id) }
             }
-            onReply?.let {
-                LabelButton(R.string.reply) {
+            if (onDraft == null) return@Question
+            val isText = message.mime == null && message.poll == null
+            if (isText && message.isFromThisDevice) {
+                LabelButton(R.string.edit) {
                     onDismiss()
-                    it()
+                    onDraft(Draft(message.text, message.id, isEdit = true))
                 }
+            }
+            LabelButton(R.string.reply) {
+                onDismiss()
+                onDraft(Draft(target = message.id))
             }
         },
     )

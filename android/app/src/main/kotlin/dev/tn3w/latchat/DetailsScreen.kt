@@ -219,7 +219,7 @@ private fun DeleteButton(conversation: Conversation, onDeleted: () -> Unit) {
 }
 
 @Composable
-fun NewGroupScreen(onBack: () -> Unit, onInvite: () -> Unit) {
+fun NewGroupScreen(onBack: () -> Unit, onInvite: () -> Unit, onCreated: (Long) -> Unit) {
     val action = rememberAction()
     var name by rememberSaveable { mutableStateOf("") }
 
@@ -228,8 +228,8 @@ fun NewGroupScreen(onBack: () -> Unit, onInvite: () -> Unit) {
         val isNamed = name.isNotBlank()
         ContactPicker(R.string.create_group, emptySet(), onInvite, isNamed) { chosen ->
             action { core ->
-                core.createGroup(name, chosen)
-                withContext(Dispatchers.Main) { onBack() }
+                val group = core.createGroup(name, chosen)
+                withContext(Dispatchers.Main) { onCreated(group) }
             }
         }
     }

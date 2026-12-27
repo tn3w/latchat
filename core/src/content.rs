@@ -77,6 +77,12 @@ pub enum Content {
         target: Target,
         answer: Answer,
     },
+    Edit {
+        conversation: Option<Identifier>,
+        message: Identifier,
+        version: u32,
+        text: String,
+    },
     Delete {
         conversation: Option<Identifier>,
         author: Vec<u8>,

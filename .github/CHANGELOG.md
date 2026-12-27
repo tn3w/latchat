@@ -21,6 +21,10 @@ What changes for the people who use latchat. Versions follow
 - Texts of new members arrive even if they are faster than the news about the member
 - Going back is fast and keeps the place in chats, also with the gesture
 - Search all messages on the phone
+- Edit texts you have sent. Reactions and quotes of the old text disappear
+- Chats that stay open in the background no longer mark new messages as read, and show
+  a notification again
+- A new group opens at once
 - Delete single messages, your own ones for everybody
 - Reply to a message
 - This version can neither open the data of 0.1.0 nor exchange messages with it: uninstall

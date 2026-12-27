@@ -13,9 +13,9 @@ use crate::content::{
     SharedConversation, Target,
 };
 use crate::database::{
-    Contact, ContactState, NewMessage, clean_name, connect_contact, contact,
-    conversation_by_identifier, is_newest, is_verified, mark_message_read, pick_mailbox,
-    query_all, settings, shared_conversation, store_message, store_notice,
+    Contact, ContactState, Edited, NewMessage, clean_name, connect_contact, contact,
+    conversation_by_identifier, edit_message, is_newest, is_verified, mark_message_read,
+    pick_mailbox, query_all, settings, shared_conversation, store_message, store_notice,
 };
 use crate::responses;
 use crate::secret::{Secret, Side};
@@ -167,50 +167,72 @@ fn apply_with_early(
     bytes: &[u8],
 ) -> Result<Vec<Event>> {
     let message: Message = postcard::from_bytes(bytes)?;
-    require_limits(&message.content)?;
-    let opens_conversations = matches!(
+    let others_may_wait = matches!(
         message.content,
-        Content::Hello { .. } | Content::InviteContact { .. } | Content::Group { .. }
+        Content::Hello { .. }
+            | Content::InviteContact { .. }
+            | Content::Group { .. }
+            | Content::Text { .. }
     );
-
-    let applied = apply(connection, contact(connection, id)?, identifier, message)?;
-    let mut events: Vec<Event> = applied.into_iter().collect();
-    if opens_conversations {
+    let mut events = apply_valid(connection, id, identifier, message)?;
+    if others_may_wait {
         events.extend(apply_early_messages(connection)?);
     }
     Ok(events)
 }
 
-fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
-    let statement = "SELECT rowid FROM early_messages";
-    let waiting: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
-    let mut events = Vec::new();
-    for row in waiting {
-        events.extend(apply_early_message(connection, row)?);
-    }
-    Ok(events)
+fn apply_valid(
+    connection: &Connection,
+    id: i64,
+    identifier: Identifier,
+    message: Message,
+) -> Result<Vec<Event>> {
+    require_limits(&message.content)?;
+    let applied = apply(connection, contact(connection, id)?, identifier, message)?;
+    Ok(applied.into_iter().collect())
 }
 
-fn apply_early_message(connection: &Connection, row: i64) -> Result<Vec<Event>> {
+// One of them can be what another one waits for.
+fn apply_early_messages(connection: &Connection) -> Result<Vec<Event>> {
+    let statement = "SELECT rowid FROM early_messages";
+    let mut events = Vec::new();
+    loop {
+        let waiting: Vec<i64> = query_all(connection, statement, [], |row| row.get(0))?;
+        let mut has_progress = false;
+        for row in waiting {
+            if let Some(applied) = apply_early_message(connection, row)? {
+                events.extend(applied);
+                has_progress = true;
+            }
+        }
+        if !has_progress {
+            return Ok(events);
+        }
+    }
+}
+
+fn apply_early_message(connection: &Connection, row: i64) -> Result<Option<Vec<Event>>> {
     let statement =
         "SELECT contact, identifier, bytes FROM early_messages WHERE rowid = ?";
     let found: Option<(i64, Identifier, Vec<u8>)> = connection
         .query_row(statement, [row], |row| row.try_into())
         .optional()?;
-    // An earlier one can have applied it already.
+    // The contact can have been removed by an earlier one.
     let Some((contact, identifier, bytes)) = found else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut is_still_early = false;
     let events = isolate(connection, || {
-        let applied = apply_with_early(connection, contact, identifier, &bytes);
+        let message = postcard::from_bytes(&bytes)?;
+        let applied = apply_valid(connection, contact, identifier, message);
         is_still_early = matches!(applied, Err(Error::UnknownConversation));
         applied
     })?;
-    if !is_still_early {
-        connection.execute("DELETE FROM early_messages WHERE rowid = ?", [row])?;
+    if is_still_early {
+        return Ok(None);
     }
-    Ok(events)
+    connection.execute("DELETE FROM early_messages WHERE rowid = ?", [row])?;
+    Ok(Some(events))
 }
 
 fn require_limits(content: &Content) -> Result<()> {
@@ -239,6 +261,7 @@ fn require_limits(content: &Content) -> Result<()> {
         Content::Response { target, answer, .. } => {
             is_identity(&target.author) && responses::is_valid(answer)
         }
+        Content::Edit { text, .. } => text.len() <= MAX_TEXT_SIZE,
         Content::Delete { author, .. } => is_identity(author),
         Content::Timer { seconds, .. } => is_timer(*seconds),
         Content::GroupNumber { number, .. } => number.len() <= MAX_NUMBER_LENGTH,
@@ -439,6 +462,23 @@ fn apply(
                 &answer,
                 sent_at,
             )?;
+        }
+        Content::Edit {
+            conversation,
+            message: identifier,
+            version,
+            text,
+        } => {
+            let conversation = locate(connection, &contact, conversation)?;
+            let author = contact.identity.ok_or(Error::NotConnected)?;
+            let edited = Edited {
+                conversation,
+                author: &author,
+                identifier,
+                version,
+                text: &text,
+            };
+            edit_message(connection, &edited)?;
         }
         Content::Delete {
             conversation,
