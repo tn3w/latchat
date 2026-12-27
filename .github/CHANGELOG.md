@@ -3,7 +3,7 @@
 What changes for the people who use latchat. Versions follow
 [Semantic Versioning](https://semver.org), and fixed vulnerabilities are named here.
 
-## 0.2.0 - 2026-12-27
+## Unreleased
 
 - This version can neither open the data of 0.1.0 nor exchange messages with it: uninstall
   0.1.0 first, which deletes its chats
