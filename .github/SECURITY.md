@@ -71,7 +71,7 @@ The second command proves that GitHub built the file from this repository.
 - The build runs without any key or cache. A second job only signs, and a third one, which
   has no key, publishes.
 - The F-Droid repository has a key of its own, which the server does not have. Its
-  fingerprint is in the [README](../README.md#get-latchat).
+  fingerprint is in the [README](../README.md#our-own-f-droid-repository).
 - `Cargo.lock`, `go.sum` and `verification-metadata.xml` pin the hash of every dependency.
 
 ## Known limits

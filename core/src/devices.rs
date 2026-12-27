@@ -169,12 +169,9 @@ pub fn join_device(
     let conversation = sender.conversation;
     let introducer = sender.identity.as_ref().ok_or(Error::NotConnected)?;
     let endorsement = device.standing.endorsement.as_ref();
+    let endorsement = endorsement.ok_or(Error::InvalidMessage)?;
     // The device itself signed this, so nobody can claim the device of a stranger.
-    let is_agreed = is_endorsed(
-        introducer,
-        &device.identity,
-        endorsement.ok_or(Error::InvalidMessage)?,
-    )?;
+    let is_agreed = is_endorsed(introducer, &device.identity, endorsement)?;
     let has_primary = has_primary(connection, conversation)?;
     let known = all_devices(connection, conversation)?;
     let states = states_of(&known, &device.identity);
@@ -184,8 +181,8 @@ pub fn join_device(
         return Err(Error::InvalidMessage);
     }
 
-    // Introduced from both sides, two devices can invite each other or wait for each other.
-    // The one with the smaller key joins then, the other one invites.
+    // Introduced from both sides, two devices can invite each other or wait for each
+    // other. The one with the smaller key joins then, the other one invites.
     let joins = own_identity(connection)? < device.identity;
     if !can_add(&states, ContactState::Invited, joins) {
         return Ok(());
@@ -210,9 +207,11 @@ pub fn join_device(
 }
 
 fn states_of(devices: &[Contact], identity: &[u8]) -> Vec<ContactState> {
-    let is_same = |device: &&Contact| device.identity.as_deref() == Some(identity);
-    let same = devices.iter().filter(is_same);
-    same.map(|device| device.state).collect()
+    devices
+        .iter()
+        .filter(|device| device.identity.as_deref() == Some(identity))
+        .map(|device| device.state)
+        .collect()
 }
 
 fn can_add(states: &[ContactState], stuck: ContactState, is_chosen: bool) -> bool {

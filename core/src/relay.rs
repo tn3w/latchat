@@ -316,17 +316,22 @@ impl Relay {
         } else {
             CALL_END_DELAY
         };
-        let slowdown = if self.is_talking.follow(is_talking, call_delay) {
-            CALL_SLOWDOWN
-        } else {
-            1
-        };
+        self.is_talking.follow(is_talking, call_delay);
+        let slowdown = self.slowdown();
         match (beat, is_active) {
             (Beat::Visit, _) => self.pace.visit,
             (Beat::Receive(_), true) => self.pace.receive * slowdown,
             (Beat::Send, true) => self.pace.send * slowdown,
             (Beat::Receive(_), false) => self.pace.background_receive,
             (Beat::Send, false) => self.pace.background_send,
+        }
+    }
+
+    fn slowdown(&self) -> u32 {
+        if self.is_talking.is_on {
+            CALL_SLOWDOWN
+        } else {
+            1
         }
     }
 
@@ -543,12 +548,7 @@ impl Relay {
     }
 
     fn pause(&mut self, contact: i64) {
-        let slowdown = if self.is_talking.is_on {
-            CALL_SLOWDOWN
-        } else {
-            1
-        };
-        let until = Instant::now() + jitter(self.pace.bulk * slowdown);
+        let until = Instant::now() + jitter(self.pace.bulk * self.slowdown());
         self.paused_until.insert(contact, until);
     }
 

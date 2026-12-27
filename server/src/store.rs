@@ -51,17 +51,18 @@ impl Store {
     }
 
     pub fn expects(&self, request: &Request) -> bool {
-        let is_expected = |address: &Address| {
-            self.expected
-                .as_ref()
-                .is_none_or(|expected| expected.contains(address))
-        };
         match request {
-            Request::Put { address, .. } => is_expected(address),
+            Request::Put { address, .. } => self.is_expected(address),
             Request::Take { keys, .. } => {
-                keys.iter().any(|key| is_expected(&address_of(key)))
+                keys.iter().any(|key| self.is_expected(&address_of(key)))
             }
         }
+    }
+
+    fn is_expected(&self, address: &Address) -> bool {
+        self.expected
+            .as_ref()
+            .is_none_or(|expected| expected.contains(address))
     }
 
     pub fn effort(&self) -> u32 {
@@ -70,11 +71,8 @@ impl Store {
     }
 
     pub fn put(&mut self, address: Address, blob: Vec<u8>, now: Instant) -> Outcome {
-        let is_expected = self
-            .expected
-            .as_ref()
-            .is_none_or(|expected| expected.contains(&address));
-        if !is_expected || self.blobs >= self.capacity || blob.len() != BLOB_SIZE {
+        let is_full = self.blobs >= self.capacity;
+        if !self.is_expected(&address) || is_full || blob.len() != BLOB_SIZE {
             return Outcome::Full;
         }
 

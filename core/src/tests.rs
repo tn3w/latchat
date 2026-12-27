@@ -242,11 +242,7 @@ impl Phone {
     fn is_settled(&self) -> bool {
         let statement = "SELECT (SELECT count(*) FROM outbox)
              + (SELECT count(*) FROM receipts)";
-        let waiting: i64 = self
-            .app
-            .read(|connection| Ok(connection.query_row(statement, [], |row| row.get(0))?))
-            .unwrap();
-        waiting == 0
+        count(self, statement) == 0
     }
 
     fn contact_devices(&self) -> usize {
@@ -336,7 +332,8 @@ async fn eventually(what: &str, condition: impl Fn() -> bool) {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    // Only catches hangs: all tests at once keep a small CI runner busy for over a minute.
+    // Only catches hangs: all tests at once keep a small CI runner busy for over a
+    // minute.
     let result = timeout(Duration::from_secs(300), waiting).await;
     result.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
@@ -727,6 +724,16 @@ async fn all_devices_of_two_people_share_their_conversation() {
     }
 }
 
+fn introduction(name: &str, identity: Vec<u8>, standing: Standing) -> Introduction {
+    Introduction {
+        name: name.into(),
+        identity,
+        secret: [1; 32],
+        server: DEFAULT_SERVER.into(),
+        standing,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_of_two_devices_that_invite_each_other_gives_in() {
     let server = Server::start();
@@ -737,16 +744,11 @@ async fn one_of_two_devices_that_invite_each_other_gives_in() {
         .app
         .read(|connection| crate::signal::endorse(connection, &bob.identity()))
         .unwrap();
-    let introduced = Introduction {
-        name: "Bob".into(),
-        identity: identity.clone(),
-        secret: [1; 32],
-        server: DEFAULT_SERVER.into(),
-        standing: Standing {
-            is_primary: false,
-            endorsement: Some(endorsement),
-        },
+    let standing = Standing {
+        is_primary: false,
+        endorsement: Some(endorsement),
     };
+    let introduced = introduction("Bob", identity.clone(), standing);
 
     // A second device may introduce a device that is known already.
     let sender = Contact {
@@ -782,16 +784,7 @@ async fn one_of_two_devices_that_wait_for_each_other_sends_the_invite() {
     let alices_tablet = alice.link(&server.network).await;
     let bobs_tablet = Phone::new("Bob");
     let identity = bobs_tablet.identity();
-    let introduced = Introduction {
-        name: "Bob".into(),
-        identity: identity.clone(),
-        secret: [1; 32],
-        server: DEFAULT_SERVER.into(),
-        standing: Standing {
-            is_primary: false,
-            endorsement: None,
-        },
-    };
+    let introduced = introduction("Bob", identity.clone(), Standing::default());
 
     let own_device = alice.contact_with(&alices_tablet);
     let states = alice.app.core.database.transact(|connection| {
@@ -1114,17 +1107,14 @@ async fn texts_wait_until_their_group_is_announced() {
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_in_a_group_reach_only_the_group() {
     let server = Server::start();
-    let (alice, bob, to_bob, _) = friends(&server.network).await;
-    let carol = Phone::online("Carol", &server.network);
-    let (to_carol, _) = introduce(&alice, &carol).await;
-    let trip = vec![to_bob, to_carol];
-    let group = alice.app.create_group("Trip".into(), trip).unwrap();
-    eventually("all members are connected", || {
-        [&alice, &bob, &carol]
-            .iter()
-            .all(|phone| phone.is_on_trip())
-    })
-    .await;
+    let Trip {
+        alice,
+        bob,
+        carol,
+        alices,
+        carols,
+        ..
+    } = trip(&server.network).await;
 
     let direct = bob.contact_with(&carol).conversation.unwrap();
     let offer = CallOffer {
@@ -1137,9 +1127,9 @@ async fn strangers_in_a_group_reach_only_the_group() {
     bob.app.core.tell(direct, &text_to(None, "Direct")).unwrap();
     bob.app.core.tell(direct, &Content::Call(offer)).unwrap();
 
-    let shared = alice
-        .app
-        .read(|connection| Ok(crate::shared_conversation(connection, group)?.identifier));
+    let shared = alice.app.read(|connection| {
+        Ok(crate::shared_conversation(connection, alices)?.identifier)
+    });
     let shared = shared.unwrap();
     for (phone, text) in [(&bob, "From Bob"), (&alice, "From Alice")] {
         let to_carol = phone.contact_with(&carol).id;
@@ -1150,9 +1140,8 @@ async fn strangers_in_a_group_reach_only_the_group() {
         phone.app.read(send).unwrap();
     }
 
-    let carols_group = carol.conversation("Trip").unwrap();
     eventually("texts with the same identifier both arrive", || {
-        let texts = carol.texts(carols_group);
+        let texts = carol.texts(carols);
         texts.len() == 2 && texts.contains(&"From Bob".into())
     })
     .await;
@@ -1169,11 +1158,7 @@ async fn mailbox_secrets_are_renewed() {
     eventually("nothing waits", || alice.is_settled() && bob.is_settled()).await;
 
     let before = alice.contact_with(&bob).secret;
-    let age = "UPDATE contacts SET renewed_at = 0";
-    alice
-        .app
-        .read(|connection| Ok(connection.execute(age, [])?))
-        .unwrap();
+    run_sql(&alice, "UPDATE contacts SET renewed_at = 0");
     alice.app.core.clean(true).unwrap();
     eventually("both use the new secret", || {
         let secret = alice.contact_with(&bob).secret;
@@ -1196,11 +1181,9 @@ async fn members_with_the_same_name_look_different() {
     let imitator = Phone::online("Bob", &server.network);
     let invite = alice.app.create_invite().unwrap();
     imitator.app.accept_invite(invite).unwrap();
-    let is_ready = || alice.app.conversations().unwrap().len() == 2;
     eventually("both are known", || {
         let conversations = alice.app.conversations().unwrap();
-        let is_connected = |shown: &crate::Conversation| shown.name == "Bob";
-        is_ready() && conversations.iter().all(is_connected)
+        conversations.len() == 2 && conversations.iter().all(|shown| shown.name == "Bob")
     })
     .await;
     let conversations = alice.app.conversations().unwrap();
@@ -1241,27 +1224,18 @@ async fn a_second_device_cannot_add_devices_to_the_account() {
     let tablet = alice.link(&server.network).await;
     let mallory = Phone::new("Mallory");
 
-    let introduced = Introduction {
-        name: "Alice".into(),
-        identity: mallory.identity(),
-        secret: [5; 32],
-        server: DEFAULT_SERVER.into(),
-        standing: Standing {
-            is_primary: true,
-            endorsement: None,
-        },
+    let standing = Standing {
+        is_primary: true,
+        endorsement: None,
     };
     let to_alice = tablet.contact_with(&alice).id;
     let planted = Content::InviteContact {
         conversation: None,
-        contact: introduced,
+        contact: introduction("Alice", mallory.identity(), standing),
     };
     let renamed = Content::Account {
         name: "Mallory".into(),
-        standing: Standing {
-            is_primary: false,
-            endorsement: None,
-        },
+        standing: Standing::default(),
     };
     for content in [planted, renamed] {
         tablet
@@ -1333,11 +1307,8 @@ async fn contacts_cannot_count_messages_to_others() {
     introduce(&alice, &carol).await;
     let sequence = |of: &Phone| -> i64 {
         let id = alice.contact_with(of).id;
-        let statement = "SELECT sequence FROM contacts WHERE id = ?";
-        let read = |connection: &rusqlite::Connection| {
-            Ok(connection.query_row(statement, [id], |row| row.get(0))?)
-        };
-        alice.app.read(read).unwrap()
+        let statement = format!("SELECT sequence FROM contacts WHERE id = {id}");
+        count(&alice, &statement)
     };
 
     eventually("nothing waits", || {
@@ -1562,12 +1533,11 @@ async fn strangers_and_hidden_deliveries_get_late_receipts() {
     let waits_for = |phone: &Phone| {
         let id = phone.contact_with(&trip.carol).id;
         // Members also send each other the number of the group at random times.
-        let statement = "SELECT count(*) FROM outbox WHERE contact = ?
-             AND message IN (SELECT identifier FROM messages)";
-        let read = |connection: &rusqlite::Connection| {
-            Ok(connection.query_row(statement, [id], |row| row.get::<_, i64>(0))?)
-        };
-        phone.app.read(read).unwrap()
+        let statement = format!(
+            "SELECT count(*) FROM outbox WHERE contact = {id}
+             AND message IN (SELECT identifier FROM messages)"
+        );
+        count(phone, &statement)
     };
     let send = |phone: &Phone, group, text: &str| {
         phone.app.send_text(group, text.into()).unwrap();
@@ -1712,11 +1682,7 @@ async fn reactions_reach_all_devices_and_wait_for_their_message() {
     .await;
 
     run_sql(&bob, "DELETE FROM messages");
-    let left = "SELECT count(*) FROM responses";
-    let count = |connection: &rusqlite::Connection| {
-        Ok(connection.query_row(left, [], |row| row.get::<_, i64>(0))?)
-    };
-    assert_eq!(bob.app.read(count).unwrap(), 0);
+    assert_eq!(count(&bob, "SELECT count(*) FROM responses"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
