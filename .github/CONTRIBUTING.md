@@ -223,6 +223,9 @@ technical:
   is lost then, but new messages wait until there is room.
 - The identity keys of Signal are classical, as in Signal itself. So are the circuits of
   Tor, but they carry only post-quantum encrypted content.
+- A second device can introduce devices of contacts, and these are not signed. Whoever
+  stole one could add a device of their own to a chat, which stays there after the stolen
+  one is removed. The app shows that a device was added, and the chat is no longer verified.
 
 ## Where to find things
 
@@ -338,8 +341,8 @@ www.tn3w.dev serves within minutes.
 - Every source file starts with the copyright and license lines of the others.
 - Every bug fix and every new feature comes with automated tests. Say so in the pull
   request if one is only possible by hand, such as for real bridges.
-- There is no release yet. Change the database and the frames directly, without migrations
-  or code for older versions.
+- Until 1.0, change the database and the frames directly, without migrations or code for
+  older versions. Say in the changelog if an update breaks something.
 
 ## Review
 

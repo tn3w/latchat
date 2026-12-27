@@ -210,19 +210,11 @@ pub fn has_member(connection: &Connection, id: i64, contact: &Contact) -> Result
 // member who the others are.
 pub fn safety_number(connection: &Connection, id: i64) -> Result<String> {
     let group = get(connection, id)?.ok_or(Error::UnknownConversation)?;
-    let own = Member {
-        identity: own_identity(connection)?,
-        person: group.own_person,
-        name: group.own_name,
-    };
-    let mut listed: Vec<Member> = members(connection, id)?
-        .into_iter()
-        .map(|known| known.member)
-        .chain([own])
-        .collect();
+    let identifier = group.identifier;
+    let mut listed = list_everybody(connection, group)?;
     listed.sort_by(|first, second| first.identity.cmp(&second.identity));
 
-    let bytes = postcard::to_stdvec(&("latchat group", group.identifier, listed))?;
+    let bytes = postcard::to_stdvec(&("latchat group", identifier, listed))?;
     // All 60 digits come from one hash, or an admin could search for two lists of
     // members with the same number.
     let digest = Sha512::digest(bytes);
@@ -578,26 +570,30 @@ pub fn receive_leave(
 fn announce(connection: &Connection, id: i64) -> Result<()> {
     let conversation = shared_conversation(connection, id)?;
     let group = get(connection, id)?.ok_or(Error::UnknownConversation)?;
-    let own = Member {
-        identity: own_identity(connection)?,
-        person: group.own_person,
-        name: group.own_name,
-    };
-    let members = members(connection, id)?;
     let content = Content::Group {
         group: conversation.identifier,
         name: conversation.name,
         timer: conversation.timer,
-        members: members
-            .into_iter()
-            .map(|known| known.member)
-            .chain([own])
-            .collect(),
+        members: list_everybody(connection, group)?,
     };
     for contact in connected_members(connection, id)? {
         send(connection, contact.id, content.clone())?;
     }
     Ok(())
+}
+
+fn list_everybody(connection: &Connection, group: Group) -> Result<Vec<Member>> {
+    let own = Member {
+        identity: own_identity(connection)?,
+        person: group.own_person,
+        name: group.own_name,
+    };
+    let others = members(connection, group.id)?;
+    Ok(others
+        .into_iter()
+        .map(|known| known.member)
+        .chain([own])
+        .collect())
 }
 
 fn members(connection: &Connection, id: i64) -> Result<Vec<KnownMember>> {

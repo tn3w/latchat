@@ -3,9 +3,9 @@
 What changes for the people who use latchat. Versions follow
 [Semantic Versioning](https://semver.org), and fixed vulnerabilities are named here.
 
-## Unreleased
+## 0.1.0 - 2026-12-27
 
-The first version, 0.1.0:
+The first version:
 
 - Chats and groups with text, voice messages, pictures, videos and files up to 1 MB
 - Emoji reactions, and polls in groups

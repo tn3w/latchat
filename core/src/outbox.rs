@@ -330,14 +330,12 @@ pub fn move_to(connection: &Connection, contact: i64, server: &str) -> Result<()
         "UPDATE contacts SET writes_to = ? WHERE id = ?",
         params![server, contact],
     )?;
-    let resent_at = if is_late(connection, &self::contact(connection, contact)?)? {
-        now()
-            + LATE_RESEND
-                .mul_f64(rand::random_range(1.0..3.0))
-                .as_millis() as i64
+    let delay = if is_late(connection, &self::contact(connection, contact)?)? {
+        LATE_RESEND.mul_f64(rand::random_range(1.0..3.0))
     } else {
-        now()
+        Duration::ZERO
     };
+    let resent_at = now() + delay.as_millis() as i64;
     connection.execute(
         // A contact who moves again and again must not get an answer sooner.
         "UPDATE outbox SET stored_at = min(stored_at, ?)

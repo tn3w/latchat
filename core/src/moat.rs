@@ -41,13 +41,11 @@ struct Answer {
     data: Vec<Entry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Entry {
-    #[serde(default)]
     image: String,
-    #[serde(default)]
     challenge: String,
-    #[serde(default)]
     bridges: Option<Vec<String>>,
 }
 
