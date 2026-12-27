@@ -89,7 +89,7 @@
     <string name="lockdown">Lockdown mode</string>
     <string name="lockdown_hint">For people under attack: no previews of media, no calls and groups from unverified contacts, no receipts, silent notifications, and the app closes completely when it locks</string>
     <string name="locked">latchat is locked</string>
-    <string name="logo_text">Chat</string>
+    <string name="logo_text">LatChat</string>
     <string name="member_added">%1$s joined the group</string>
     <string name="member_connecting">connecting…</string>
     <string name="members">Members</string>
