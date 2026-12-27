@@ -55,6 +55,7 @@
     <string name="devices_explanation">Each device has its own keys. New messages appear on all devices; older messages stay where they are.</string>
     <string name="devices_hint">Use LatChat on several devices</string>
     <string name="disappearing">Disappearing messages</string>
+    <string name="draft">Draft: %1$s</string>
     <string name="edit">Edit</string>
     <string name="edited">Edited</string>
     <string name="empty">No chats yet. Invite somebody to start.</string>
@@ -144,6 +145,9 @@
     <string name="paste_invite">Paste an invite</string>
     <string name="pause">Pause</string>
     <string name="phone_lock_missing">Set up a fingerprint or screen lock on this phone first</string>
+    <string name="pin_chat">Pin this chat</string>
+    <string name="pin_chat_hint">Keeps it at the top of your chats</string>
+    <string name="pinned">Pinned</string>
     <string name="play">Play</string>
     <string name="poll_option">Answer</string>
     <string name="public_key">My public key</string>

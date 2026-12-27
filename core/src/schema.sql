@@ -20,6 +20,8 @@ CREATE TABLE conversations (
     is_hidden INTEGER NOT NULL,
     is_verified INTEGER NOT NULL DEFAULT 0,
     is_muted INTEGER NOT NULL DEFAULT 0,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    draft TEXT NOT NULL DEFAULT '',
     timer INTEGER NOT NULL DEFAULT 0
 );
 

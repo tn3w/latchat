@@ -46,6 +46,7 @@ fun DetailsScreen(
         if (open.isConnected) {
             Rows {
                 Timer(open)
+                PinToggle(open)
                 MuteToggle(open)
             }
         }
@@ -58,6 +59,14 @@ private fun Timer(conversation: Conversation) {
     val action = rememberAction()
     Selection(R.string.disappearing, TIMERS, conversation.timer) { seconds ->
         action { it.setTimer(conversation.id, seconds) }
+    }
+}
+
+@Composable
+private fun PinToggle(conversation: Conversation) {
+    val action = rememberAction()
+    Toggle(R.string.pin_chat, R.string.pin_chat_hint, conversation.isPinned) { isOn ->
+        action { it.setPinned(conversation.id, isOn) }
     }
 }
 

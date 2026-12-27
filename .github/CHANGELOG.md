@@ -3,7 +3,7 @@
 What changes for the people who use latchat. Versions follow
 [Semantic Versioning](https://semver.org), and fixed vulnerabilities are named here.
 
-## 0.2.0 - 2026-12-27
+## Unreleased
 
 - This version can neither open the data of 0.1.0 nor exchange messages with it: uninstall
   0.1.0 first, which deletes its chats
@@ -24,6 +24,8 @@ What changes for the people who use latchat. Versions follow
 - Going back is fast and keeps the place in chats, also with the gesture
 - Search all messages on the phone
 - Mute single chats and groups
+- Pin chats to the top of the list
+- Texts you have not sent yet stay in their chat when you leave it
 - Forward texts, voice messages, pictures and other files to several chats at once
 - Edit texts you have sent. Reactions and quotes of the old text disappear
 - Chats that stay open in the background no longer mark new messages as read, and show

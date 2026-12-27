@@ -1869,6 +1869,36 @@ async fn replies_quote_what_the_receiver_knows() {
     assert_eq!(alice.last(to_bob).quote, quote(None, None));
 }
 
+#[test]
+fn pinned_chats_come_first() {
+    let phone = Phone::new("Alice");
+    let pinned = phone.app.create_group("Pinned".into(), vec![]).unwrap();
+    phone.app.create_group("Newest".into(), vec![]).unwrap();
+    run_sql(&phone, "UPDATE conversations SET created_at = id");
+    let first = || phone.app.conversations().unwrap()[0].name.clone();
+
+    assert_eq!(first(), "Newest");
+    phone.app.set_pinned(pinned, true).unwrap();
+    assert_eq!(first(), "Pinned");
+    phone.app.set_pinned(pinned, false).unwrap();
+    assert_eq!(first(), "Newest");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_stay_on_the_phone_that_wrote_them() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    let draft = |phone: &Phone| phone.app.conversations().unwrap()[0].draft.clone();
+
+    alice.app.set_draft(to_bob, "Unsent".into()).unwrap();
+    alice.app.send_text(to_bob, "Sent".into()).unwrap();
+    eventually("the text arrives", || bob.texts(to_alice) == ["Sent"]).await;
+    assert_eq!((draft(&alice), draft(&bob)), ("Unsent".into(), "".into()));
+
+    alice.app.set_draft(to_bob, "".into()).unwrap();
+    assert_eq!(draft(&alice), "");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forwarded_messages_keep_their_content() {
     let server = Server::start();

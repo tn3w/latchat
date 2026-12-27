@@ -881,13 +881,13 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
           ORDER BY state = 'connected' DESC LIMIT 1),
          substr(last.text, 1, 200), coalesce(last.sent_at, created_at) AS last_at,
          (SELECT count(*) FROM messages
-          WHERE conversation = conversations.id AND NOT is_read), is_muted
+          WHERE conversation = conversations.id AND NOT is_read), is_muted, draft, is_pinned
          FROM conversations
          LEFT JOIN groups USING (id)
          LEFT JOIN messages AS last ON last.id = (SELECT max(id) FROM messages
           WHERE conversation = conversations.id AND notice IS NULL)
          WHERE NOT is_hidden OR last.id IS NOT NULL
-         ORDER BY last_at DESC";
+         ORDER BY is_pinned DESC, last_at DESC";
     query_all(connection, statement, [], |row| {
         let state: Option<String> = row.get(5)?;
         Ok(Conversation {
@@ -905,6 +905,8 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
             last_at: row.get(7)?,
             unread: row.get(8)?,
             is_muted: row.get(9)?,
+            draft: row.get(10)?,
+            is_pinned: row.get(11)?,
         })
     })
 }
@@ -974,6 +976,18 @@ pub fn set_muted(connection: &Connection, id: i64, is_muted: bool) -> Result<()>
         "UPDATE conversations SET is_muted = ? WHERE id = ?",
         params![is_muted, id],
     )?;
+    Ok(())
+}
+
+pub fn set_pinned(connection: &Connection, id: i64, is_pinned: bool) -> Result<()> {
+    let statement = "UPDATE conversations SET is_pinned = ? WHERE id = ?";
+    connection.execute(statement, params![is_pinned, id])?;
+    Ok(())
+}
+
+pub fn set_draft(connection: &Connection, id: i64, text: &str) -> Result<()> {
+    let statement = "UPDATE conversations SET draft = ? WHERE id = ?";
+    connection.execute(statement, params![text, id])?;
     Ok(())
 }
 
