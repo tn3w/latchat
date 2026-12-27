@@ -1166,6 +1166,7 @@ fn text_to(conversation: Option<Identifier>, text: &str) -> Content {
         file: None,
         poll: None,
         reply_to: None,
+        is_forwarded: false,
         timer: 0,
     }
 }
@@ -1869,6 +1870,59 @@ async fn replies_quote_what_the_receiver_knows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn forwarded_messages_keep_their_content() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    let group = alice.app.create_group("Trip".into(), vec![to_bob]).unwrap();
+    eventually("bob joins", || bob.conversation("Trip").is_some()).await;
+    let trip = bob.conversation("Trip").unwrap();
+
+    alice.app.send_text(to_bob, "Hello".into()).unwrap();
+    alice.send_large_file(to_bob, 5000);
+    eventually("both arrive", || bob.texts(to_alice).len() == 2).await;
+    for message in bob.app.messages(to_alice, 2).unwrap() {
+        assert!(!message.is_forwarded);
+        bob.app.forward(message.id, trip).unwrap();
+    }
+    eventually("both come back", || {
+        let texts = alice.texts(group);
+        ["Hello", "large.bin"]
+            .iter()
+            .all(|text| texts.contains(&(*text).into()))
+    })
+    .await;
+
+    let mut messages = alice.app.messages(group, 100).unwrap();
+    messages.retain(|message| message.notice.is_none());
+    assert!(messages.iter().all(|message| message.is_forwarded));
+    let file = messages.iter().find(|message| message.mime.is_some());
+    assert_eq!(alice.app.file(file.unwrap().id).unwrap(), vec![1; 5000]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn polls_and_gone_messages_cannot_be_forwarded() {
+    let server = Server::start();
+    let (alice, _bob, to_bob, _) = friends(&server.network).await;
+    let group = alice.app.create_group("Trip".into(), vec![to_bob]).unwrap();
+    let options = vec!["Yes".into(), "No".into()];
+    alice
+        .app
+        .send_poll(group, "Coffee?".into(), options, false)
+        .unwrap();
+    alice.app.send_text(to_bob, "Gone".into()).unwrap();
+    run_sql(
+        &alice,
+        "UPDATE messages SET expires_at = 1 WHERE text = 'Gone'",
+    );
+
+    let statement = "SELECT id FROM messages WHERE text = 'Gone'";
+    for message in [alice.last(group).id, count(&alice, statement)] {
+        let forwarded = alice.app.forward(message, to_bob);
+        assert!(matches!(forwarded, Err(Error::InvalidMessage)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn muted_chats_receive_messages_without_announcing_them() {
     let server = Server::start();
     let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
@@ -2123,6 +2177,7 @@ async fn reactions_reach_all_devices_and_wait_for_their_message() {
                 file: None,
                 poll: None,
                 reply_to: None,
+                is_forwarded: false,
                 sent_at: crate::now(),
                 timer: 0,
                 hides_delivery: false,

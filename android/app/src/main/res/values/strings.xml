@@ -63,6 +63,9 @@
     <string name="erase_question">Delete all chats, contacts and keys on this phone? This cannot be undone.</string>
     <string name="failed">That did not work: %1$s</string>
     <string name="file_too_large">This does not fit into 1 MB or cannot be read</string>
+    <string name="forward">Forward</string>
+    <string name="forward_to">Forward to</string>
+    <string name="forwarded">Forwarded</string>
     <string name="group_name">Group name</string>
     <string name="group_number">Safety number of the group</string>
     <string name="group_number_explanation">Compare this number with every member, for example when you meet. Everybody who sees the same number sees the same members with the same keys. It changes whenever members or devices change.</string>

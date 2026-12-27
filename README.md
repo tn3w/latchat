@@ -37,7 +37,8 @@ No phone number · no email address · no contact directory
 
 - 🪪 **No account**: pick a name and invite somebody with a QR code or a short text
 - 💬 **Chats and groups**: text, voice messages, pictures, videos and files up to 1 MB,
-  with replies, emoji reactions and polls. Correct what you wrote, or delete it again
+  with replies, emoji reactions and polls. Forward messages, correct what you wrote, or
+  delete it again
 - 🔕 **Mute** single chats and groups, without anybody learning about it
 - 🔎 **Search** through all messages, only on your phone
 - 📞 **Calls**: voice and video, directly from phone to phone through Tor

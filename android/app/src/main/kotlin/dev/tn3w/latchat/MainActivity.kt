@@ -277,6 +277,9 @@ private fun Screens(navigation: NavHostController) {
         composable("poll/{id}", id) { entry ->
             NewPollScreen(entry.arguments!!.getLong("id"), back)
         }
+        composable("forward/{id}", id) { entry ->
+            ForwardScreen(entry.arguments!!.getLong("id"), back, invite)
+        }
         composable("details/{id}", id) { entry ->
             DetailsScreen(entry.arguments!!.getLong("id"), back, home, invite)
         }
