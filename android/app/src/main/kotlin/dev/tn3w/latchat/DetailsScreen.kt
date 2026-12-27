@@ -4,8 +4,11 @@
 package dev.tn3w.latchat
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -130,7 +133,10 @@ private fun Members(open: Conversation, onInvite: () -> Unit) {
         return
     }
     val present = members.mapNotNull { it.conversation }.toSet()
-    ContactPicker(R.string.add_members, present, onInvite) { chosen ->
+    val isAddable = { chat: Conversation ->
+        chat.isConnectedContact && chat.id !in present
+    }
+    ChatPicker(R.string.add_members, isAddable, onInvite) { chosen ->
         isAdding = false
         action { it.addToGroup(group, chosen) }
     }
@@ -177,19 +183,18 @@ private fun describe(warning: MemberWarning) = when (warning) {
 }
 
 @Composable
-private fun ContactPicker(
+fun ChatPicker(
     label: Int,
-    hidden: Set<Long>,
+    isShown: (Conversation) -> Boolean,
     onInvite: () -> Unit,
     isReady: Boolean = true,
     onChosen: (List<Long>) -> Unit,
 ) {
     val conversations by observe<List<Conversation>?>(null) { it.conversations() }
     var chosen by remember { mutableStateOf(emptySet<Long>()) }
-    val contacts =
-        conversations?.filter { it.isConnectedContact && it.id !in hidden } ?: return
+    val shown = conversations?.filter(isShown) ?: return
 
-    if (contacts.isEmpty()) {
+    if (shown.isEmpty()) {
         EmptyState(
             R.drawable.empty_people,
             R.string.no_contacts,
@@ -199,17 +204,20 @@ private fun ContactPicker(
         return
     }
     Rows {
-        for (contact in contacts) {
-            val isChosen = contact.id in chosen
+        for (chat in shown) {
+            val isChosen = chat.id in chosen
             ListItem(
                 checked = isChosen,
                 onCheckedChange = {
-                    chosen = if (it) chosen + contact.id else chosen - contact.id
+                    chosen = if (it) chosen + chat.id else chosen - chat.id
                 },
                 leadingContent = { Checkbox(isChosen, null) },
+                trailingContent = {
+                    if (chat.isGroup) Icon(Icons.Default.Group, null)
+                },
                 colors = rowColors(),
             ) {
-                Text(contact.title())
+                Text(chat.title())
             }
         }
     }
@@ -239,7 +247,8 @@ fun NewGroupScreen(onBack: () -> Unit, onInvite: () -> Unit, onCreated: (Long) -
     Page(stringResource(R.string.new_group), onBack) {
         LineField(R.string.group_name, name) { name = it }
         val isNamed = name.isNotBlank()
-        ContactPicker(R.string.create_group, emptySet(), onInvite, isNamed) { chosen ->
+        val isContact = Conversation::isConnectedContact
+        ChatPicker(R.string.create_group, isContact, onInvite, isNamed) { chosen ->
             action { core ->
                 val group = core.createGroup(name, chosen)
                 withContext(Dispatchers.Main) { onCreated(group) }

@@ -113,6 +113,7 @@ CREATE TABLE messages (
     version INTEGER NOT NULL DEFAULT 0,
     notice TEXT,
     sent_at INTEGER NOT NULL,
+    is_forwarded INTEGER NOT NULL DEFAULT 0,
     is_read INTEGER NOT NULL,
     is_seen INTEGER NOT NULL DEFAULT 0,
     hides_delivery INTEGER NOT NULL DEFAULT 0,

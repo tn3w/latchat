@@ -433,6 +433,7 @@ fn apply(
             file,
             poll,
             reply_to,
+            is_forwarded,
             timer,
         } => {
             let received = Received {
@@ -443,6 +444,7 @@ fn apply(
                 file,
                 poll,
                 reply_to,
+                is_forwarded,
                 timer,
             };
             return store(connection, &contact, received);
@@ -688,6 +690,7 @@ struct Received {
     file: Option<File>,
     poll: Option<Poll>,
     reply_to: Option<Target>,
+    is_forwarded: bool,
     timer: u32,
 }
 
@@ -741,6 +744,7 @@ fn store(
             file: received.file.as_ref().map(|file| file.bytes.as_slice()),
             poll: poll.as_ref(),
             reply_to: received.reply_to.as_ref(),
+            is_forwarded: received.is_forwarded,
             sent_at: received.sent_at,
             timer: received.timer,
             hides_delivery: is_own,

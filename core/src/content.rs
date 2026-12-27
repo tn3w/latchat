@@ -70,6 +70,7 @@ pub enum Content {
         poll: Option<Poll>,
         // Without the quoted text, because a sender could change it.
         reply_to: Option<Target>,
+        is_forwarded: bool,
         timer: u32,
     },
     Response {

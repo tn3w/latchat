@@ -22,6 +22,7 @@ What changes for the people who use latchat. Versions follow
 - Going back is fast and keeps the place in chats, also with the gesture
 - Search all messages on the phone
 - Mute single chats and groups
+- Forward texts, voice messages, pictures and other files to several chats at once
 - Edit texts you have sent. Reactions and quotes of the old text disappear
 - Chats that stay open in the background no longer mark new messages as read, and show
   a notification again

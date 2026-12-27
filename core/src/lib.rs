@@ -31,7 +31,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use futures::FutureExt;
 use latchat_server::Mailboxes;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -215,6 +215,7 @@ pub struct StoredMessage {
     pub is_deletable_for_all: bool,
     pub is_from_this_device: bool,
     pub is_edited: bool,
+    pub is_forwarded: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -620,7 +621,7 @@ impl Latchat {
         if text.len() > MAX_TEXT_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, text, None, None, None)
+        self.send(conversation, text, None, None, None, false)
     }
 
     pub fn reply(&self, message: i64, text: String) -> Result<()> {
@@ -629,7 +630,7 @@ impl Latchat {
         }
         let (conversation, target) =
             self.read(|connection| responses::target(connection, message))?;
-        self.send(conversation, text, None, None, Some(target))
+        self.send(conversation, text, None, None, Some(target), false)
     }
 
     pub fn edit(&self, message: i64, text: String) -> Result<()> {
@@ -663,6 +664,20 @@ impl Latchat {
         })
     }
 
+    pub fn forward(&self, message: i64, conversation: i64) -> Result<()> {
+        let (text, mime, bytes): (_, Option<String>, _) = self.read(|connection| {
+            let statement = "SELECT text, mime, file FROM messages WHERE id = ?
+                 AND notice IS NULL AND poll IS NULL
+                 AND (expires_at IS NULL OR expires_at > ?)";
+            let found = connection.query_row(statement, (message, now()), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            });
+            found.optional()?.ok_or(Error::InvalidMessage)
+        })?;
+        let file = mime.zip(bytes).map(|(mime, bytes)| File { mime, bytes });
+        self.send(conversation, text, file, None, None, true)
+    }
+
     pub fn send_poll(
         &self,
         group: i64,
@@ -687,7 +702,7 @@ impl Latchat {
             options,
             allows_several,
         };
-        self.send(group, question, None, Some(poll), None)
+        self.send(group, question, None, Some(poll), None, false)
     }
 
     pub fn react(&self, message: i64, emoji: Option<String>) -> Result<()> {
@@ -710,7 +725,14 @@ impl Latchat {
         }
         // Receivers clean the name too, and both need the same fingerprint.
         let name = database::clean_name(&name);
-        self.send(conversation, name, Some(File { mime, bytes }), None, None)
+        self.send(
+            conversation,
+            name,
+            Some(File { mime, bytes }),
+            None,
+            None,
+            false,
+        )
     }
 
     pub fn delete_message(&self, message: i64) -> Result<()> {
@@ -898,6 +920,7 @@ impl Latchat {
         file: Option<File>,
         poll: Option<Poll>,
         reply_to: Option<Target>,
+        is_forwarded: bool,
     ) -> Result<()> {
         self.change(|connection| {
             let shared = shared_conversation(connection, conversation)?;
@@ -912,6 +935,7 @@ impl Latchat {
                 file: file.as_ref().map(|file| file.bytes.as_slice()),
                 poll: poll.as_ref(),
                 reply_to: reply_to.as_ref(),
+                is_forwarded,
                 sent_at: now(),
                 timer: shared.timer,
                 hides_delivery: false,
@@ -924,6 +948,7 @@ impl Latchat {
                 file: file.clone(),
                 poll: poll.clone(),
                 reply_to: reply_to.clone(),
+                is_forwarded,
                 timer: shared.timer,
             };
             share(connection, conversation, identifier, content)

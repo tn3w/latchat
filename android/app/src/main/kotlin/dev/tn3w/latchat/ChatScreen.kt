@@ -159,7 +159,8 @@ fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) ->
             ) {
                 itemsIndexed(newestFirst, { _, shown -> shown.id }) { index, message ->
                     val previous = newestFirst.getOrNull(index + 1)
-                    Entry(message, previous, open) { new ->
+                    val onForward = { navigate("forward/${message.id}") }
+                    Entry(message, previous, open, onForward) { new ->
                         val keepsText = !new.isEdit && !draft.isEdit
                         draft = if (keepsText) new.copy(text = draft.text) else new
                     }
@@ -215,6 +216,7 @@ private fun Entry(
     message: StoredMessage,
     previous: StoredMessage?,
     conversation: Conversation,
+    onForward: () -> Unit,
     onDraft: (Draft) -> Unit,
 ) {
     val isNewDay = previous == null || previous.day() != message.day()
@@ -230,7 +232,7 @@ private fun Entry(
             return@Column
         }
         val sender = message.sender.takeIf { conversation.isGroup && !isContinued }
-        Bubble(message, sender, onDraft.takeIf { conversation.isConnected })
+        Bubble(message, sender, onDraft.takeIf { conversation.isConnected }, onForward)
     }
 }
 
@@ -474,7 +476,12 @@ private fun CenteredLine(text: String) {
 }
 
 @Composable
-private fun Bubble(message: StoredMessage, sender: String?, onDraft: ((Draft) -> Unit)?) {
+private fun Bubble(
+    message: StoredMessage,
+    sender: String?,
+    onDraft: ((Draft) -> Unit)?,
+    onForward: () -> Unit,
+) {
     val isOwn = message.isOwn()
     val colors = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.large
@@ -495,6 +502,12 @@ private fun Bubble(message: StoredMessage, sender: String?, onDraft: ((Draft) ->
                         it,
                         color = colors.primary,
                         style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+                if (message.isForwarded) {
+                    Text(
+                        stringResource(R.string.forwarded),
+                        style = MaterialTheme.typography.labelSmall,
                     )
                 }
                 message.quote?.let {
@@ -520,7 +533,7 @@ private fun Bubble(message: StoredMessage, sender: String?, onDraft: ((Draft) ->
         }
         Reactions(message)
     }
-    if (isReacting) ReactionPicker(message, onDraft) { isReacting = false }
+    if (isReacting) ReactionPicker(message, onDraft, onForward) { isReacting = false }
 }
 
 @Composable
@@ -554,9 +567,10 @@ private fun Attachment(message: StoredMessage) {
         }
     }
     val settings by application.settings.collectAsState()
+    val isOwnFile = message.isFromThisDevice && !message.isForwarded
     // Opened only on tap, so that others cannot reach the media parsers unasked, not even
     // with a stolen linked device.
-    var isOpened by rememberSaveable { mutableStateOf(message.isFromThisDevice) }
+    var isOpened by rememberSaveable { mutableStateOf(isOwnFile) }
     val kind = message.mime?.substringBefore('/')
     val isPlayable = settings?.lockdown == false && kind in PREVIEWED_KINDS
     val hasPreview = isPlayable && isOpened

@@ -27,11 +27,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import uniffi.latchat.Conversation
 import uniffi.latchat.PollResult
 import uniffi.latchat.StoredMessage
 import uniffi.latchat.availableReactions
@@ -60,6 +62,7 @@ fun Reactions(message: StoredMessage) {
 fun ReactionPicker(
     message: StoredMessage,
     onDraft: ((Draft) -> Unit)?,
+    onForward: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val action = rememberAction()
@@ -94,10 +97,16 @@ fun ReactionPicker(
             }
             if (onDraft == null) return@Question
             val isText = message.mime == null && message.poll == null
-            if (isText && message.isFromThisDevice) {
+            if (isText && message.isFromThisDevice && !message.isForwarded) {
                 LabelButton(R.string.edit) {
                     onDismiss()
                     onDraft(Draft(message.text, message.id, isEdit = true))
+                }
+            }
+            if (message.poll == null) {
+                LabelButton(R.string.forward) {
+                    onDismiss()
+                    onForward()
                 }
             }
             LabelButton(R.string.reply) {
@@ -181,6 +190,22 @@ fun NewPollScreen(group: Long, onBack: () -> Unit) {
             }
         }, enabled = isComplete) {
             Text(stringResource(R.string.send))
+        }
+    }
+}
+
+@Composable
+fun ForwardScreen(message: Long, onBack: () -> Unit, onInvite: () -> Unit) {
+    val application = LocalContext.current.latchat
+    val action = rememberAction()
+
+    Page(stringResource(R.string.forward_to), onBack) {
+        ChatPicker(R.string.forward, Conversation::isConnected, onInvite) { chosen ->
+            onBack()
+            action { core ->
+                chosen.forEach { core.forward(message, it) }
+                application.toast(R.string.forwarded)
+            }
         }
     }
 }

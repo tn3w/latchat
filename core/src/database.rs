@@ -631,6 +631,7 @@ pub struct NewMessage<'a> {
     pub file: Option<&'a [u8]>,
     pub poll: Option<&'a Poll>,
     pub reply_to: Option<&'a Target>,
+    pub is_forwarded: bool,
     pub sent_at: i64,
     pub timer: u32,
     pub hides_delivery: bool,
@@ -644,8 +645,8 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     let stored = connection.execute(
         "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
          mime, file, poll, reply_author, reply_message, reply_fingerprint, fingerprint,
-         sent_at, is_read, timer, expires_at, hides_delivery)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         sent_at, is_read, timer, expires_at, hides_delivery, is_forwarded)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
@@ -669,6 +670,7 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             message.timer,
             expires_at,
             message.hides_delivery,
+            message.is_forwarded,
         ],
     )?;
     Ok(stored == 1)
@@ -777,7 +779,7 @@ pub fn messages(
          shown.reply_author IS NOT NULL, quoted.sender, substr(quoted.text, 1, 200),
          shown.author = ?4 OR shown.author IN (SELECT identity FROM contacts
           WHERE conversation IS NULL AND state = 'connected'),
-         shown.author = ?4, shown.version > 0
+         shown.author = ?4, shown.version > 0, shown.is_forwarded
          FROM messages AS shown
          LEFT JOIN messages AS quoted ON quoted.conversation = shown.conversation
              AND quoted.author = shown.reply_author
@@ -831,6 +833,7 @@ pub fn messages(
             is_deletable_for_all: row.get(18)?,
             is_from_this_device: row.get(19)?,
             is_edited: row.get(20)?,
+            is_forwarded: row.get(21)?,
             quote,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())
