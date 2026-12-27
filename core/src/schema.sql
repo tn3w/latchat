@@ -19,6 +19,7 @@ CREATE TABLE conversations (
     created_at INTEGER NOT NULL,
     is_hidden INTEGER NOT NULL,
     is_verified INTEGER NOT NULL DEFAULT 0,
+    is_muted INTEGER NOT NULL DEFAULT 0,
     timer INTEGER NOT NULL DEFAULT 0
 );
 

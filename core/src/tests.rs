@@ -47,12 +47,15 @@ const FAST: Pace = Pace {
 #[derive(Default)]
 pub struct Recorder {
     pub media: Mutex<Vec<Media>>,
+    announced: Mutex<Vec<String>>,
 }
 
 impl Listener for Recorder {
     fn connection_changed(&self, _: ConnectionStatus) {}
     fn data_changed(&self) {}
-    fn message_received(&self, _: i64, _: String, _: String) {}
+    fn message_received(&self, _: i64, _: String, text: String) {
+        self.announced.lock().unwrap().push(text);
+    }
     fn message_deleted(&self, _: i64) {}
     fn call_changed(&self, _: CallStatus) {}
     fn media_received(&self, media: Media) {
@@ -1863,6 +1866,26 @@ async fn replies_quote_what_the_receiver_knows() {
 
     run_sql(&alice, "DELETE FROM messages WHERE text = 'Coffee?'");
     assert_eq!(alice.last(to_bob).quote, quote(None, None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn muted_chats_receive_messages_without_announcing_them() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+
+    for (text, is_muted) in [("Loud", false), ("Quiet", true), ("Loud again", false)] {
+        bob.app.set_muted(to_alice, is_muted).unwrap();
+        alice.app.send_text(to_bob, text.into()).unwrap();
+        eventually("the text arrives", || {
+            bob.texts(to_alice).contains(&text.into())
+        })
+        .await;
+    }
+    eventually("the last text is announced", || {
+        *bob.recorder.announced.lock().unwrap() == ["Loud", "Loud again"]
+    })
+    .await;
+    assert_eq!(bob.app.conversations().unwrap()[0].unread, 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

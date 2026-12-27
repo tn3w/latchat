@@ -40,7 +40,12 @@ fun DetailsScreen(
         if (open.isConnectedContact) {
             SafetyNumber(open, R.string.safety_number, R.string.safety_explanation)
         }
-        if (open.isConnected) Rows { Timer(open) }
+        if (open.isConnected) {
+            Rows {
+                Timer(open)
+                MuteToggle(open)
+            }
+        }
         DeleteButton(open, onDeleted)
     }
 }
@@ -50,6 +55,14 @@ private fun Timer(conversation: Conversation) {
     val action = rememberAction()
     Selection(R.string.disappearing, TIMERS, conversation.timer) { seconds ->
         action { it.setTimer(conversation.id, seconds) }
+    }
+}
+
+@Composable
+private fun MuteToggle(conversation: Conversation) {
+    val action = rememberAction()
+    Toggle(R.string.mute_chat, R.string.mute_chat_hint, conversation.isMuted) { isOn ->
+        action { it.setMuted(conversation.id, isOn) }
     }
 }
 

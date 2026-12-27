@@ -878,7 +878,7 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
           ORDER BY state = 'connected' DESC LIMIT 1),
          substr(last.text, 1, 200), coalesce(last.sent_at, created_at) AS last_at,
          (SELECT count(*) FROM messages
-          WHERE conversation = conversations.id AND NOT is_read)
+          WHERE conversation = conversations.id AND NOT is_read), is_muted
          FROM conversations
          LEFT JOIN groups USING (id)
          LEFT JOIN messages AS last ON last.id = (SELECT max(id) FROM messages
@@ -901,6 +901,7 @@ pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {
             last_text: row.get(6)?,
             last_at: row.get(7)?,
             unread: row.get(8)?,
+            is_muted: row.get(9)?,
         })
     })
 }
@@ -956,6 +957,19 @@ pub fn set_verified(connection: &Connection, id: i64, is_verified: bool) -> Resu
     connection.execute(
         "UPDATE conversations SET is_verified = ? WHERE id = ?",
         params![is_verified, id],
+    )?;
+    Ok(())
+}
+
+pub fn is_muted(connection: &Connection, conversation: i64) -> Result<bool> {
+    let statement = "SELECT is_muted FROM conversations WHERE id = ?";
+    Ok(connection.query_row(statement, [conversation], |row| row.get(0))?)
+}
+
+pub fn set_muted(connection: &Connection, id: i64, is_muted: bool) -> Result<()> {
+    connection.execute(
+        "UPDATE conversations SET is_muted = ? WHERE id = ?",
+        params![is_muted, id],
     )?;
     Ok(())
 }

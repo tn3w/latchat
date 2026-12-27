@@ -14,8 +14,9 @@ use crate::content::{
 };
 use crate::database::{
     Contact, ContactState, Edited, NewMessage, clean_name, connect_contact, contact,
-    conversation_by_identifier, edit_message, is_newest, is_verified, mark_message_read,
-    pick_mailbox, query_all, settings, shared_conversation, store_message, store_notice,
+    conversation_by_identifier, edit_message, is_muted, is_newest, is_verified,
+    mark_message_read, pick_mailbox, query_all, settings, shared_conversation,
+    store_message, store_notice,
 };
 use crate::responses;
 use crate::secret::{Secret, Side};
@@ -745,7 +746,7 @@ fn store(
             hides_delivery: is_own,
         },
     )?;
-    if is_own {
+    if is_own || is_muted(connection, conversation)? {
         return Ok(Some(Event::Changed));
     }
     Ok(is_new.then_some(Event::Message {

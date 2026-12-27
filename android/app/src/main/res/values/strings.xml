@@ -104,6 +104,9 @@
     <string name="microphone_off">Microphone is off</string>
     <string name="minutes">%1$d min</string>
     <string name="mute">Mute</string>
+    <string name="mute_chat">Mute this chat</string>
+    <string name="mute_chat_hint">No notifications about new messages. Calls still ring, and nobody else learns about it.</string>
+    <string name="muted">Muted</string>
     <string name="name">Your name</string>
     <string name="name_explanation">Only people you invite see your name. There is no account and no registration.</string>
     <string name="name_of_contact">Has the name of one of your contacts but a different key. This can be somebody else, or a new device.</string>
