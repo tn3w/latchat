@@ -58,7 +58,7 @@ fun ConversationsScreen(navigate: (String) -> Unit) {
             TopAppBar(
                 title = {
                     Column {
-                        Text(stringResource(R.string.app_name))
+                        Logo()
                         Text(
                             context.describe(status),
                             style = MaterialTheme.typography.bodySmall,
@@ -79,7 +79,11 @@ fun ConversationsScreen(navigate: (String) -> Unit) {
     ) { padding ->
         if (conversations?.isEmpty() == true) {
             Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
-                EmptyState(R.string.empty, R.string.invite_somebody) {
+                EmptyState(
+                    R.drawable.empty_chats,
+                    R.string.empty,
+                    R.string.invite_somebody,
+                ) {
                     navigate("invite")
                 }
             }

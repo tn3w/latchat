@@ -16,6 +16,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -25,18 +26,23 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.rememberViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -49,8 +55,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.latchat.Latchat
 import uniffi.latchat.LatchatException
+import java.util.UUID
 
 private const val MAX_INVITE_LENGTH = 1000
+private const val PARALLAX = 4
 
 class MainActivity : ComponentActivity() {
     private val opened = MutableStateFlow<Intent?>(null)
@@ -183,8 +191,15 @@ private fun Unlocked(opened: MutableStateFlow<Intent?>) {
 
     when (isReady) {
         null -> Unit
+
         false -> SetupScreen { isReady = true }
-        true -> Main(opened)
+
+        // Forgets what the screens have loaded as soon as the app locks.
+        true -> CompositionLocalProvider(
+            LocalViewModelStoreOwner provides rememberViewModelStoreOwner(),
+        ) {
+            Main(opened)
+        }
     }
 }
 
@@ -204,7 +219,9 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
             ?.getStringExtra(Intent.EXTRA_TEXT)
             ?.take(MAX_INVITE_LENGTH)
         opened.value = null
-        if (conversation != 0L) navigation.navigate("chat/$conversation")
+        if (conversation != 0L) {
+            navigation.navigate("chat/$conversation") { popUpTo("conversations") }
+        }
         if (invite != null) {
             navigation.navigate("invite?received=${Uri.encode(invite)}")
         }
@@ -217,24 +234,37 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
 private fun Screens(navigation: NavHostController) {
     val id = listOf(navArgument("id") { type = NavType.LongType })
     val received = listOf(navArgument("received") { nullable = true })
-    val back: () -> Unit = { navigation.popBackStack() }
+    // Unlike popBackStack, this never removes the last screen.
+    val back: () -> Unit = { navigation.navigateUp() }
     val home: () -> Unit = { navigation.popBackStack("conversations", false) }
-    val invite: () -> Unit = { navigation.navigate("invite") }
+    val open: (String) -> Unit = { route ->
+        navigation.navigate(route) { launchSingleTop = true }
+    }
+    val invite = { open("invite") }
 
-    NavHost(navigation, "conversations") {
-        composable("conversations") { ConversationsScreen(navigation::navigate) }
+    NavHost(
+        navigation,
+        "conversations",
+        enterTransition = { slideIntoContainer(SlideDirection.Start) },
+        exitTransition = {
+            slideOutOfContainer(SlideDirection.Start) { it / PARALLAX }
+        },
+        popEnterTransition = { slideIntoContainer(SlideDirection.End) { it / PARALLAX } },
+        popExitTransition = { slideOutOfContainer(SlideDirection.End) },
+    ) {
+        composable("conversations") { ConversationsScreen(open) }
         composable("invite?received={received}", received) { entry ->
             InviteScreen(entry.arguments?.getString("received"), back)
         }
         composable("bridges") { SetupScreen(back) }
-        composable("settings") { SettingsScreen(back, navigation::navigate) }
+        composable("settings") { SettingsScreen(back, open) }
         composable("key") { KeyScreen(back) }
         composable("devices") { DevicesScreen(back) }
         composable("servers") { ServersScreen(back) }
         composable("lock") { LockSettingsScreen(back) }
         composable("group") { NewGroupScreen(back, invite) }
         composable("chat/{id}", id) { entry ->
-            ChatScreen(entry.arguments!!.getLong("id"), back, navigation::navigate)
+            ChatScreen(entry.arguments!!.getLong("id"), back, open)
         }
         composable("poll/{id}", id) { entry ->
             NewPollScreen(entry.arguments!!.getLong("id"), back)
@@ -245,13 +275,22 @@ private fun Screens(navigation: NavHostController) {
     }
 }
 
+private class Observed<T>(initial: T) : ViewModel() {
+    val value = mutableStateOf(initial)
+}
+
+// Keeps the last value while the screen is on the back stack, so that it does not start
+// empty when somebody goes back to it.
 @Composable
 fun <T> observe(initial: T, vararg keys: Any?, load: (Latchat) -> T): State<T> {
     val application = LocalContext.current.latchat
     val version by application.changes.collectAsState()
-    return produceState(initial, version, *keys) {
-        value = withContext(Dispatchers.IO) { load(application.core) }
+    val key = rememberSaveable { "${UUID.randomUUID()}" }
+    val observed = viewModel(key = key) { Observed(initial) }
+    LaunchedEffect(version, *keys) {
+        observed.value.value = withContext(Dispatchers.IO) { load(application.core) }
     }
+    return observed.value
 }
 
 @Composable

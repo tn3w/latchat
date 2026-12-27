@@ -3,15 +3,18 @@
 
 package dev.tn3w.latchat
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -43,10 +47,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -188,14 +197,40 @@ fun Choice(label: String, isChosen: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun EmptyState(text: Int, button: Int, onClick: () -> Unit) {
+fun EmptyState(picture: Int, text: Int, button: Int, onClick: () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().padding(32.dp),
+        Modifier.fillMaxWidth().padding(16.dp),
         Arrangement.spacedBy(16.dp),
         Alignment.CenterHorizontally,
     ) {
-        Text(stringResource(text), textAlign = TextAlign.Center)
+        Illustration(picture, stringResource(text))
         Button(onClick) { Text(stringResource(button)) }
+    }
+}
+
+@Composable
+fun Illustration(picture: Int, text: String) {
+    Column(
+        Modifier.fillMaxWidth().padding(16.dp),
+        Arrangement.spacedBy(16.dp),
+        Alignment.CenterHorizontally,
+    ) {
+        Image(painterResource(picture), null)
+        Text(text, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+fun Logo(style: TextStyle = LocalTextStyle.current) {
+    val name = stringResource(R.string.app_name)
+    val height = with(LocalDensity.current) { style.fontSize.toDp() * 1.3f }
+    Row(
+        Modifier.clearAndSetSemantics { contentDescription = name },
+        Arrangement.spacedBy(height / 5),
+        Alignment.CenterVertically,
+    ) {
+        Image(painterResource(R.drawable.logo), null, Modifier.size(height))
+        Text(stringResource(R.string.logo_text), style = style)
     }
 }
 

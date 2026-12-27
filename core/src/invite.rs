@@ -5,7 +5,7 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::database::{self, NewContact};
+use crate::database::{self, ContactState, NewContact};
 use crate::secret::{Secret, Side};
 use crate::{Error, Result, groups, signal, tor};
 
@@ -52,11 +52,30 @@ pub fn create(connection: &Connection, conversation: Option<i64>) -> Result<Stri
             is_primary: false,
         },
     )?;
+    encode_own(connection, secret, server, conversation.is_none())
+}
+
+pub fn unopened(connection: &Connection, conversation: i64) -> Result<Option<String>> {
+    let contacts = database::all_devices(connection, Some(conversation))?;
+    let invited = contacts.into_iter().find(|contact| {
+        contact.state == ContactState::Invited && contact.identity.is_none()
+    });
+    invited
+        .map(|contact| encode_own(connection, contact.secret, contact.reads_at, false))
+        .transpose()
+}
+
+fn encode_own(
+    connection: &Connection,
+    secret: Secret,
+    server: String,
+    is_device: bool,
+) -> Result<String> {
     let invite = Invite {
         secret: secret.0,
         identity: signal::own_identity(connection)?,
         server: Some(server).filter(|server| server != tor::DEFAULT_SERVER),
-        is_device: conversation.is_none(),
+        is_device,
     };
     invite.encode()
 }
