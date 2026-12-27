@@ -6,6 +6,7 @@ What changes for the people who use latchat. Versions follow
 ## Unreleased
 
 - Going back is fast and keeps the place in chats, also with the gesture
+- Search all messages on the phone
 - Delete single messages, your own ones for everybody
 - Reply to a message. This version cannot open the data of 0.1.0 and cannot write to it:
   uninstall 0.1.0 first, which deletes its chats

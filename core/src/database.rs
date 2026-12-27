@@ -15,9 +15,9 @@ use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation, Targ
 use crate::responses;
 use crate::secret::{Secret, Side};
 use crate::{
-    Conversation, ConversationState, Error, GroupMember, Mailbox, MemberWarning,
-    MessageState, Notice, Quote, Result, Settings, StoredMessage, groups, now, signal,
-    tor,
+    Conversation, ConversationState, Error, FoundMessage, GroupMember, Mailbox,
+    MemberWarning, MessageState, Notice, Quote, Result, Settings, StoredMessage, groups,
+    now, signal, tor,
 };
 
 pub const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -26,6 +26,7 @@ const DEVICE_INVITE_LIFETIME: i64 = 10 * 60 * 1000;
 pub const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
 // Members who are rarely online need this long to follow a change.
 const DIFFERENCE_PATIENCE: i64 = 2 * DAY;
+const MAX_FOUND_MESSAGES: u32 = 100;
 
 pub struct Database(Mutex<Connection>);
 
@@ -48,6 +49,11 @@ impl Database {
         let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
         connection.create_scalar_function("look", 1, flags, |context| {
             Ok(look(&context.get::<String>(0)?))
+        })?;
+        // SQLite itself only ignores the case of English letters.
+        connection.create_scalar_function("contains", 2, flags, |context| {
+            let text = context.get::<String>(0)?.to_lowercase();
+            Ok(text.contains(&context.get::<String>(1)?))
         })?;
 
         let database = Self(Mutex::new(connection));
@@ -783,6 +789,35 @@ pub fn messages(
     })?;
     messages.reverse();
     Ok(messages)
+}
+
+pub fn search(connection: &Connection, text: &str) -> Result<Vec<FoundMessage>> {
+    let text = text.trim().to_lowercase();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let statement = "SELECT found.id, conversation, name, sender, substr(text, 1, 200),
+         sent_at,
+         (SELECT count(*) FROM messages AS newer
+          WHERE newer.conversation = found.conversation AND newer.id > found.id
+          AND (newer.expires_at IS NULL OR newer.expires_at > ?2))
+         FROM messages AS found
+         JOIN conversations ON conversations.id = conversation
+         WHERE notice IS NULL AND contains(text, ?1)
+             AND (expires_at IS NULL OR expires_at > ?2)
+         ORDER BY found.id DESC LIMIT ?3";
+    let values = params![text, now(), MAX_FOUND_MESSAGES];
+    query_all(connection, statement, values, |row| {
+        Ok(FoundMessage {
+            id: row.get(0)?,
+            conversation: row.get(1)?,
+            name: row.get(2)?,
+            sender: row.get(3)?,
+            text: row.get(4)?,
+            sent_at: row.get(5)?,
+            newer_messages: row.get(6)?,
+        })
+    })
 }
 
 pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {

@@ -212,6 +212,17 @@ pub struct StoredMessage {
     pub quote: Option<Quote>,
 }
 
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FoundMessage {
+    pub id: i64,
+    pub conversation: i64,
+    pub name: String,
+    pub sender: Option<String>,
+    pub text: String,
+    pub sent_at: i64,
+    pub newer_messages: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Quote {
     pub sender: Option<String>,
@@ -546,6 +557,10 @@ impl Latchat {
 
     pub fn messages(&self, conversation: i64, count: u32) -> Result<Vec<StoredMessage>> {
         self.read(|connection| database::messages(connection, conversation, count))
+    }
+
+    pub fn search(&self, text: String) -> Result<Vec<FoundMessage>> {
+        self.read(|connection| database::search(connection, &text))
     }
 
     pub fn mark_read(&self, conversation: i64) -> Result<()> {

@@ -9,6 +9,7 @@ use latchat::{CallStatus, ConnectionStatus, Latchat, Listener, Media};
 use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
+    | search <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
     | device | link <invite> | devices | confirm <id> | remove-device <id>
     | reply <message> <text> | delete <message> | react <message> <emoji>
@@ -112,6 +113,11 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
                 }
             }
             app.mark_read(id.parse()?)?;
+        }
+        ["search", ..] => {
+            for found in app.search(words[1..].join(" "))? {
+                println!("[{}] #{} {}", found.conversation, found.id, found.text);
+            }
         }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
         ["reply", message, text] => app.reply(message.parse()?, (*text).into())?,

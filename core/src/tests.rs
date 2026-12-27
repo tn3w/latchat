@@ -1761,6 +1761,29 @@ async fn replies_quote_what_the_receiver_knows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn search_finds_visible_messages_in_any_case() {
+    let server = Server::start();
+    let (alice, _bob, to_bob, _) = friends(&server.network).await;
+    for text in ["Über den Fluss", "100% sure", "Later"] {
+        alice.app.send_text(to_bob, text.into()).unwrap();
+    }
+    let search = |text: &str| alice.app.search(text.into()).unwrap();
+
+    let found = search(" ÜBER ").remove(0);
+    assert_eq!((found.conversation, found.name.as_str()), (to_bob, "Bob"));
+    assert_eq!(found.newer_messages, 2);
+    assert_eq!(search("0%").len(), 1);
+    assert!(search("%").len() == 1 && search(" ").is_empty());
+
+    run_sql(
+        &alice,
+        "UPDATE messages SET expires_at = 1 WHERE text = 'Later'",
+    );
+    assert!(search("later").is_empty());
+    assert_eq!(search("über")[0].newer_messages, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_the_writer_deletes_a_message_for_everybody() {
     let server = Server::start();
     let trip = trip(&server.network).await;

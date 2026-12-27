@@ -93,11 +93,11 @@ private const val PAGE_SIZE = 100
 private val PREVIEWED_KINDS = setOf("image", "video", "audio")
 
 @Composable
-fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
+fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) -> Unit) {
     val application = LocalContext.current.latchat
     val action = rememberAction()
     // All messages at once could fill the memory if a contact sends very many.
-    var count by rememberSaveable { mutableIntStateOf(PAGE_SIZE) }
+    var count by rememberSaveable { mutableIntStateOf(startAt + PAGE_SIZE) }
     val messages by observe<List<StoredMessage>?>(null, id, count) {
         it.messages(id, count.toUInt())
     }
@@ -114,8 +114,9 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
     LaunchedEffect(newest) {
         action { it.markRead(id) }
         if (newest == null || newest == shownNewest) return@LaunchedEffect
+        val isFirst = shownNewest == null
         shownNewest = newest
-        list.animateScrollToItem(0)
+        if (isFirst) list.scrollToItem(startAt) else list.animateScrollToItem(0)
     }
     val isAtOldest = !list.canScrollForward && messages?.size == count
     LaunchedEffect(isAtOldest) { if (isAtOldest) count += PAGE_SIZE }

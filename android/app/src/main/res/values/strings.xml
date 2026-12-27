@@ -118,6 +118,7 @@
     <string name="no_messages">No messages</string>
     <string name="not_primary">Your first device links and removes devices. Compare the number above with the one shown there, then confirm this device there.</string>
     <string name="not_verified">Not verified</string>
+    <string name="nothing_found">No message contains this text</string>
     <string name="notifications">Notifications show</string>
     <string name="notify_name">Only the name</string>
     <string name="notify_nothing">Nothing</string>
@@ -159,6 +160,8 @@
     <string name="scan_server">Scan the code of a server</string>
     <string name="screenshots">Allow screenshots</string>
     <string name="screenshots_hint">Also shows LatChat in the app switcher</string>
+    <string name="search">Search</string>
+    <string name="search_messages">Search all messages</string>
     <string name="section_chats">Chats</string>
     <string name="section_connection">Connection</string>
     <string name="section_identity">You</string>

@@ -233,6 +233,7 @@ private fun Main(opened: MutableStateFlow<Intent?>) {
 @Composable
 private fun Screens(navigation: NavHostController) {
     val id = listOf(navArgument("id") { type = NavType.LongType })
+    val startAt = navArgument("startAt") { defaultValue = 0 }
     val received = listOf(navArgument("received") { nullable = true })
     // Unlike popBackStack, this never removes the last screen.
     val back: () -> Unit = { navigation.navigateUp() }
@@ -263,8 +264,10 @@ private fun Screens(navigation: NavHostController) {
         composable("servers") { ServersScreen(back) }
         composable("lock") { LockSettingsScreen(back) }
         composable("group") { NewGroupScreen(back, invite) }
-        composable("chat/{id}", id) { entry ->
-            ChatScreen(entry.arguments!!.getLong("id"), back, open)
+        composable("search") { SearchScreen(back, open) }
+        composable("chat/{id}?startAt={startAt}", id + startAt) { entry ->
+            val arguments = entry.arguments!!
+            ChatScreen(arguments.getLong("id"), arguments.getInt("startAt"), back, open)
         }
         composable("poll/{id}", id) { entry ->
             NewPollScreen(entry.arguments!!.getLong("id"), back)
