@@ -75,14 +75,7 @@ pub fn send_hello(
 
 pub fn send_card(connection: &Connection, contact: &Contact, card: &Card) -> Result<()> {
     let bytes = postcard::to_stdvec(card)?;
-    enqueue(connection, contact, None, Kind::Message, &bytes)
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Message,
-    Bulk,
-    Receipt,
+    enqueue(connection, contact, None, false, &bytes)
 }
 
 fn enqueue_content(
@@ -115,13 +108,7 @@ fn enqueue_content(
         FRAGMENT_SIZE
     };
     let chunks = bytes.chunks(size);
-    let kind = if is_receipt {
-        Kind::Receipt
-    } else if chunks.len() > BULK_FRAGMENTS {
-        Kind::Bulk
-    } else {
-        Kind::Message
-    };
+    let is_bulk = !is_receipt && chunks.len() > BULK_FRAGMENTS;
     let total = chunks.len() as u16;
 
     for (position, chunk) in (0..).zip(chunks) {
@@ -132,12 +119,12 @@ fn enqueue_content(
             bytes: chunk.to_vec(),
         };
         let plain = postcard::to_stdvec(&fragment)?;
-        if kind == Kind::Bulk {
+        if is_bulk {
             enqueue_plain(connection, contact, identifier, &plain)?;
             continue;
         }
         let sealed = signal::encrypt(connection, contact.id, &plain)?;
-        enqueue(connection, contact, Some(identifier), kind, &sealed)?;
+        enqueue(connection, contact, Some(identifier), is_receipt, &sealed)?;
     }
     Ok(())
 }
@@ -153,7 +140,7 @@ fn enqueue(
     connection: &Connection,
     contact: &Contact,
     identifier: Option<Identifier>,
-    kind: Kind,
+    is_receipt: bool,
     plain: &[u8],
 ) -> Result<()> {
     let reader = contact.side.other();
@@ -161,15 +148,14 @@ fn enqueue(
     connection.execute(
         "INSERT INTO outbox
          (contact, message, secret, blob, hash, is_receipt, is_bulk, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, FALSE, ?)",
         params![
             contact.id,
             identifier,
             contact.secret,
             blob,
             hash(&blob),
-            kind == Kind::Receipt,
-            kind == Kind::Bulk,
+            is_receipt,
             now(),
         ],
     )?;
