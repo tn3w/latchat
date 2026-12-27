@@ -1,15 +1,15 @@
 // Copyright the latchat contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha512};
 
 use crate::content::{Content, Identifier, Member, SharedConversation};
 use crate::database::{
     Contact, ContactState, DAY, NewContact, clean_name, connected_contact, contact,
     conversation_by_identifier, create_contact, create_conversation, devices, own_name,
-    pick_mailbox, query_all, set_verified, settings, shared_conversation, store_notice,
-    text_setting,
+    pick_mailbox, query_all, select_contacts, set_verified, settings,
+    shared_conversation, store_notice, text_setting,
 };
 use crate::devices::own_standing;
 use crate::outbox::{send, send_card};
@@ -125,17 +125,17 @@ fn insert_member(
 }
 
 pub fn add_device(connection: &Connection, device: &Contact) -> Result<()> {
-    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
     let memberships: Vec<(i64, Identifier)> = if device.is_own_device() {
         let statement = "SELECT id, identifier FROM groups JOIN conversations USING (id)
              WHERE admin IS NULL";
-        query_all(connection, statement, [], read)?
+        query_all(connection, statement, [], |row| row.try_into())?
     } else {
         let statement = "SELECT DISTINCT groups.id, person FROM groups
              JOIN members ON group_id = groups.id
              JOIN contacts ON contacts.id = members.contact
              WHERE admin IS NULL AND conversation = ?";
-        query_all(connection, statement, [device.conversation], read)?
+        let values = [device.conversation];
+        query_all(connection, statement, values, |row| row.try_into())?
     };
 
     for (id, person) in memberships {
@@ -193,10 +193,9 @@ pub fn leave(connection: &Connection, id: i64) -> Result<()> {
 }
 
 pub fn connected_members(connection: &Connection, id: i64) -> Result<Vec<Contact>> {
-    let statement = "SELECT contact FROM members JOIN contacts ON contacts.id = contact
-         WHERE group_id = ? AND state = 'connected'";
-    let ids: Vec<i64> = query_all(connection, statement, [id], |row| row.get(0))?;
-    ids.into_iter().map(|id| contact(connection, id)).collect()
+    let condition = "state = 'connected'
+         AND id IN (SELECT contact FROM members WHERE group_id = ?)";
+    select_contacts(connection, condition, [id])
 }
 
 pub fn has_member(connection: &Connection, id: i64, contact: &Contact) -> Result<bool> {
@@ -236,9 +235,9 @@ pub fn tell_a_number(connection: &Connection, chance: f64) -> Result<()> {
         "SELECT group_id, contact FROM members JOIN contacts ON contacts.id = contact
          WHERE state = 'connected' AND coalesce(told_at, 0) < ?
          ORDER BY random() LIMIT 1";
-    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
-    let found = connection
-        .query_row(statement, [now() - NUMBER_INTERVAL], read)
+    let oldest = now() - NUMBER_INTERVAL;
+    let found: Option<(i64, i64)> = connection
+        .query_row(statement, [oldest], |row| row.try_into())
         .optional()?;
     let Some((id, contact)) = found else {
         return Ok(());
@@ -424,7 +423,7 @@ pub fn name_of(connection: &Connection, id: i64, contact: &Contact) -> Result<St
          FROM members AS member WHERE group_id = ? AND identity = ?";
     let values = params![id, contact.identity];
     let found: Option<(String, i64)> = connection
-        .query_row(statement, values, |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row(statement, values, |row| row.try_into())
         .optional()?;
     Ok(match found {
         None => contact.name.clone(),

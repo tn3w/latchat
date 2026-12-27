@@ -14,7 +14,7 @@ use crate::content::{
 };
 use crate::database::{
     Contact, ContactState, DAY, UNDELIVERED_LIFETIME, contact, devices, query_all,
-    settings, shared_conversation,
+    select_contacts, settings, shared_conversation,
 };
 use crate::secret::{Secret, Side};
 use crate::signal::{self, Card};
@@ -220,27 +220,12 @@ pub fn due(connection: &Connection, limit_per_contact: usize) -> Result<Vec<Due>
 }
 
 pub fn load(connection: &Connection, id: i64) -> Result<(Address, Vec<u8>)> {
-    let (contact, secret, side, content, is_encrypted): (
-        i64,
-        Secret,
-        Side,
-        Vec<u8>,
-        bool,
-    ) = connection.query_row(
-        "SELECT contact, outbox.secret, is_inviter, coalesce(blob, plain),
-                 blob IS NOT NULL
-             FROM outbox JOIN contacts ON contacts.id = contact WHERE outbox.id = ?",
-        [id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
-    )?;
+    let statement = "SELECT contact, outbox.secret, is_inviter, coalesce(blob, plain),
+             blob IS NOT NULL
+         FROM outbox JOIN contacts ON contacts.id = contact WHERE outbox.id = ?";
+    let found: (i64, Secret, Side, Vec<u8>, bool) =
+        connection.query_row(statement, [id], |row| row.try_into())?;
+    let (contact, secret, side, content, is_encrypted) = found;
     let reader = side.other();
     let address = secret.write_address(reader);
     if is_encrypted {
@@ -408,10 +393,9 @@ fn is_late(connection: &Connection, contact: &Contact) -> Result<bool> {
 }
 
 fn unconfirmed(connection: &Connection, newest: i64) -> Result<Vec<Contact>> {
-    let statement = "SELECT id FROM contacts WHERE state = 'connected'
+    let condition = "state = 'connected'
          AND id IN (SELECT contact FROM receipts WHERE received_at <= ?)";
-    let ids: Vec<i64> = query_all(connection, statement, [newest], |row| row.get(0))?;
-    ids.into_iter().map(|id| contact(connection, id)).collect()
+    select_contacts(connection, condition, [newest])
 }
 
 fn send_receipts(connection: &Connection, contact: i64, newest: i64) -> Result<()> {
