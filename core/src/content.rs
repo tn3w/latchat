@@ -17,6 +17,16 @@ pub const MAX_FRAGMENTS: usize =
 
 pub type Identifier = [u8; 16];
 
+pub type Fingerprint = [u8; 32];
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Target {
+    pub author: Vec<u8>,
+    pub message: Identifier,
+    // The author could show everybody another message under the same identifier.
+    pub fingerprint: Fingerprint,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Fragment {
     pub message: Identifier,
@@ -58,13 +68,19 @@ pub enum Content {
         text: String,
         file: Option<File>,
         poll: Option<Poll>,
+        // Without the quoted text, because a sender could change it.
+        reply_to: Option<Target>,
         timer: u32,
     },
     Response {
         conversation: Option<Identifier>,
+        target: Target,
+        answer: Answer,
+    },
+    Delete {
+        conversation: Option<Identifier>,
         author: Vec<u8>,
         message: Identifier,
-        answer: Answer,
     },
     Read {
         conversation: Option<Identifier>,
@@ -166,11 +182,7 @@ pub struct Poll {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Answer {
     Reaction(Option<String>),
-    Votes {
-        // The author could show everybody the options in another order.
-        poll: [u8; 32],
-        options: Vec<u32>,
-    },
+    Votes(Vec<u32>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

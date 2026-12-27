@@ -136,5 +136,5 @@ private fun CaptchaFields(
 ) {
     val picture = remember(captcha) { decodeBitmap(captcha.image)?.asImageBitmap() }
     picture?.let { Image(it, stringResource(R.string.captcha), Modifier.fillMaxWidth()) }
-    LineField(R.string.captcha, solution, onChange)
+    LineField(R.string.captcha, solution, onChange = onChange)
 }

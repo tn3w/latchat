@@ -11,12 +11,13 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use unicode_security::skeleton;
 use zeroize::Zeroizing;
 
-use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation};
-use crate::responses::{self, Target};
+use crate::content::{Identifier, MAX_NAME_LENGTH, Poll, SharedConversation, Target};
+use crate::responses;
 use crate::secret::{Secret, Side};
 use crate::{
-    Conversation, ConversationState, Error, GroupMember, Mailbox, MemberWarning,
-    MessageState, Notice, Result, Settings, StoredMessage, groups, now, signal, tor,
+    Conversation, ConversationState, Error, FoundMessage, GroupMember, Mailbox,
+    MemberWarning, MessageState, Notice, Quote, Result, Settings, StoredMessage, groups,
+    now, signal, tor,
 };
 
 pub const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -25,6 +26,7 @@ const DEVICE_INVITE_LIFETIME: i64 = 10 * 60 * 1000;
 pub const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
 // Members who are rarely online need this long to follow a change.
 const DIFFERENCE_PATIENCE: i64 = 2 * DAY;
+const MAX_FOUND_MESSAGES: u32 = 100;
 
 pub struct Database(Mutex<Connection>);
 
@@ -47,6 +49,11 @@ impl Database {
         let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
         connection.create_scalar_function("look", 1, flags, |context| {
             Ok(look(&context.get::<String>(0)?))
+        })?;
+        // SQLite itself only ignores the case of English letters.
+        connection.create_scalar_function("contains", 2, flags, |context| {
+            let text = context.get::<String>(0)?.to_lowercase();
+            Ok(text.contains(&context.get::<String>(1)?))
         })?;
 
         let database = Self(Mutex::new(connection));
@@ -138,6 +145,10 @@ pub fn forget_expired(connection: &Connection) -> Result<bool> {
     )?;
     connection.execute("DELETE FROM fragments WHERE received_at < ?", [oldest])?;
     connection.execute("DELETE FROM early_messages WHERE received_at < ?", [oldest])?;
+    connection.execute(
+        "DELETE FROM deletions WHERE received_at < ?",
+        [now - UNDELIVERED_LIFETIME],
+    )?;
     connection.execute(
         "DELETE FROM responses WHERE received_at < ? AND NOT EXISTS
          (SELECT 1 FROM messages WHERE messages.conversation = responses.conversation
@@ -617,6 +628,7 @@ pub struct NewMessage<'a> {
     pub mime: Option<&'a str>,
     pub file: Option<&'a [u8]>,
     pub poll: Option<&'a Poll>,
+    pub reply_to: Option<&'a Target>,
     pub sent_at: i64,
     pub timer: u32,
     pub hides_delivery: bool,
@@ -629,8 +641,9 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
     let poll = message.poll.map(serde_json::to_string).transpose();
     let stored = connection.execute(
         "INSERT OR IGNORE INTO messages (conversation, identifier, author, sender, text,
-         mime, file, poll, sent_at, is_read, timer, expires_at, hides_delivery)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         mime, file, poll, reply_author, reply_message, reply_fingerprint, fingerprint,
+         sent_at, is_read, timer, expires_at, hides_delivery)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             message.conversation,
             message.identifier,
@@ -640,6 +653,15 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             message.mime,
             message.file,
             poll.map_err(|_| Error::Storage)?,
+            message.reply_to.map(|target| &target.author),
+            message.reply_to.map(|target| target.message),
+            message.reply_to.map(|target| target.fingerprint),
+            responses::fingerprint(
+                message.text,
+                message.poll,
+                message.file,
+                message.reply_to
+            )?,
             message.sent_at,
             is_own,
             message.timer,
@@ -707,21 +729,29 @@ pub fn messages(
              WHERE conversation IS NOT NULL AND message IS NOT NULL
              GROUP BY message, contact
          )
-         SELECT id, sender, text, mime, notice, sent_at, expires_at, is_seen,
-         hides_delivery,
-         (SELECT count(*) FROM waiting WHERE message = identifier),
-         (SELECT count(*) FROM waiting WHERE message = identifier AND is_unsent),
-         hex(author), author, identifier, poll
-         FROM messages
-         WHERE conversation = ? AND (expires_at IS NULL OR expires_at > ?)
-         ORDER BY id DESC LIMIT ?";
-    let values = params![conversation, now(), count];
+         SELECT shown.id, shown.sender, shown.text, shown.mime, shown.notice,
+         shown.sent_at, shown.expires_at, shown.is_seen, shown.hides_delivery,
+         (SELECT count(*) FROM waiting WHERE message = shown.identifier),
+         (SELECT count(*) FROM waiting
+          WHERE message = shown.identifier AND is_unsent),
+         hex(shown.author), shown.author, shown.identifier, shown.poll,
+         shown.reply_author IS NOT NULL, quoted.sender, substr(quoted.text, 1, 200),
+         shown.author = ?4 OR shown.author IN (SELECT identity FROM contacts
+          WHERE conversation IS NULL AND state = 'connected')
+         FROM messages AS shown
+         LEFT JOIN messages AS quoted ON quoted.conversation = shown.conversation
+             AND quoted.author = shown.reply_author
+             AND quoted.identifier = shown.reply_message
+             AND quoted.fingerprint = shown.reply_fingerprint
+             AND (quoted.expires_at IS NULL OR quoted.expires_at > ?2)
+         WHERE shown.conversation = ?1
+             AND (shown.expires_at IS NULL OR shown.expires_at > ?2)
+         ORDER BY shown.id DESC LIMIT ?3";
+    let own = signal::own_identity(connection)?;
+    let values = params![conversation, now(), count, own];
     let responses = responses::all(connection, conversation)?;
     let mut messages = query_all(connection, statement, values, |row| {
-        let target = Target {
-            author: row.get(12)?,
-            message: row.get(13)?,
-        };
+        let target = (row.get(12)?, row.get(13)?);
         let responses = responses.get(&target).map_or(&[][..], Vec::as_slice);
         let text: String = row.get(2)?;
         let poll: Option<String> = row.get(14)?;
@@ -750,14 +780,53 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
             reactions: responses::reactions(responses),
+            is_deletable_for_all: row.get(18)?,
+            quote: row
+                .get::<_, bool>(15)?
+                .then(|| {
+                    Ok::<_, rusqlite::Error>(Quote {
+                        sender: row.get(16)?,
+                        text: row.get(17)?,
+                    })
+                })
+                .transpose()?,
             poll: poll
                 .and_then(|poll| serde_json::from_str(&poll).ok())
-                .map(|poll| responses::count(&text, poll, responses)),
+                .map(|poll| responses::count(poll, responses)),
             text,
         })
     })?;
     messages.reverse();
     Ok(messages)
+}
+
+pub fn search(connection: &Connection, text: &str) -> Result<Vec<FoundMessage>> {
+    let text = text.trim().to_lowercase();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let statement = "SELECT found.id, conversation, name, sender, substr(text, 1, 200),
+         sent_at,
+         (SELECT count(*) FROM messages AS newer
+          WHERE newer.conversation = found.conversation AND newer.id > found.id
+          AND (newer.expires_at IS NULL OR newer.expires_at > ?2))
+         FROM messages AS found
+         JOIN conversations ON conversations.id = conversation
+         WHERE notice IS NULL AND contains(text, ?1)
+             AND (expires_at IS NULL OR expires_at > ?2)
+         ORDER BY found.id DESC LIMIT ?3";
+    let values = params![text, now(), MAX_FOUND_MESSAGES];
+    query_all(connection, statement, values, |row| {
+        Ok(FoundMessage {
+            id: row.get(0)?,
+            conversation: row.get(1)?,
+            name: row.get(2)?,
+            sender: row.get(3)?,
+            text: row.get(4)?,
+            sent_at: row.get(5)?,
+            newer_messages: row.get(6)?,
+        })
+    })
 }
 
 pub fn conversations(connection: &Connection) -> Result<Vec<Conversation>> {

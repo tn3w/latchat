@@ -9,9 +9,11 @@ use latchat::{CallStatus, ConnectionStatus, Latchat, Listener, Media};
 use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
+    | search <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
     | device | link <invite> | devices | confirm <id> | remove-device <id>
-    | react <message> <emoji> | poll <id> <question>,<option>,<option>...
+    | reply <message> <text> | delete <message> | react <message> <emoji>
+    | poll <id> <question>,<option>,<option>...
     | vote <message> <option> | number <id>
     | servers | host | use-server <onion> | drop-server <onion>
     | send-file <id> <path> | save <id> <directory> | call <id>
@@ -28,6 +30,10 @@ impl Listener for Printer {
 
     fn message_received(&self, conversation: i64, sender: String, text: String) {
         println!("[{conversation}] {sender}: {text}");
+    }
+
+    fn message_deleted(&self, conversation: i64) {
+        println!("[{conversation}] a message was deleted");
     }
 
     fn call_changed(&self, status: CallStatus) {
@@ -112,7 +118,14 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
             }
             app.mark_read(id.parse()?)?;
         }
+        ["search", ..] => {
+            for found in app.search(words[1..].join(" "))? {
+                println!("[{}] #{} {}", found.conversation, found.id, found.text);
+            }
+        }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
+        ["reply", message, text] => app.reply(message.parse()?, (*text).into())?,
+        ["delete", message] => app.delete_message(message.parse()?)?,
         ["react", message, emoji] => {
             app.react(message.parse()?, Some((*emoji).into()))?
         }

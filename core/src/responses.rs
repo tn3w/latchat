@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::content::{Answer, Identifier, MAX_POLL_OPTIONS, Poll};
+use crate::content::{Answer, Fingerprint, Identifier, MAX_POLL_OPTIONS, Poll, Target};
 use crate::database::{Contact, query_all};
 use crate::{Error, PollOption, PollResult, Reaction, Result, groups, now};
 
@@ -19,11 +19,8 @@ pub const REACTIONS: [&str; 40] = [
 
 const MAX_EARLY_RESPONSES: i64 = 64;
 
-#[derive(Eq, Hash, PartialEq)]
-pub struct Target {
-    pub author: Vec<u8>,
-    pub message: Identifier,
-}
+// By the author and the identifier of the message.
+type Responses = HashMap<(Vec<u8>, Identifier), Vec<Response>>;
 
 pub struct Response {
     name: Option<String>,
@@ -34,7 +31,7 @@ pub fn is_valid(answer: &Answer) -> bool {
     match answer {
         Answer::Reaction(None) => true,
         Answer::Reaction(Some(emoji)) => REACTIONS.contains(&emoji.as_str()),
-        Answer::Votes { options, .. } => {
+        Answer::Votes(options) => {
             options.len() <= MAX_POLL_OPTIONS
                 && options.iter().all(|vote| *vote < MAX_POLL_OPTIONS as u32)
         }
@@ -42,35 +39,27 @@ pub fn is_valid(answer: &Answer) -> bool {
 }
 
 pub fn target(connection: &Connection, message: i64) -> Result<(i64, Target)> {
-    let statement = "SELECT conversation, author, identifier FROM messages
+    let statement = "SELECT conversation, author, identifier, fingerprint FROM messages
          WHERE id = ? AND notice IS NULL";
     let found = connection.query_row(statement, [message], |row| {
         let target = Target {
             author: row.get(1)?,
             message: row.get(2)?,
+            fingerprint: row.get(3)?,
         };
         Ok((row.get(0)?, target))
     });
     found.optional()?.ok_or(Error::UnknownConversation)
 }
 
-pub fn vote(connection: &Connection, message: i64, options: Vec<u32>) -> Result<Answer> {
-    let statement = "SELECT text, poll FROM messages WHERE id = ? AND poll NOT NULL";
-    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
-    let (text, poll): (String, String) = connection
-        .query_row(statement, [message], read)
-        .optional()?
-        .ok_or(Error::InvalidMessage)?;
-    let poll = serde_json::from_str(&poll).map_err(|_| Error::Storage)?;
-    Ok(Answer::Votes {
-        poll: digest(&text, &poll),
-        options,
-    })
-}
-
-fn digest(question: &str, poll: &Poll) -> [u8; 32] {
-    let bytes = postcard::to_stdvec(&(question, poll)).expect("texts can be encoded");
-    Sha256::digest(bytes).into()
+pub fn fingerprint(
+    text: &str,
+    poll: Option<&Poll>,
+    file: Option<&[u8]>,
+    reply_to: Option<&Target>,
+) -> Result<Fingerprint> {
+    let file = file.map(|bytes| -> Fingerprint { Sha256::digest(bytes).into() });
+    Ok(Sha256::digest(postcard::to_stdvec(&(text, poll, file, reply_to))?).into())
 }
 
 fn count_early(connection: &Connection, conversation: i64, person: &[u8]) -> Result<i64> {
@@ -102,16 +91,19 @@ pub fn store(
         .map(|sender| groups::name_of(connection, conversation, sender))
         .transpose()?;
     connection.execute(
-        "INSERT INTO responses (conversation, author, message, person, is_vote, name,
-         answer, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO responses (conversation, author, message, fingerprint, person,
+         is_vote, name, answer, sent_at, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT DO UPDATE SET name = excluded.name, answer = excluded.answer,
-         sent_at = excluded.sent_at WHERE excluded.sent_at >= sent_at",
+         fingerprint = excluded.fingerprint, sent_at = excluded.sent_at
+         WHERE excluded.sent_at >= sent_at",
         params![
             conversation,
             target.author,
             target.message,
+            target.fingerprint,
             person,
-            matches!(answer, Answer::Votes { .. }),
+            matches!(answer, Answer::Votes(_)),
             name,
             serde_json::to_string(answer).map_err(|_| Error::Storage)?,
             sent_at,
@@ -121,18 +113,13 @@ pub fn store(
     Ok(())
 }
 
-pub fn all(
-    connection: &Connection,
-    conversation: i64,
-) -> Result<HashMap<Target, Vec<Response>>> {
+pub fn all(connection: &Connection, conversation: i64) -> Result<Responses> {
     let statement = "SELECT author, message, responses.name, answer
          FROM responses JOIN messages USING (conversation, author)
-         WHERE conversation = ? AND identifier = message ORDER BY received_at";
+         WHERE conversation = ? AND identifier = message
+         AND messages.fingerprint = responses.fingerprint ORDER BY received_at";
     let rows = query_all(connection, statement, [conversation], |row| {
-        let target = Target {
-            author: row.get(0)?,
-            message: row.get(1)?,
-        };
+        let target = (row.get(0)?, row.get(1)?);
         Ok((target, row.get(2)?, row.get::<_, String>(3)?))
     })?;
 
@@ -168,8 +155,7 @@ pub fn reactions(responses: &[Response]) -> Vec<Reaction> {
     reactions
 }
 
-pub fn count(question: &str, poll: Poll, responses: &[Response]) -> PollResult {
-    let asked = digest(question, &poll);
+pub fn count(poll: Poll, responses: &[Response]) -> PollResult {
     let mut options: Vec<PollOption> = poll
         .options
         .into_iter()
@@ -180,16 +166,9 @@ pub fn count(question: &str, poll: Poll, responses: &[Response]) -> PollResult {
         })
         .collect();
     for Response { name, answer } in responses {
-        let Answer::Votes {
-            poll: answered,
-            options: votes,
-        } = answer
-        else {
+        let Answer::Votes(votes) = answer else {
             continue;
         };
-        if *answered != asked {
-            continue;
-        }
         let limit = if poll.allows_several { votes.len() } else { 1 };
         for (index, option) in (0..).zip(&mut options) {
             if !votes.iter().take(limit).any(|vote| *vote == index) {

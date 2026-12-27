@@ -23,6 +23,7 @@ import uniffi.latchat.ConnectionStatus
 import uniffi.latchat.Latchat
 import uniffi.latchat.Listener
 import uniffi.latchat.Media
+import uniffi.latchat.NotificationDetail
 import uniffi.latchat.Settings
 import uniffi.latchat.forgetTorTraces
 import java.io.File
@@ -161,6 +162,11 @@ class LatchatApplication :
         notifications.showMessage(conversation, sender, text, core.settings())
     }
 
+    override fun messageDeleted(conversation: Long) {
+        if (core.settings().notifications != NotificationDetail.NAME_AND_TEXT) return
+        notifications.cancelMessages(conversation)
+    }
+
     override fun callChanged(status: CallStatus) {
         if (status.state == CallState.CONNECTED) {
             callConnectedAt = SystemClock.elapsedRealtime()
@@ -169,8 +175,10 @@ class LatchatApplication :
             locksAfterCall = false
             lock()
         }
+        // Callers could otherwise cover the app by hanging up again and again.
+        val wasRinging = call.value?.state == CallState.INCOMING
         call.value = status.takeIf { it.state != CallState.ENDED }
-        endedCall.value = status.takeIf { it.state == CallState.ENDED }
+        endedCall.value = status.takeIf { it.state == CallState.ENDED && !wasRinging }
         notifications.showCall(status, core.settings())
         scope.launch {
             delay(2.seconds)

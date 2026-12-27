@@ -43,7 +43,9 @@
     <string name="default_timer">Timer for new chats</string>
     <string name="delete">Delete</string>
     <string name="delete_contact">Delete contact</string>
+    <string name="delete_own">Delete this message for everybody? It also disappears from the phones of the others, unless their app was changed to keep it.</string>
     <string name="delete_question">Delete this and all its messages?</string>
+    <string name="delete_received">Delete this message on your devices? The others keep it.</string>
     <string name="delivery">Delivery confirmations</string>
     <string name="delivery_hint">Let contacts see that a message has arrived. The apps still exchange a technical receipt, hours later at a random time.</string>
     <string name="details">Details</string>
@@ -96,6 +98,7 @@
     <string name="menu">Menu</string>
     <string name="message">Message</string>
     <string name="message_channel">Messages</string>
+    <string name="message_gone">This message is not here any more</string>
     <string name="microphone_off">Microphone is off</string>
     <string name="minutes">%1$d min</string>
     <string name="mute">Mute</string>
@@ -115,6 +118,7 @@
     <string name="no_messages">No messages</string>
     <string name="not_primary">Your first device links and removes devices. Compare the number above with the one shown there, then confirm this device there.</string>
     <string name="not_verified">Not verified</string>
+    <string name="nothing_found">No message contains this text</string>
     <string name="notifications">Notifications show</string>
     <string name="notify_name">Only the name</string>
     <string name="notify_nothing">Nothing</string>
@@ -147,6 +151,7 @@
     <string name="repeat_password">Repeat password</string>
     <string name="safety_explanation">Compare this number with your contact in person or by voice. If both phones show the same number, nobody is between you.</string>
     <string name="safety_number">Safety number</string>
+    <string name="reply">Reply</string>
     <string name="save">Save</string>
     <string name="scan">Scan an invite</string>
     <string name="scan_device">Scan the code of the other device</string>
@@ -155,6 +160,8 @@
     <string name="scan_server">Scan the code of a server</string>
     <string name="screenshots">Allow screenshots</string>
     <string name="screenshots_hint">Also shows LatChat in the app switcher</string>
+    <string name="search">Search</string>
+    <string name="search_messages">Search all messages</string>
     <string name="section_chats">Chats</string>
     <string name="section_connection">Connection</string>
     <string name="section_identity">You</string>

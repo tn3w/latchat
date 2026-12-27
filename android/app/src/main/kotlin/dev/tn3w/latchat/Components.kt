@@ -241,13 +241,18 @@ fun LabelButton(label: Int, isEnabled: Boolean = true, onClick: () -> Unit) {
 }
 
 @Composable
-fun LineField(label: Int, value: String, onChange: (String) -> Unit) {
+fun LineField(
+    label: Int,
+    value: String,
+    modifier: Modifier = Modifier,
+    onChange: (String) -> Unit,
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(stringResource(label)) },
         singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     )
 }
 

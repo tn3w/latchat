@@ -186,8 +186,10 @@ fun AudioPlayer(message: StoredMessage, modifier: Modifier = Modifier) {
     val player by rememberPlayer(message.id)
     val isPlaying = playingMessage == message.id
     val open = player ?: return
+    // Unknown durations are negative.
+    val duration = open.duration.coerceAtLeast(0)
     val position = remember(open) {
-        SliderState(0f, trackRange = 0f..open.duration.toFloat())
+        SliderState(0f, trackRange = 0f..duration.toFloat())
     }
 
     LaunchedEffect(open, isPlaying) {
@@ -216,7 +218,7 @@ fun AudioPlayer(message: StoredMessage, modifier: Modifier = Modifier) {
             Icon(icon, stringResource(label))
         }
         Progress(position, Modifier.weight(1f)) { open.seekTo(it.toLong()) }
-        val shown = if (position.value > 0f) position.value.toLong() else open.duration
+        val shown = if (position.value > 0f) position.value.toLong() else duration
         Text(
             DateUtils.formatElapsedTime(shown / 1000),
             style = MaterialTheme.typography.labelLarge,

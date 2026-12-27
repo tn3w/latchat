@@ -4,6 +4,7 @@
 mod call;
 mod content;
 mod database;
+mod deletions;
 mod devices;
 mod error;
 mod groups;
@@ -46,7 +47,7 @@ use LatchatError as Error;
 use call::{ActiveCall, Host};
 use content::{
     Answer, Content, File, Identifier, MAX_ENTRIES, MAX_FILE_SIZE, MAX_POLL_OPTIONS,
-    MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Poll, SharedConversation,
+    MAX_TEXT_SIZE, MIN_POLL_OPTIONS, Poll, SharedConversation, Target,
 };
 use database::{
     ContactState, Database, NewMessage, own_name, shared_conversation, store_message,
@@ -208,6 +209,27 @@ pub struct StoredMessage {
     pub state: MessageState,
     pub reactions: Vec<Reaction>,
     pub poll: Option<PollResult>,
+    pub quote: Option<Quote>,
+    // Only the device that wrote a message can delete it for the others.
+    pub is_deletable_for_all: bool,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FoundMessage {
+    pub id: i64,
+    pub conversation: i64,
+    pub name: String,
+    pub sender: Option<String>,
+    pub text: String,
+    pub sent_at: i64,
+    pub newer_messages: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct Quote {
+    pub sender: Option<String>,
+    // Missing if the message was never received or has disappeared.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -265,6 +287,7 @@ pub trait Listener: Send + Sync {
     fn connection_changed(&self, status: ConnectionStatus);
     fn data_changed(&self);
     fn message_received(&self, conversation: i64, sender: String, text: String);
+    fn message_deleted(&self, conversation: i64);
     fn call_changed(&self, status: CallStatus);
     fn media_received(&self, media: Media);
 }
@@ -275,7 +298,7 @@ struct Core {
     mailboxes: Mutex<HashMap<String, Arc<Mailboxes>>>,
     call: Mutex<Option<ActiveCall>>,
     call_host: Mutex<Option<Host>>,
-    declined_calls: Mutex<HashMap<i64, Instant>>,
+    call_pauses: Mutex<HashMap<i64, Instant>>,
 }
 
 struct Network {
@@ -313,7 +336,7 @@ impl Latchat {
             mailboxes: Mutex::default(),
             call: Mutex::default(),
             call_host: Mutex::default(),
-            declined_calls: Mutex::default(),
+            call_pauses: Mutex::default(),
         });
         let cleaned = Arc::downgrade(&core);
         thread::spawn(move || clean_regularly(&cleaned));
@@ -539,6 +562,10 @@ impl Latchat {
         self.read(|connection| database::messages(connection, conversation, count))
     }
 
+    pub fn search(&self, text: String) -> Result<Vec<FoundMessage>> {
+        self.read(|connection| database::search(connection, &text))
+    }
+
     pub fn mark_read(&self, conversation: i64) -> Result<()> {
         let has_changed = self.read(|connection| {
             let messages = database::mark_read(connection, conversation)?;
@@ -584,7 +611,16 @@ impl Latchat {
         if text.len() > MAX_TEXT_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, text, None, None)
+        self.send(conversation, text, None, None, None)
+    }
+
+    pub fn reply(&self, message: i64, text: String) -> Result<()> {
+        if text.len() > MAX_TEXT_SIZE {
+            return Err(Error::TooLarge);
+        }
+        let (conversation, target) =
+            self.read(|connection| responses::target(connection, message))?;
+        self.send(conversation, text, None, None, Some(target))
     }
 
     pub fn send_poll(
@@ -611,7 +647,7 @@ impl Latchat {
             options,
             allows_several,
         };
-        self.send(group, question, None, Some(poll))
+        self.send(group, question, None, Some(poll), None)
     }
 
     pub fn react(&self, message: i64, emoji: Option<String>) -> Result<()> {
@@ -619,9 +655,7 @@ impl Latchat {
     }
 
     pub fn vote(&self, message: i64, options: Vec<u32>) -> Result<()> {
-        let answer =
-            self.read(|connection| responses::vote(connection, message, options))?;
-        self.respond(message, &answer)
+        self.respond(message, &Answer::Votes(options))
     }
 
     pub fn send_file(
@@ -634,7 +668,13 @@ impl Latchat {
         if bytes.len() > MAX_FILE_SIZE {
             return Err(Error::TooLarge);
         }
-        self.send(conversation, name, Some(File { mime, bytes }), None)
+        // Receivers clean the name too, and both need the same fingerprint.
+        let name = database::clean_name(&name);
+        self.send(conversation, name, Some(File { mime, bytes }), None, None)
+    }
+
+    pub fn delete_message(&self, message: i64) -> Result<()> {
+        self.change(|connection| deletions::delete(connection, message))
     }
 
     pub fn delete_conversation(&self, conversation: i64) -> Result<()> {
@@ -798,8 +838,7 @@ impl Latchat {
             share(connection, id, rand::random(), |conversation| {
                 Content::Response {
                     conversation,
-                    author: target.author.clone(),
-                    message: target.message,
+                    target: target.clone(),
                     answer: answer.clone(),
                 }
             })
@@ -812,6 +851,7 @@ impl Latchat {
         text: String,
         file: Option<File>,
         poll: Option<Poll>,
+        reply_to: Option<Target>,
     ) -> Result<()> {
         self.change(|connection| {
             let shared = shared_conversation(connection, conversation)?;
@@ -825,6 +865,7 @@ impl Latchat {
                 mime: file.as_ref().map(|file| file.mime.as_str()),
                 file: file.as_ref().map(|file| file.bytes.as_slice()),
                 poll: poll.as_ref(),
+                reply_to: reply_to.as_ref(),
                 sent_at: now(),
                 timer: shared.timer,
                 hides_delivery: false,
@@ -836,6 +877,7 @@ impl Latchat {
                 text: text.clone(),
                 file: file.clone(),
                 poll: poll.clone(),
+                reply_to: reply_to.clone(),
                 timer: shared.timer,
             };
             share(connection, conversation, identifier, content)
@@ -957,6 +999,10 @@ impl Core {
                 self.listener.data_changed();
                 self.listener.message_received(conversation, sender, text);
             }
+            Event::MessageDeleted { conversation } => {
+                self.listener.data_changed();
+                self.listener.message_deleted(conversation);
+            }
             Event::Call {
                 conversation,
                 sent_at,
@@ -993,13 +1039,24 @@ fn share(
     let everywhere = Some(shared.identifier);
     outbox::send_to_devices(connection, None, identifier, &content(everywhere))?;
 
-    if groups::get(connection, conversation)?.is_none() {
-        if database::devices(connection, Some(conversation))?.is_empty() {
-            return Err(Error::NotConnected);
-        }
+    let is_group = groups::get(connection, conversation)?.is_some();
+    if !is_group && database::devices(connection, Some(conversation))?.is_empty() {
+        return Err(Error::NotConnected);
+    }
+    share_with_others(connection, conversation, identifier, content)
+}
+
+fn share_with_others(
+    connection: &Connection,
+    conversation: i64,
+    identifier: Identifier,
+    content: impl Fn(Option<Identifier>) -> Content,
+) -> Result<()> {
+    let Some(group) = groups::get(connection, conversation)? else {
         let devices = Some(conversation);
         return outbox::send_to_devices(connection, devices, identifier, &content(None));
-    }
+    };
+    let everywhere = Some(group.identifier);
     for member in groups::connected_members(connection, conversation)? {
         if !member.is_own_device() {
             outbox::send_as(connection, member.id, identifier, content(everywhere))?;

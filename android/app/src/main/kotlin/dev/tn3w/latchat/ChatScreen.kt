@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
@@ -70,6 +71,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -90,13 +93,18 @@ private const val PAGE_SIZE = 100
 private val PREVIEWED_KINDS = setOf("image", "video", "audio")
 
 @Composable
-fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
+fun ChatScreen(id: Long, startAt: Int, onBack: () -> Unit, navigate: (String) -> Unit) {
     val application = LocalContext.current.latchat
     val action = rememberAction()
     // All messages at once could fill the memory if a contact sends very many.
-    var count by rememberSaveable { mutableIntStateOf(PAGE_SIZE) }
-    val messages by observe<List<StoredMessage>?>(null, id, count) {
+    var count by rememberSaveable { mutableIntStateOf(startAt + PAGE_SIZE) }
+    val loaded by observe<List<StoredMessage>?>(null, id, count) {
         it.messages(id, count.toUInt())
+    }
+    // Some can have expired while another screen was open.
+    val now = System.currentTimeMillis()
+    val messages = loaded?.filter { message ->
+        message.expiresAt?.let { it > now } ?: true
     }
     val conversation by observeConversation(id)
 
@@ -111,11 +119,16 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
     LaunchedEffect(newest) {
         action { it.markRead(id) }
         if (newest == null || newest == shownNewest) return@LaunchedEffect
+        val isFirst = shownNewest == null
         shownNewest = newest
-        list.animateScrollToItem(0)
+        if (isFirst) list.scrollToItem(startAt) else list.animateScrollToItem(0)
     }
-    val isAtOldest = !list.canScrollForward && messages?.size == count
+    val isAtOldest = !list.canScrollForward && loaded?.size == count
     LaunchedEffect(isAtOldest) { if (isAtOldest) count += PAGE_SIZE }
+
+    var repliedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val replied = messages?.find { it.id == repliedId }
+    val reply: (StoredMessage?) -> Unit = { repliedId = it?.id }
 
     val open = conversation ?: return
     Scaffold(
@@ -129,7 +142,9 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
                 }
             }
         },
-        bottomBar = { if (open.isConnected) MessageField(open, navigate) },
+        bottomBar = {
+            if (open.isConnected) MessageField(open, replied, reply, navigate)
+        },
     ) { padding ->
         val newestFirst = messages.orEmpty().asReversed()
         if (messages?.isEmpty() == true) EmptyChat(open, Modifier.padding(padding))
@@ -141,7 +156,8 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
                 reverseLayout = true,
             ) {
                 itemsIndexed(newestFirst, { _, shown -> shown.id }) { index, message ->
-                    Entry(message, newestFirst.getOrNull(index + 1), open.isGroup)
+                    val previous = newestFirst.getOrNull(index + 1)
+                    Entry(message, previous, open, reply)
                 }
             }
         }
@@ -184,7 +200,12 @@ private fun EmptyChat(conversation: Conversation, modifier: Modifier) {
 }
 
 @Composable
-private fun Entry(message: StoredMessage, previous: StoredMessage?, isGroup: Boolean) {
+private fun Entry(
+    message: StoredMessage,
+    previous: StoredMessage?,
+    conversation: Conversation,
+    onReply: (StoredMessage) -> Unit,
+) {
     val isNewDay = previous == null || previous.day() != message.day()
     val isContinued = !isNewDay &&
         previous.notice == null &&
@@ -197,7 +218,9 @@ private fun Entry(message: StoredMessage, previous: StoredMessage?, isGroup: Boo
             CenteredLine(describe(it))
             return@Column
         }
-        Bubble(message, message.sender.takeIf { isGroup && !isContinued })
+        val sender = message.sender.takeIf { conversation.isGroup && !isContinued }
+        val answer = { onReply(message) }
+        Bubble(message, sender, answer.takeIf { conversation.isConnected })
     }
 }
 
@@ -219,13 +242,18 @@ private fun CallButtons(id: Long) {
 }
 
 @Composable
-private fun MessageField(conversation: Conversation, navigate: (String) -> Unit) {
+private fun MessageField(
+    conversation: Conversation,
+    replied: StoredMessage?,
+    onReply: (StoredMessage?) -> Unit,
+    navigate: (String) -> Unit,
+) {
     val id = conversation.id
     var recorder by remember { mutableStateOf<VoiceRecorder?>(null) }
     val latest by rememberUpdatedState(recorder)
     DisposableEffect(Unit) { onDispose { latest?.cancel() } }
 
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
             .windowInsetsPadding(
@@ -233,18 +261,63 @@ private fun MessageField(conversation: Conversation, navigate: (String) -> Unit)
                     WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
                 ),
             )
-            .padding(8.dp)
-            .heightIn(min = 56.dp),
-        Arrangement.spacedBy(8.dp),
-        Alignment.CenterVertically,
+            .padding(8.dp),
     ) {
-        val active = recorder
-        if (active == null) {
-            AttachButton(id)
-            val onPoll = { navigate("poll/$id") }
-            TextField(id, onPoll.takeIf { conversation.isGroup }) { recorder = it }
-        } else {
-            Recording(id, active) { recorder = null }
+        replied?.let { ReplyBar(it) { onReply(null) } }
+        Row(
+            Modifier.heightIn(min = 56.dp),
+            Arrangement.spacedBy(8.dp),
+            Alignment.CenterVertically,
+        ) {
+            val active = recorder
+            if (active == null) {
+                if (replied == null) AttachButton(id)
+                val onPoll = { navigate("poll/$id") }
+                TextField(
+                    id,
+                    replied,
+                    onSent = { onReply(null) },
+                    onPoll = onPoll.takeIf { conversation.isGroup },
+                    onRecord = { recorder = it },
+                )
+            } else {
+                Recording(id, active) { recorder = null }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyBar(message: StoredMessage, onCancel: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val sender = message.sender ?: stringResource(R.string.you)
+        QuotedMessage(sender, message.text, Modifier.weight(1f))
+        ActionIcon(Icons.Default.Close, R.string.cancel, onCancel)
+    }
+}
+
+@Composable
+private fun QuotedMessage(sender: String?, text: String, modifier: Modifier) {
+    val isVoice = text == VOICE_MESSAGE_FILE
+    Surface(
+        modifier,
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(Modifier.padding(8.dp)) {
+            sender?.let {
+                Text(
+                    it,
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+            Text(
+                if (isVoice) stringResource(R.string.voice_message) else text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
 }
@@ -280,12 +353,16 @@ private fun AttachButton(id: Long) {
 @Composable
 private fun RowScope.TextField(
     id: Long,
+    replied: StoredMessage?,
+    onSent: () -> Unit,
     onPoll: (() -> Unit)?,
     onRecord: (VoiceRecorder) -> Unit,
 ) {
     val context = LocalContext.current
     val action = rememberAction()
     var text by rememberSaveable { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(replied?.id) { if (replied != null) focus.requestFocus() }
     val permission = rememberLauncherForActivityResult(RequestPermission()) { isGranted ->
         if (isGranted) onRecord(VoiceRecorder(context))
     }
@@ -296,9 +373,10 @@ private fun RowScope.TextField(
         placeholder = { Text(stringResource(R.string.message)) },
         maxLines = 5,
         shape = MaterialTheme.shapes.extraLarge,
-        modifier = Modifier.weight(1f),
+        modifier = Modifier.weight(1f).focusRequester(focus),
     )
     if (text.isBlank()) {
+        if (replied != null) return
         onPoll?.let { ActionIcon(Icons.Default.Poll, R.string.new_poll, it) }
         ActionIcon(Icons.Default.Mic, R.string.record) {
             permission.launch(Manifest.permission.RECORD_AUDIO)
@@ -308,7 +386,16 @@ private fun RowScope.TextField(
     ActionIcon(Icons.AutoMirrored.Filled.Send, R.string.send) {
         val message = text.trim()
         text = ""
-        action { it.sendText(id, message) }
+        action { core ->
+            if (replied ==
+                null
+            ) {
+                core.sendText(id, message)
+            } else {
+                core.reply(replied.id, message)
+            }
+        }
+        onSent()
     }
 }
 
@@ -367,7 +454,7 @@ private fun CenteredLine(text: String) {
 }
 
 @Composable
-private fun Bubble(message: StoredMessage, sender: String?) {
+private fun Bubble(message: StoredMessage, sender: String?, onReply: (() -> Unit)?) {
     val isOwn = message.isOwn()
     val colors = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.large
@@ -390,6 +477,14 @@ private fun Bubble(message: StoredMessage, sender: String?) {
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
+                message.quote?.let {
+                    val name = it.sender ?: stringResource(R.string.you)
+                    QuotedMessage(
+                        name.takeIf { _ -> it.text != null },
+                        it.text ?: stringResource(R.string.message_gone),
+                        Modifier.padding(vertical = 4.dp),
+                    )
+                }
                 if (message.mime == null) {
                     SelectionContainer { Text(message.text) }
                 } else {
@@ -405,7 +500,7 @@ private fun Bubble(message: StoredMessage, sender: String?) {
         }
         Reactions(message)
     }
-    if (isReacting) ReactionPicker(message) { isReacting = false }
+    if (isReacting) ReactionPicker(message, onReply) { isReacting = false }
 }
 
 @Composable

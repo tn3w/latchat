@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -29,13 +30,17 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -44,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.latchat.Conversation
 import uniffi.latchat.ConversationState
+import uniffi.latchat.FoundMessage
 import java.text.DateFormat
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,7 +71,12 @@ fun ConversationsScreen(navigate: (String) -> Unit) {
                         )
                     }
                 },
-                actions = { Menu(navigate) },
+                actions = {
+                    ActionIcon(Icons.Default.Search, R.string.search) {
+                        navigate("search")
+                    }
+                    Menu(navigate)
+                },
             )
         },
         floatingActionButton = {
@@ -94,6 +105,45 @@ fun ConversationsScreen(navigate: (String) -> Unit) {
                 ConversationRow(conversation) { navigate("chat/${conversation.id}") }
             }
         }
+    }
+}
+
+@Composable
+fun SearchScreen(onBack: () -> Unit, navigate: (String) -> Unit) {
+    var text by rememberSaveable { mutableStateOf("") }
+    val found by observe(emptyList(), text) { it.search(text) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { if (text.isEmpty()) focus.requestFocus() }
+
+    Page(stringResource(R.string.search), onBack) {
+        LineField(R.string.search_messages, text, Modifier.focusRequester(focus)) {
+            text = it
+        }
+        if (text.isNotBlank() && found.isEmpty()) {
+            Illustration(R.drawable.empty_chat, stringResource(R.string.nothing_found))
+        }
+        for (message in found) {
+            FoundRow(message) {
+                navigate("chat/${message.conversation}?startAt=${message.newerMessages}")
+            }
+        }
+    }
+}
+
+@Composable
+private fun FoundRow(message: FoundMessage, onClick: () -> Unit) {
+    val sender = message.sender ?: stringResource(R.string.you)
+    val isVoice = message.text == VOICE_MESSAGE_FILE
+    val text = if (isVoice) stringResource(R.string.voice_message) else message.text
+    ListItem(
+        onClick = onClick,
+        supportingContent = {
+            Text("$sender: $text", maxLines = 2, overflow = TextOverflow.Ellipsis)
+        },
+        trailingContent = { Text(shortTime(message.sentAt)) },
+    ) {
+        val title = message.name.ifBlank { stringResource(R.string.unnamed) }
+        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

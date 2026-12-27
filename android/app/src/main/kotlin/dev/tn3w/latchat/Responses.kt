@@ -57,7 +57,11 @@ fun Reactions(message: StoredMessage) {
 }
 
 @Composable
-fun ReactionPicker(message: StoredMessage, onDismiss: () -> Unit) {
+fun ReactionPicker(
+    message: StoredMessage,
+    onReply: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
     val action = rememberAction()
     val own = message.reactions.find { it.isOwn }?.emoji
     val available = remember { availableReactions() }
@@ -81,7 +85,20 @@ fun ReactionPicker(message: StoredMessage, onDismiss: () -> Unit) {
                 }
             }
         },
-        answer = {},
+        answer = {
+            val isForAll = message.isDeletableForAll
+            val question = if (isForAll) R.string.delete_own else R.string.delete_received
+            QuestionButton(R.string.delete, question, R.string.delete) {
+                onDismiss()
+                action { it.deleteMessage(message.id) }
+            }
+            onReply?.let {
+                LabelButton(R.string.reply) {
+                    onDismiss()
+                    it()
+                }
+            }
+        },
     )
 }
 
