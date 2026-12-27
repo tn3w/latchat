@@ -8,10 +8,9 @@ No phone number · no email address · no contact directory
 </p>
 
 <p align="center">
-<a href="https://github.com/tn3w/latchat/releases/latest"><img src="https://img.shields.io/github/v/release/tn3w/latchat?style=flat-square&labelColor=061b28&label=version&color=0b6b62" alt="Latest version"></a>
+<a href="https://github.com/tn3w/latchat/releases/latest"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Ftn3w%2Flatchat%2Fmain%2FCargo.toml&query=%24.workspace.package.version&prefix=v&style=flat-square&labelColor=061b28&label=version&color=0b6b62" alt="Latest version"></a>
 <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029)-0f4c57?style=flat-square&labelColor=061b28" alt="Android 10 or newer, API 29">
 <img src="https://img.shields.io/badge/encryption-Signal%20protocol-0b6b62?style=flat-square&labelColor=061b28" alt="Encrypted with the Signal protocol">
-<img src="https://img.shields.io/badge/network-WebTunnel%20%2B%20Tor-0b6b62?style=flat-square&labelColor=061b28" alt="Connected through WebTunnel and Tor">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-0f4c57?style=flat-square&labelColor=061b28" alt="AGPL-3.0 license"></a>
 <a href="https://github.com/tn3w/latchat/actions/workflows/check.yml"><img src="https://img.shields.io/github/actions/workflow/status/tn3w/latchat/check.yml?style=flat-square&labelColor=061b28&branch=main&label=CI&color=0f4c57" alt="CI status"></a>
 <a href="https://www.bestpractices.dev/projects/18744"><img src="https://img.shields.io/cii/level/18744?style=flat-square&labelColor=061b28&label=best%20practices&color=0f4c57" alt="OpenSSF Best Practices"></a>
