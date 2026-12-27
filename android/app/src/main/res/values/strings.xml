@@ -55,6 +55,8 @@
     <string name="devices_explanation">Each device has its own keys. New messages appear on all devices; older messages stay where they are.</string>
     <string name="devices_hint">Use LatChat on several devices</string>
     <string name="disappearing">Disappearing messages</string>
+    <string name="edit">Edit</string>
+    <string name="edited">Edited</string>
     <string name="empty">No chats yet. Invite somebody to start.</string>
     <string name="empty_chat">No messages yet. Write the first one below.</string>
     <string name="erase">Erase everything</string>
@@ -98,7 +100,7 @@
     <string name="menu">Menu</string>
     <string name="message">Message</string>
     <string name="message_channel">Messages</string>
-    <string name="message_gone">This message is not here any more</string>
+    <string name="message_gone">This message was changed or deleted</string>
     <string name="microphone_off">Microphone is off</string>
     <string name="minutes">%1$d min</string>
     <string name="mute">Mute</string>

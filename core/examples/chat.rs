@@ -12,7 +12,8 @@ const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
     | search <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
     | device | link <invite> | devices | confirm <id> | remove-device <id>
-    | reply <message> <text> | delete <message> | react <message> <emoji>
+    | reply <message> <text> | edit <message> <text>
+    | delete <message> | react <message> <emoji>
     | poll <id> <question>,<option>,<option>...
     | vote <message> <option> | number <id>
     | servers | host | use-server <onion> | drop-server <onion>
@@ -125,6 +126,7 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
         }
         ["send", id, text] => app.send_text(id.parse()?, (*text).into())?,
         ["reply", message, text] => app.reply(message.parse()?, (*text).into())?,
+        ["edit", message, text] => app.edit(message.parse()?, (*text).into())?,
         ["delete", message] => app.delete_message(message.parse()?)?,
         ["react", message, emoji] => {
             app.react(message.parse()?, Some((*emoji).into()))?

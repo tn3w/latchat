@@ -210,8 +210,10 @@ pub struct StoredMessage {
     pub reactions: Vec<Reaction>,
     pub poll: Option<PollResult>,
     pub quote: Option<Quote>,
-    // Only the device that wrote a message can delete it for the others.
+    // The device that wrote a message has to be linked to delete it for the others.
+    pub is_deletable_for_all: bool,
     pub is_from_this_device: bool,
+    pub is_edited: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -623,6 +625,37 @@ impl Latchat {
         let (conversation, target) =
             self.read(|connection| responses::target(connection, message))?;
         self.send(conversation, text, None, None, Some(target))
+    }
+
+    pub fn edit(&self, message: i64, text: String) -> Result<()> {
+        if text.len() > MAX_TEXT_SIZE {
+            return Err(Error::TooLarge);
+        }
+        self.change(|connection| {
+            let (conversation, target) = responses::target(connection, message)?;
+            // Others only believe the device that wrote the message.
+            if target.author != signal::own_identity(connection)? {
+                return Err(Error::InvalidMessage);
+            }
+            let statement = "SELECT version + 1 FROM messages WHERE id = ?";
+            let version = connection.query_row(statement, [message], |row| row.get(0))?;
+            let edited = database::Edited {
+                conversation,
+                author: &target.author,
+                identifier: target.message,
+                version,
+                text: &text,
+            };
+            database::edit_message(connection, &edited)?;
+            share(connection, conversation, rand::random(), |conversation| {
+                Content::Edit {
+                    conversation,
+                    message: target.message,
+                    version,
+                    text: text.clone(),
+                }
+            })
+        })
     }
 
     pub fn send_poll(

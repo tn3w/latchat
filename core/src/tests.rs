@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -159,6 +159,11 @@ impl Drop for Server {
     }
 }
 
+// SQLCipher is not ready for two threads that open the first database at once.
+static SQLCIPHER: LazyLock<()> = LazyLock::new(|| {
+    rusqlite::Connection::open_in_memory().unwrap();
+});
+
 struct Phone {
     app: Arc<Latchat>,
     recorder: Arc<Recorder>,
@@ -167,6 +172,7 @@ struct Phone {
 
 impl Phone {
     fn new(name: &str) -> Self {
+        LazyLock::force(&SQLCIPHER);
         let directory =
             std::env::temp_dir().join(format!("latchat-{:x}", rand::random::<u64>()));
         let recorder = Arc::new(Recorder::default());
@@ -1260,6 +1266,35 @@ async fn texts_wait_until_their_sender_is_announced() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn groups_announced_before_the_connection_are_kept() {
+    let server = Server::start();
+    let (alice, bob, to_bob, _) = friends(&server.network).await;
+    let announce = |group: Identifier, name: &str| {
+        let announcement = Content::Group {
+            group,
+            name: name.into(),
+            timer: 0,
+            members: vec![alice.member(), bob.member()],
+        };
+        alice.app.core.tell(to_bob, &announcement).unwrap();
+    };
+
+    eventually("nothing waits", || alice.is_settled() && bob.is_settled()).await;
+    run_sql(&bob, "UPDATE contacts SET state = 'invited'");
+    announce([1; 16], "Early");
+    let waiting = "SELECT count(*) FROM early_messages";
+    eventually("the group waits", || count(&bob, waiting) == 1).await;
+
+    run_sql(&bob, "UPDATE contacts SET state = 'connected'");
+    announce([2; 16], "Late");
+    eventually("both groups are known", || {
+        bob.conversation("Early").is_some() && bob.conversation("Late").is_some()
+    })
+    .await;
+    assert_eq!(count(&bob, waiting), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn strangers_in_a_group_reach_only_the_group() {
     let server = Server::start();
     let Trip {
@@ -1851,6 +1886,97 @@ async fn search_finds_visible_messages_in_any_case() {
     );
     assert!(search("later").is_empty());
     assert_eq!(search("über")[0].newer_messages, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_reach_all_devices_and_drop_answers_to_the_old_text() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    let tablet = alice.link(&server.network).await;
+    eventually("the tablet knows bob", || {
+        tablet.conversation("Bob").is_some() && bob.contact_devices() == 2
+    })
+    .await;
+    let tablets = tablet.conversation("Bob").unwrap();
+
+    alice.app.send_text(to_bob, "Helo".into()).unwrap();
+    eventually("the text arrives", || {
+        bob.texts(to_alice) == ["Helo"] && tablet.texts(tablets) == ["Helo"]
+    })
+    .await;
+    bob.app
+        .react(bob.last(to_alice).id, Some("👍".into()))
+        .unwrap();
+    bob.app
+        .reply(bob.last(to_alice).id, "What?".into())
+        .unwrap();
+    eventually("the answers arrive", || {
+        let messages = alice.app.messages(to_bob, 100).unwrap();
+        messages.len() == 2 && !messages[0].reactions.is_empty()
+    })
+    .await;
+
+    let written = alice.app.messages(to_bob, 100).unwrap()[0].id;
+    assert!(
+        alice
+            .app
+            .edit(alice.last(to_bob).id, "Mine".into())
+            .is_err()
+    );
+    let synced = tablet.app.messages(tablets, 100).unwrap().remove(0);
+    assert!(!synced.is_from_this_device && synced.is_deletable_for_all);
+    assert!(tablet.app.edit(synced.id, "Mine".into()).is_err());
+
+    alice.app.edit(written, "Hell".into()).unwrap();
+    alice.app.edit(written, "Hello".into()).unwrap();
+    for (phone, conversation) in [(&alice, to_bob), (&bob, to_alice), (&tablet, tablets)]
+    {
+        eventually("the last edit is shown", || {
+            phone.texts(conversation) == ["Hello", "What?"]
+        })
+        .await;
+        let mut messages = phone.app.messages(conversation, 100).unwrap();
+        messages.retain(|message| message.notice.is_none());
+        assert!(messages[0].is_edited && !messages[1].is_edited);
+        assert!(messages[0].reactions.is_empty());
+        assert_eq!(messages[1].quote.as_ref().unwrap().text, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_wait_for_their_message_and_never_go_back() {
+    let server = Server::start();
+    let (alice, bob, to_bob, to_alice) = friends(&server.network).await;
+    let edit = |version, text: &str| {
+        let content = Content::Edit {
+            conversation: None,
+            message: [9; 16],
+            version,
+            text: text.into(),
+        };
+        alice.send_to(&bob, content);
+    };
+    edit(2, "Second");
+    eventually("the edit arrives", || alice.is_settled()).await;
+
+    let to_bobs_phone = alice.contact_with(&bob).id;
+    let send = |connection: &rusqlite::Connection| {
+        outbox::send_as(
+            connection,
+            to_bobs_phone,
+            [9; 16],
+            text_to(None, "Original"),
+        )
+    };
+    alice.app.read(send).unwrap();
+    eventually("the edit is shown", || bob.texts(to_alice) == ["Second"]).await;
+
+    edit(1, "First");
+    alice.app.send_text(to_bob, "Done".into()).unwrap();
+    eventually("everything arrives", || {
+        bob.texts(to_alice) == ["Second", "Done"] && alice.is_settled()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

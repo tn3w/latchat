@@ -263,7 +263,12 @@ private fun Screens(navigation: NavHostController) {
         composable("devices") { DevicesScreen(back) }
         composable("servers") { ServersScreen(back) }
         composable("lock") { LockSettingsScreen(back) }
-        composable("group") { NewGroupScreen(back, invite) }
+        composable("group") {
+            NewGroupScreen(back, invite) { group ->
+                home()
+                open("chat/$group")
+            }
+        }
         composable("search") { SearchScreen(back, open) }
         composable("chat/{id}?startAt={startAt}", id + startAt) { entry ->
             val arguments = entry.arguments!!

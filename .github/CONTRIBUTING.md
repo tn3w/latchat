@@ -75,9 +75,9 @@ sequenceDiagram
 
 A message is wrapped from the inside out:
 
-1. **Content** is a text, file, poll, reply, reaction, deletion, receipt, group update or
-   call offer. Its length is padded with Padmé, so only a rough size remains visible in
-   the number of parts.
+1. **Content** is a text, file, poll, reply, reaction, edit, deletion, receipt, group
+   update or call offer. Its length is padded with Padmé, so only a rough size remains
+   visible in the number of parts.
 2. **Fragments** of 3,600 bytes, or 1,900 while the session still carries its handshake.
 3. **Signal** encrypts each fragment with PQXDH and the Triple Ratchet.
 4. **The seal** is XChaCha20-Poly1305 with a key that only the two devices know. It hides
@@ -172,7 +172,7 @@ days or when it restarts.
 | Servers are authenticated by their onion address, calls by the certificate in the offer | There is no authority to trust |
 | One safety number for a whole group, a SHA-512 hash over all keys, their names and which of them belong to one person | The admin tells every member who the others are, so all have to see the same list |
 | Members tell each other this number about once a day | An admin who shows different lists is noticed without anybody comparing |
-| Replies, reactions and votes contain a hash of their message | Its author could show everybody another message under the same identifier |
+| Replies, reactions and votes contain a hash of their message | Its author could show everybody another message under the same identifier. An edit changes the hash, so earlier answers no longer appear below the new text |
 | Invites are plain text without a scheme | Another app could register for the scheme and catch them |
 | Only the first device adds and removes others, and contacts are told | A stolen second device cannot take over the account |
 

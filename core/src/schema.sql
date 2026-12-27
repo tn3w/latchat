@@ -109,6 +109,7 @@ CREATE TABLE messages (
     reply_message BLOB,
     reply_fingerprint BLOB,
     fingerprint BLOB,
+    version INTEGER NOT NULL DEFAULT 0,
     notice TEXT,
     sent_at INTEGER NOT NULL,
     is_read INTEGER NOT NULL,
