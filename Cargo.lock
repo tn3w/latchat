@@ -2844,7 +2844,7 @@ dependencies = [
 
 [[package]]
 name = "latchat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "arti-client",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "latchat-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "latchat-wire",
  "rand 0.9.5",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "latchat-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "equix",
  "postcard",
