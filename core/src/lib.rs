@@ -97,6 +97,7 @@ pub struct Conversation {
     pub last_text: Option<String>,
     pub last_at: i64,
     pub unread: u32,
+    pub is_muted: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -602,6 +603,10 @@ impl Latchat {
 
     pub fn set_timer(&self, conversation: i64, seconds: u32) -> Result<()> {
         self.change(|connection| change_timer(connection, conversation, seconds))
+    }
+
+    pub fn set_muted(&self, conversation: i64, is_muted: bool) -> Result<()> {
+        self.change(|connection| database::set_muted(connection, conversation, is_muted))
     }
 
     pub fn file(&self, message: i64) -> Result<Vec<u8>> {

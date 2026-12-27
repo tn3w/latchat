@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, stdin};
 const HELP: &str = "invite | join <invite> | list | read <id> | send <id> <text>
     | search <text>
     | group <name> <id>... | members <id> | timer <id> <seconds>
+    | mute <id> | unmute <id>
     | device | link <invite> | devices | confirm <id> | remove-device <id>
     | reply <message> <text> | edit <message> <text>
     | delete <message> | react <message> <emoji>
@@ -144,6 +145,8 @@ async fn run(app: &Latchat, line: &str) -> Result<(), Box<dyn std::error::Error>
         }
         ["members", id] => println!("{:?}", app.group_members(id.parse()?)?),
         ["timer", id, seconds] => app.set_timer(id.parse()?, seconds.parse()?)?,
+        ["mute", id] => app.set_muted(id.parse()?, true)?,
+        ["unmute", id] => app.set_muted(id.parse()?, false)?,
         ["device"] => println!("{}", app.create_device_invite()?),
         ["link", invite] => app.link_to((*invite).into(), "Desktop".into())?,
         ["devices"] => println!("{:?}", app.devices()?),
