@@ -39,6 +39,9 @@ pub enum Event {
         sender: String,
         text: String,
     },
+    MessageDeleted {
+        conversation: i64,
+    },
     Call {
         conversation: i64,
         sent_at: i64,
@@ -317,6 +320,9 @@ fn assemble(
         return Ok(Some(fragment.bytes));
     }
 
+    if deletions::is_partly_deleted(connection, contact, fragment.message)? {
+        return Ok(None);
+    }
     let count = |statement| -> Result<i64> {
         let values = params![contact, fragment.message];
         Ok(connection.query_row(statement, values, |row| row.get(0))?)
@@ -450,7 +456,16 @@ fn apply(
             message: identifier,
         } => {
             let conversation = locate(connection, &contact, conversation)?;
-            deletions::receive(connection, &contact, conversation, &author, identifier)?;
+            let was_known = deletions::receive(
+                connection,
+                &contact,
+                conversation,
+                &author,
+                identifier,
+            )?;
+            if was_known {
+                return Ok(Some(Event::MessageDeleted { conversation }));
+            }
         }
         Content::Read {
             conversation,

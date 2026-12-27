@@ -210,6 +210,8 @@ pub struct StoredMessage {
     pub reactions: Vec<Reaction>,
     pub poll: Option<PollResult>,
     pub quote: Option<Quote>,
+    // Only the device that wrote a message can delete it for the others.
+    pub is_deletable_for_all: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -285,6 +287,7 @@ pub trait Listener: Send + Sync {
     fn connection_changed(&self, status: ConnectionStatus);
     fn data_changed(&self);
     fn message_received(&self, conversation: i64, sender: String, text: String);
+    fn message_deleted(&self, conversation: i64);
     fn call_changed(&self, status: CallStatus);
     fn media_received(&self, media: Media);
 }
@@ -995,6 +998,10 @@ impl Core {
             } => {
                 self.listener.data_changed();
                 self.listener.message_received(conversation, sender, text);
+            }
+            Event::MessageDeleted { conversation } => {
+                self.listener.data_changed();
+                self.listener.message_deleted(conversation);
             }
             Event::Call {
                 conversation,

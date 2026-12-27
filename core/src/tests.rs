@@ -52,6 +52,7 @@ impl Listener for Recorder {
     fn connection_changed(&self, _: ConnectionStatus) {}
     fn data_changed(&self) {}
     fn message_received(&self, _: i64, _: String, _: String) {}
+    fn message_deleted(&self, _: i64) {}
     fn call_changed(&self, _: CallStatus) {}
     fn media_received(&self, media: Media) {
         self.media.lock().unwrap().push(media);
@@ -1862,11 +1863,13 @@ async fn deletions_reach_all_devices_and_overtake_their_message() {
     send([5; 16], &early);
     eventually("the deletion arrives", || alice.is_settled()).await;
     send([4; 16], &text_to(None, "Deleted before"));
+    send([4; 16], &text_to(None, &"Several parts".repeat(1000)));
     send([6; 16], &text_to(None, "Kept"));
     eventually("only the other text appears", || {
         alice.is_settled() && bob.texts(to_alice) == ["Kept"]
     })
     .await;
+    assert_eq!(count(&bob, "SELECT count(*) FROM fragments"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1885,7 +1888,8 @@ async fn reactions_reach_all_devices_and_wait_for_their_message() {
         target: Target {
             author: alice.identity(),
             message: [4; 16],
-            fingerprint: crate::responses::fingerprint("Hello", None, None).unwrap(),
+            fingerprint: crate::responses::fingerprint("Hello", None, None, None)
+                .unwrap(),
         },
         answer: Answer::Reaction(Some("🔥".into())),
     };
@@ -2236,7 +2240,8 @@ async fn a_removed_device_also_leaves_chats_with_members_of_a_group() {
     let tablet = trip.bob.link(&server.network).await;
     let identity = hex(&tablet.identity());
     let channels = format!(
-        "SELECT count(*) FROM contacts JOIN conversations ON conversations.id = conversation
+        "SELECT count(*) FROM contacts
+         JOIN conversations ON conversations.id = conversation
          WHERE hex(identity) = '{identity}' AND state = 'connected' AND NOT is_hidden"
     );
     let memberships =

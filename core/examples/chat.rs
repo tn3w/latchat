@@ -32,6 +32,10 @@ impl Listener for Printer {
         println!("[{conversation}] {sender}: {text}");
     }
 
+    fn message_deleted(&self, conversation: i64) {
+        println!("[{conversation}] a message was deleted");
+    }
+
     fn call_changed(&self, status: CallStatus) {
         println!("* call with {}: {:?}", status.name, status.state);
     }

@@ -23,6 +23,7 @@ import uniffi.latchat.ConnectionStatus
 import uniffi.latchat.Latchat
 import uniffi.latchat.Listener
 import uniffi.latchat.Media
+import uniffi.latchat.NotificationDetail
 import uniffi.latchat.Settings
 import uniffi.latchat.forgetTorTraces
 import java.io.File
@@ -159,6 +160,11 @@ class LatchatApplication :
     override fun messageReceived(conversation: Long, sender: String, text: String) {
         if (openConversation == conversation && !isLocked.value) return
         notifications.showMessage(conversation, sender, text, core.settings())
+    }
+
+    override fun messageDeleted(conversation: Long) {
+        if (core.settings().notifications != NotificationDetail.NAME_AND_TEXT) return
+        notifications.cancelMessages(conversation)
     }
 
     override fun callChanged(status: CallStatus) {

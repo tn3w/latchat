@@ -104,7 +104,6 @@ CREATE TABLE messages (
     sender TEXT,
     text TEXT NOT NULL,
     mime TEXT,
-    file BLOB,
     poll TEXT,
     reply_author BLOB,
     reply_message BLOB,
@@ -117,6 +116,8 @@ CREATE TABLE messages (
     hides_delivery INTEGER NOT NULL DEFAULT 0,
     timer INTEGER NOT NULL,
     expires_at INTEGER,
+    -- Last, because reading a column after it means reading the whole file.
+    file BLOB,
     -- Without the author, a member could block messages by reusing their identifier.
     UNIQUE (conversation, author, identifier)
 );

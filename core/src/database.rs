@@ -656,7 +656,12 @@ pub fn store_message(connection: &Connection, message: &NewMessage) -> Result<bo
             message.reply_to.map(|target| &target.author),
             message.reply_to.map(|target| target.message),
             message.reply_to.map(|target| target.fingerprint),
-            responses::fingerprint(message.text, message.poll, message.file)?,
+            responses::fingerprint(
+                message.text,
+                message.poll,
+                message.file,
+                message.reply_to
+            )?,
             message.sent_at,
             is_own,
             message.timer,
@@ -730,7 +735,9 @@ pub fn messages(
          (SELECT count(*) FROM waiting
           WHERE message = shown.identifier AND is_unsent),
          hex(shown.author), shown.author, shown.identifier, shown.poll,
-         shown.reply_author IS NOT NULL, quoted.sender, substr(quoted.text, 1, 200)
+         shown.reply_author IS NOT NULL, quoted.sender, substr(quoted.text, 1, 200),
+         shown.author = ?4 OR shown.author IN (SELECT identity FROM contacts
+          WHERE conversation IS NULL AND state = 'connected')
          FROM messages AS shown
          LEFT JOIN messages AS quoted ON quoted.conversation = shown.conversation
              AND quoted.author = shown.reply_author
@@ -740,7 +747,8 @@ pub fn messages(
          WHERE shown.conversation = ?1
              AND (shown.expires_at IS NULL OR shown.expires_at > ?2)
          ORDER BY shown.id DESC LIMIT ?3";
-    let values = params![conversation, now(), count];
+    let own = signal::own_identity(connection)?;
+    let values = params![conversation, now(), count, own];
     let responses = responses::all(connection, conversation)?;
     let mut messages = query_all(connection, statement, values, |row| {
         let target = (row.get(12)?, row.get(13)?);
@@ -772,6 +780,7 @@ pub fn messages(
             expires_at: row.get(6)?,
             state,
             reactions: responses::reactions(responses),
+            is_deletable_for_all: row.get(18)?,
             quote: row
                 .get::<_, bool>(15)?
                 .then(|| {

@@ -56,9 +56,10 @@ pub fn fingerprint(
     text: &str,
     poll: Option<&Poll>,
     file: Option<&[u8]>,
+    reply_to: Option<&Target>,
 ) -> Result<Fingerprint> {
     let file = file.map(|bytes| -> Fingerprint { Sha256::digest(bytes).into() });
-    Ok(Sha256::digest(postcard::to_stdvec(&(text, poll, file))?).into())
+    Ok(Sha256::digest(postcard::to_stdvec(&(text, poll, file, reply_to))?).into())
 }
 
 fn count_early(connection: &Connection, conversation: i64, person: &[u8]) -> Result<i64> {
