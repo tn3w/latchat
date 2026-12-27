@@ -256,8 +256,8 @@ you get a message. That is why it asks to be left out of battery optimisation.
 ## For developers
 
 latchat is one Rust package that does all the work, a small Rust server and an Android app
-in Kotlin. [CONTRIBUTING.md](.github/CONTRIBUTING.md) has the architecture, the design decisions
-and their reasons, the checks and the rules for changes.
+in Kotlin. [CONTRIBUTING.md](.github/CONTRIBUTING.md) has the architecture, the design
+decisions and their reasons, the checks and the rules for changes.
 
 ---
 

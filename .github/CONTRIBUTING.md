@@ -75,8 +75,9 @@ sequenceDiagram
 
 A message is wrapped from the inside out:
 
-1. **Content** is a text, file, poll, reply, reaction, deletion, receipt, group update or call offer. Its length is padded
-   with Padmé, so only a rough size remains visible in the number of parts.
+1. **Content** is a text, file, poll, reply, reaction, deletion, receipt, group update or
+   call offer. Its length is padded with Padmé, so only a rough size remains visible in
+   the number of parts.
 2. **Fragments** of 3,600 bytes, or 1,900 while the session still carries its handshake.
 3. **Signal** encrypts each fragment with PQXDH and the Triple Ratchet.
 4. **The seal** is XChaCha20-Poly1305 with a key that only the two devices know. It hides
@@ -116,12 +117,14 @@ sequenceDiagram
 
 - The caller hosts, so the server never carries a call. It only delivers the sealed offer.
 - The app prepares the onion service while it is open, so a call can ring sooner.
-- If Bob has verified Alice, his app connects while it still rings. For everybody else it
-  waits for the answer, because connecting reveals that Bob is online.
+- If Bob has verified Alice and does not hide the delivery of messages, his app connects
+  while it still rings. Otherwise it waits for the answer, because connecting reveals that
+  Bob is online.
 - A voice packet fills one Tor cell every 60 ms, a video packet four cells every 40 ms,
   also in silence. If too many packets are underway, the line waits instead of adding
   delay.
-- After a declined call, the same caller stays silent for a minute.
+- After a declined call, the same caller stays silent for a minute, after a missed one for
+  15 seconds.
 
 ## What the server sees
 

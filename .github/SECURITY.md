@@ -16,8 +16,8 @@ Include the version or commit you looked at, steps to reproduce and what an atta
 gains. Expect a first reply within seven days.
 
 Please wait up to 90 days before you publish details, or until a release has the fix, if
-that is sooner. Vulnerabilities that somebody already exploits can be published after 7 days.
-The advisory is published together with the fix and names you, if you want that.
+that is sooner. Vulnerabilities that somebody already exploits can be published after 7
+days. The advisory is published together with the fix and names you, if you want that.
 
 ## What you can expect
 
