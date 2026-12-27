@@ -707,12 +707,8 @@ impl Latchat {
     }
 
     pub fn verify_number(&self, conversation: i64, number: String) -> Result<bool> {
-        self.change(|connection| {
-            let is_right = safety_number(connection, conversation)? == number;
-            if is_right {
-                database::set_verified(connection, conversation, true)?;
-            }
-            Ok(is_right)
+        self.verify_if(conversation, |connection| {
+            Ok(safety_number(connection, conversation)? == number)
         })
     }
 
@@ -729,13 +725,9 @@ impl Latchat {
         let Ok(scanned) = BASE64_URL_SAFE_NO_PAD.decode(public_key.trim()) else {
             return Ok(false);
         };
-        self.change(|connection| {
+        self.verify_if(conversation, |connection| {
             let known = identities(connection, Some(conversation))?.concat();
-            let is_right = !known.is_empty() && known == scanned;
-            if is_right {
-                database::set_verified(connection, conversation, true)?;
-            }
-            Ok(is_right)
+            Ok(!known.is_empty() && known == scanned)
         })
     }
 
@@ -826,6 +818,20 @@ impl Latchat {
 
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.core.database.transact(work)
+    }
+
+    fn verify_if(
+        &self,
+        conversation: i64,
+        is_right: impl FnOnce(&Connection) -> Result<bool>,
+    ) -> Result<bool> {
+        self.change(|connection| {
+            let is_right = is_right(connection)?;
+            if is_right {
+                database::set_verified(connection, conversation, true)?;
+            }
+            Ok(is_right)
+        })
     }
 
     fn respond(&self, message: i64, answer: &Answer) -> Result<()> {
