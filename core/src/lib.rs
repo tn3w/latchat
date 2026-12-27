@@ -513,7 +513,9 @@ impl Latchat {
     }
 
     pub fn set_device_name(&self, name: String) -> Result<()> {
-        self.change(|connection| store_setting(connection, "device", name.as_bytes()))
+        self.change(|connection| {
+            store_setting(connection, "device", database::clean_name(&name).as_bytes())
+        })
     }
 
     pub fn devices(&self) -> Result<Vec<Device>> {
