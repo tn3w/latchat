@@ -18,7 +18,7 @@ use crate::content::{
     Answer, CallOffer, Content, Identifier, Introduction, MAX_TEXT_SIZE, Member,
     SharedConversation, Standing, Target,
 };
-use crate::database::{Contact, ContactState, NewContact};
+use crate::database::{Contact, ContactState, Database, NewContact};
 use crate::groups;
 use crate::invite::Invite;
 use crate::relay::Pace;
@@ -639,6 +639,22 @@ fn the_database_is_encrypted() {
         Arc::new(Recorder::default()),
     );
     assert!(opened.is_err());
+}
+
+#[test]
+fn data_of_another_version_is_refused_and_kept() {
+    let phone = Phone::new("Alice");
+    let open = || Database::open(&phone.directory.join("latchat.db"), &[7; 32]);
+    run_sql(&phone, "PRAGMA user_version = 1");
+    assert!(matches!(open(), Err(Error::OtherVersion)));
+
+    run_sql(&phone, "PRAGMA user_version = 2");
+    let statement = "SELECT count(*) FROM settings WHERE name = 'name'";
+    let names: i64 = open()
+        .unwrap()
+        .transact(|connection| Ok(connection.query_row(statement, [], |row| row.get(0))?))
+        .unwrap();
+    assert_eq!(names, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

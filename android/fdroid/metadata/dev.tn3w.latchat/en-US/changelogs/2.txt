@@ -1,4 +1,4 @@
-Uninstall 0.1.0 first, which deletes its chats. The versions cannot exchange messages, so your contacts need 0.2.0 too.
+This version cannot read the chats of 0.1.0: after the update you have to erase them and start again. The versions cannot exchange messages, so your contacts need 0.2.0 too.
 
 - Reply to, forward, edit and delete messages
 - Search all messages

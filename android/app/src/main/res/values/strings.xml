@@ -136,6 +136,7 @@
     <string name="on_devices">%1$s · %2$d devices</string>
     <string name="open_invite">Open an invite</string>
     <string name="other_members">Has seen a different list of members for days. Compare the safety number of the group.</string>
+    <string name="other_version">This version cannot read the chats of the version you had before. To use it, erase them and start again. Until you do, they stay on this phone.</string>
     <string name="own_bridges">Own WebTunnel bridges (optional)</string>
     <string name="own_bridges_explanation">Leave this empty to get bridges automatically.</string>
     <string name="password">Password</string>

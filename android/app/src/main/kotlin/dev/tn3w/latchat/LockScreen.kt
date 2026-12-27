@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -191,6 +192,13 @@ private fun ConfirmPassword(onCancel: () -> Unit, onConfirmed: () -> Unit) {
         text = { PasswordField(password, R.string.password, isWrong, check) },
         answer = { LabelButton(R.string.confirm, onClick = check) },
     )
+}
+
+@Composable
+fun OtherVersionScreen() = CenteredPage {
+    Logo(MaterialTheme.typography.headlineMedium)
+    Text(stringResource(R.string.other_version), textAlign = TextAlign.Center)
+    EraseButton()
 }
 
 @Composable

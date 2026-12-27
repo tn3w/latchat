@@ -173,9 +173,11 @@ fun hidesScreen(): Boolean {
 private fun App(opened: MutableStateFlow<Intent?>) {
     val application = LocalContext.current.latchat
     val isLocked by application.isLocked.collectAsState()
+    val hasOtherVersion by application.hasOtherVersion.collectAsState()
     val call by application.call.collectAsState()
     val endedCall by application.endedCall.collectAsState()
 
+    if (hasOtherVersion) return OtherVersionScreen()
     if (isLocked) return UnlockScreen(call != null)
     Unlocked(opened)
     call?.let { CallScreen(it) } ?: endedCall?.let { CallScreen(it) }

@@ -27,6 +27,9 @@ pub const UNDELIVERED_LIFETIME: i64 = 30 * DAY;
 // Members who are rarely online need this long to follow a change.
 const DIFFERENCE_PATIENCE: i64 = 2 * DAY;
 const MAX_FOUND_MESSAGES: u32 = 100;
+// Every release that changes the schema needs a new one, or the app cannot start with the
+// data of the release before.
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct Database(Mutex<Connection>);
 
@@ -62,9 +65,11 @@ impl Database {
                 transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if version == 0 {
                 transaction.execute_batch(include_str!("schema.sql"))?;
-                transaction.pragma_update(None, "user_version", 1)?;
+                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 signal::create_identity(transaction)?;
                 add_mailbox(transaction, tor::DEFAULT_SERVER, None)?;
+            } else if version != SCHEMA_VERSION {
+                return Err(Error::OtherVersion);
             }
             forget_messages(transaction)?;
             forget_expired(transaction)?;

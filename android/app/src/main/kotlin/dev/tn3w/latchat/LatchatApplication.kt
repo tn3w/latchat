@@ -21,6 +21,7 @@ import uniffi.latchat.CallState
 import uniffi.latchat.CallStatus
 import uniffi.latchat.ConnectionStatus
 import uniffi.latchat.Latchat
+import uniffi.latchat.LatchatException
 import uniffi.latchat.Listener
 import uniffi.latchat.Media
 import uniffi.latchat.NotificationDetail
@@ -45,6 +46,7 @@ class LatchatApplication :
     val endedCall = MutableStateFlow<CallStatus?>(null)
     val settings = MutableStateFlow<Settings?>(null)
     val isLocked = MutableStateFlow(true)
+    val hasOtherVersion = MutableStateFlow(false)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val vault by lazy { Vault(this) }
     val intentToken = "${UUID.randomUUID()}"
@@ -90,14 +92,20 @@ class LatchatApplication :
         if (::core.isInitialized) return true
         if (vault.lock != Lock.NONE) return false
         unlock(vault.open())
-        return true
+        return ::core.isInitialized
     }
 
     @Synchronized
     fun unlock(opened: ByteArray) {
         if (!::core.isInitialized) {
             val lyrebird = File(applicationInfo.nativeLibraryDir, "liblyrebird.so").path
-            core = Latchat.open(directory, lyrebird, opened, this)
+            try {
+                core = Latchat.open(directory, lyrebird, opened, this)
+            } catch (_: LatchatException.OtherVersion) {
+                hasOtherVersion.value = true
+                stopService(Intent(this, ConnectionService::class.java))
+                return
+            }
             core.setDeviceName(Build.MODEL)
             key = opened
             settings.value = core.settings()

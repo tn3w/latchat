@@ -6,7 +6,7 @@ What changes for the people who use latchat. Versions follow
 ## 0.2.0 - 2026-12-27
 
 - This version can neither open the data of 0.1.0 nor exchange messages with it: uninstall
-  0.1.0 first, which deletes its chats
+  0.1.0 first, which deletes its chats, or update and erase them in the app
 - Security:
   - Removing a stolen device also reaches contacts you met in a group first, and those
     who were not connected yet

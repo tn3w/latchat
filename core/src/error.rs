@@ -15,6 +15,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum LatchatError {
     #[error("the database is damaged or locked")]
     Storage,
+    #[error("this version cannot read the data of another version")]
+    OtherVersion,
     #[error("database: {0}")]
     Database(rusqlite::Error),
     #[error("signal protocol: {0}")]
