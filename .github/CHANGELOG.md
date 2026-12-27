@@ -3,6 +3,12 @@
 What changes for the people who use latchat. Versions follow
 [Semantic Versioning](https://semver.org), and fixed vulnerabilities are named here.
 
+## Unreleased
+
+- Going back is fast and keeps the place in chats, also with the gesture
+- An invite that nobody has opened yet can be shown again from the list of chats
+- The app is called LatChat, with a woven logo and pictures on empty screens
+
 ## 0.1.0 - 2026-12-27
 
 The first version:

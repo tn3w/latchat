@@ -158,7 +158,7 @@ fun DevicesScreen(onBack: () -> Unit) {
     Page(stringResource(R.string.devices), onBack) {
         Text(stringResource(R.string.devices_explanation))
         if (linked.isEmpty()) {
-            Text(stringResource(R.string.no_devices))
+            Illustration(R.drawable.empty_devices, stringResource(R.string.no_devices))
         } else {
             Section(R.string.linked_devices) {
                 for (device in linked) DeviceRow(device, isPrimary, confirm)

@@ -571,8 +571,15 @@ async fn invites_work_once() {
     let mallory = Phone::online("Mallory", &server.network);
 
     let invite = alice.app.create_invite().unwrap();
+    let to_bob = alice.app.conversations().unwrap()[0].id;
+    let shown_again = alice.app.unopened_invite(to_bob).unwrap();
+    assert_eq!(shown_again.as_ref(), Some(&invite));
+
     bob.app.accept_invite(invite.clone()).unwrap();
+    let to_alice = bob.app.conversations().unwrap()[0].id;
+    assert_eq!(bob.app.unopened_invite(to_alice).unwrap(), None);
     eventually("bob joined", || alice.conversation("Bob").is_some()).await;
+    assert_eq!(alice.app.unopened_invite(to_bob).unwrap(), None);
     sleep(Duration::from_millis(200)).await;
     mallory.app.accept_invite(invite).unwrap();
     sleep(Duration::from_millis(300)).await;

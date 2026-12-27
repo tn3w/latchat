@@ -444,6 +444,10 @@ impl Latchat {
         })
     }
 
+    pub fn unopened_invite(&self, conversation: i64) -> Result<Option<String>> {
+        self.read(|connection| invite::unopened(connection, conversation))
+    }
+
     pub fn accept_invite(&self, invite: String) -> Result<i64> {
         let invite = Invite::parse(&invite)?;
         if invite.is_device {

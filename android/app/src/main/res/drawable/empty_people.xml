@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright the latchat contributors
+     SPDX-License-Identifier: AGPL-3.0-only -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp"
+    android:height="140dp"
+    android:viewportWidth="200"
+    android:viewportHeight="140">
+    <path
+        android:fillColor="#14A08E"
+        android:fillAlpha="0.1"
+        android:pathData="M38,70a62,62 0 1 1 124,0a62,62 0 1 1 -124,0z" />
+    <group>
+        <clip-path android:pathData="M46,46a16,16 0 1 1 32,0a16,16 0 1 1 -32,0zM34,102a28,28 0 0 1 56,0a4,4 0 0 1 -4,4h-48a4,4 0 0 1 -4,-4z" />
+        <path
+            android:fillColor="#14A08E"
+            android:pathData="M29,20.8L41.3,33.1L49.7,24.7L37.4,12.4zM29,43.4L41.3,55.7L49.7,47.3L37.4,35zM51.7,20.8L63.9,33.1L72.3,24.7L60.1,12.4zM29,66.1L41.3,78.3L49.7,69.9L37.4,57.7zM51.7,43.4L63.9,55.7L72.3,47.3L60.1,35zM74.3,20.8L86.6,33.1L95,24.7L82.7,12.4zM29,88.7L41.3,101L49.7,92.6L37.4,80.3zM51.7,66.1L63.9,78.3L72.3,69.9L60.1,57.7zM74.3,43.4L86.6,55.7L95,47.3L82.7,35zM29,111.3L41.3,123.6L49.7,115.2L37.4,102.9zM51.7,88.7L63.9,101L72.3,92.6L60.1,80.3zM74.3,66.1L86.6,78.3L95,69.9L82.7,57.7zM51.7,111.3L63.9,123.6L72.3,115.2L60.1,102.9zM74.3,88.7L86.6,101L95,92.6L82.7,80.3zM74.3,111.3L86.6,123.6L95,115.2L82.7,102.9z" />
+        <path
+            android:fillColor="?android:attr/textColorPrimary"
+            android:fillAlpha="0.85"
+            android:pathData="M17.7,36L26.1,44.4L38.4,32.1L30,23.7zM17.7,58.6L26.1,67L38.4,54.8L30,46.4zM40.4,36L48.8,44.4L61,32.1L52.6,23.7zM17.7,81.2L26.1,89.6L38.4,77.4L30,69zM40.4,58.6L48.8,67L61,54.8L52.6,46.4zM63,36L71.4,44.4L83.6,32.1L75.2,23.7zM17.7,103.9L26.1,112.3L38.4,100L30,91.6zM40.4,81.2L48.8,89.6L61,77.4L52.6,69zM63,58.6L71.4,67L83.6,54.8L75.2,46.4zM85.6,36L94,44.4L106.3,32.1L97.9,23.7zM40.4,103.9L48.8,112.3L61,100L52.6,91.6zM63,81.2L71.4,89.6L83.6,77.4L75.2,69zM85.6,58.6L94,67L106.3,54.8L97.9,46.4zM63,103.9L71.4,112.3L83.6,100L75.2,91.6zM85.6,81.2L94,89.6L106.3,77.4L97.9,69zM85.6,103.9L94,112.3L106.3,100L97.9,91.6z" />
+    </group>
+    <path
+        android:strokeColor="?android:attr/textColorPrimary"
+        android:strokeAlpha="0.7"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M123,46a15,15 0 1 1 30,0a15,15 0 1 1 -30,0zM111,101a27,27 0 0 1 54,0a4,4 0 0 1 -4,4h-46a4,4 0 0 1 -4,-4z" />
+    <path
+        android:strokeColor="#14A08E"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M92,58h16M100,50v16" />
+    <path
+        android:fillColor="#14A08E"
+        android:pathData="M100,15l2.1,4.9l4.9,2.1l-4.9,2.1l-2.1,4.9l-2.1,-4.9l-4.9,-2.1l4.9,-2.1z" />
+    <path
+        android:fillColor="#14A08E"
+        android:pathData="M172,25l1.5,3.5l3.5,1.5l-3.5,1.5l-1.5,3.5l-1.5,-3.5l-3.5,-1.5l3.5,-1.5z" />
+</vector>

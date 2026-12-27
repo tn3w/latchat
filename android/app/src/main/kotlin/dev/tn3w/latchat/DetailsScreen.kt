@@ -99,7 +99,9 @@ private fun Members(open: Conversation, onInvite: () -> Unit) {
     var isAdding by remember { mutableStateOf(false) }
     val members = loaded ?: return
 
-    if (members.isEmpty()) Text(stringResource(R.string.no_members))
+    if (members.isEmpty()) {
+        Illustration(R.drawable.empty_people, stringResource(R.string.no_members))
+    }
     if (members.isNotEmpty()) {
         Section(R.string.members) {
             for (member in members) {
@@ -176,7 +178,12 @@ private fun ContactPicker(
         conversations?.filter { it.isConnectedContact && it.id !in hidden } ?: return
 
     if (contacts.isEmpty()) {
-        EmptyState(R.string.no_contacts, R.string.invite_somebody, onInvite)
+        EmptyState(
+            R.drawable.empty_people,
+            R.string.no_contacts,
+            R.string.invite_somebody,
+            onInvite,
+        )
         return
     }
     Rows {

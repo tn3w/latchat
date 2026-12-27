@@ -11,7 +11,6 @@ import androidx.activity.result.contract.ActivityResultContracts.GetContent
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -29,7 +28,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -105,8 +106,12 @@ fun ChatScreen(id: Long, onBack: () -> Unit, navigate: (String) -> Unit) {
         onStopOrDispose { application.openConversation = null }
     }
     val list = rememberLazyListState()
-    LaunchedEffect(messages?.lastOrNull()?.id) {
+    val newest = messages?.lastOrNull()?.id
+    var shownNewest by rememberSaveable { mutableStateOf<Long?>(null) }
+    LaunchedEffect(newest) {
         action { it.markRead(id) }
+        if (newest == null || newest == shownNewest) return@LaunchedEffect
+        shownNewest = newest
         list.animateScrollToItem(0)
     }
     val isAtOldest = !list.canScrollForward && messages?.size == count
@@ -155,13 +160,26 @@ private fun MemberWarnings(group: Long, onOpen: () -> Unit) {
 
 @Composable
 private fun EmptyChat(conversation: Conversation, modifier: Modifier) {
+    val invite by observe<String?>(null, conversation.id) {
+        it.unopenedInvite(conversation.id)
+    }
     val hint = if (conversation.isConnected) {
         stringResource(R.string.empty_chat)
     } else {
         conversation.summary()
     }
-    Box(modifier.fillMaxSize().padding(32.dp), Alignment.Center) {
-        Text(hint, textAlign = TextAlign.Center)
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        Alignment.CenterHorizontally,
+    ) {
+        invite?.let {
+            Title(R.string.invited)
+            SharedCode(it, isSecret = true)
+            Text(stringResource(R.string.invite_explanation))
+            return@Column
+        }
+        Illustration(R.drawable.empty_chat, hint)
     }
 }
 

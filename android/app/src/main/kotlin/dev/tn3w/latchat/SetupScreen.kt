@@ -78,8 +78,7 @@ fun SetupScreen(onReady: () -> Unit) {
     }
 
     CenteredPage {
-        val title = stringResource(R.string.app_name)
-        Text(title, style = MaterialTheme.typography.displaySmall)
+        Logo(MaterialTheme.typography.displaySmall)
         Text(stringResource(R.string.name_explanation))
         LineField(R.string.name, name) { name = it }
         OutlinedTextField(
